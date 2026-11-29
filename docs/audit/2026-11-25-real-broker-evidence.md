@@ -48,6 +48,21 @@ The second publication was deliberately held in the local buffer until after rec
 
 RabbitMQ 4.2.9 rejected both `if-unused=true` and `if-empty=true` queue-delete options for quorum queues with HTTP 400. The original TTL test's cleanup assertion therefore masked its main delivery failure. The experiment now retains TTL resources instead of forcing deletion. Do not run the lab's `down -v` scripts against a shared Compose project. The owned isolated lab remains available for inspection; cleanup requires verifying ownership and an explicit safe lifecycle for the retained test messages.
 
+## Laravel failed-job persistence for raw JSON without UUID
+
+On 2026-11-29, against revision `8e3d1110fe7877671e44ec1b27dde2346eaba809`, the opt-in `tests/Experiments/PayloadWorkerFailureTest.php` characterization used Laravel's real `Worker` and `DatabaseUuidFailedJobProvider`, an in-memory SQLite `failed_jobs` table, and a fake native delivery. For the raw JSON body `{}` with one allowed attempt, the provider raised an `ErrorException` on the missing `uuid`, no failed-job row was inserted, and the delivery fake observed one ACK request. The characterization passed (1 test, 4 assertions); the separate acceptance assertion that a delivery must either be persisted or not acknowledged failed.
+
+This confirms the failure at the Laravel/fake-delivery boundary. It does not by itself prove that a live broker received the asynchronous ACK; reproduce that boundary with a real broker before claiming a broker-observed loss. The regular suite excludes the opt-in experiment. A proposed constructor-level validation was rejected because `pop()` is also used by custom consumers of raw JSON; a later `fire()`-level prototype did not solve failure-provider persistence or Horizon events and remains unpublished. A safe fix needs to preserve raw-consumer compatibility and account for persistence failures before terminal settlement.
+
+Commands, from `packages/laravel-queue` without the native extension:
+
+```bash
+php vendor/bin/pest tests/Experiments/PayloadWorkerFailureTest.php --filter='characterizes an ACK call'
+php vendor/bin/pest tests/Experiments/PayloadWorkerFailureTest.php --filter='requires a failed raw payload'
+```
+
+The second command is an intentionally failing acceptance check until remediation. The characterization asserts the observed pre-fix behavior and must be updated when that behavior changes; do not run the whole experiment as a permanent green CI gate.
+
 ## Open investigations
 
 - Inspect the broker-side pending dead-letter state and queue deletion event under the test-scoped at-least-once policy; test a missing DLQ destination separately.

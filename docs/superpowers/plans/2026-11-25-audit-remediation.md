@@ -52,11 +52,13 @@ If investigation refutes a proposed failure, retain the passing regression and r
 
 ## Task 2: Validate Laravel job payload shape
 
+**Progress, 2026-11-29:** An opt-in experiment in the investigation branch reproduced an ACK request without a `failed_jobs` row for `{}` using Laravel's real UUID failure provider and a fake delivery. The corresponding acceptance check fails; broker-level loss is not yet established. Constructor-level validation was rejected because it can settle JSON consumed through the documented raw API. A `fire()`-level prototype preserves raw consumers but does not protect the real failed-job provider or Horizon and must not be published as a complete fix. Design and test failure persistence, the no-DLQ path, Horizon and worker event ordering before terminal settlement.
+
 **Files:** Modify `packages/laravel-queue/src/Jobs/RabbitMqJob.php` and, if needed, `RabbitMqQueue.php`; test `packages/laravel-queue/tests/Unit/` and `tests/Integration/PoisonDeliveryTest.php`.
 
-**Interfaces:** Construction rejects syntactically invalid JSON and JSON that cannot be interpreted as a Laravel job with `InvalidArgumentException`, so `pop()` routes it through the existing poison policy. Preserve valid Laravel 12/13 object and string job payloads, encrypted jobs, custom handlers, and `pushRaw` payloads that satisfy Laravel's actual requirements.
+**Interfaces:** Preserve the documented raw-consumer API, including valid JSON that is not a Laravel job. Determine where Laravel job validation belongs without settling such payloads during `pop()`. Preserve valid Laravel 12/13 object and string job payloads, encrypted jobs, and custom handlers. Design failure handling for provider outages and exhausted retry policies; a requeue alone does not prove retention when a retry limit can lead to terminal settlement without a DLX.
 
-- [ ] Add cases for `null`, scalar, `[]`, `{}`, missing/empty/non-string `job`, malformed `data`, invalid JSON, and actual payloads generated for object and string jobs. Assert the malformed cases use the existing poison settlement path exactly once and valid controls still execute.
+- [ ] Add cases for `null`, scalar, `[]`, `{}`, missing/empty/non-string `job`, malformed `data`, invalid JSON, and actual payloads generated for object and string jobs. Check raw-consumer compatibility separately from worker behavior and require each failure path to meet the chosen retention contract; valid controls must still execute.
 - [ ] Run the new focused Pest tests and observe the current failures. Check Laravel 12 and 13 payload expectations before enforcing a `data` type; do not reject a valid framework payload on assumption.
 - [ ] Implement the smallest validated schema required for safe worker dispatch. Avoid logging the raw body; keep message ID, reason and settlement outcome actionable.
 - [ ] Run focused Unit/Feature tests and the live invalid-payload scenarios from Investigation Task 5 with and without a configured DLQ.
