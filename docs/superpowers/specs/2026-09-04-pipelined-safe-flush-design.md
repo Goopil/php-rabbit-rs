@@ -80,8 +80,9 @@ later explicit flush. A synchronous flush of buffered work can take longer
 than that wait.
 
 A late failed drain can re-buffer work after the consumer has cancelled its
-timer. Re-arming safely and bounding timer-driven drains under saturation
-remain open; the ignored regression test records the former case.
+timer. Re-arming safely remains open; the ignored regression test records
+this case. Under saturation, one timer waits for a drain permit while its
+publications remain in the buffer.
 
 The destructor shares a single 500 ms budget between quiescing and the final
 batch flush. A drain that outlives this budget continues on the process-local
