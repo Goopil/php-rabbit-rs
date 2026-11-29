@@ -89,6 +89,13 @@ runtime and counts failed publications as dropped after teardown. That count
 may become visible after the pool's last observable `stats()` call; it is
 not durable across process exit.
 
+The opt-in `crates/rabbit-rs-php/tests/Experiments/flush-confirmation.php`
+reproduces the explicit flush barrier against the isolated RabbitMQ and
+Toxiproxy lab. The broker receives a message while a downstream toxic blocks
+its confirmation: the pre-fix extension returns success, while the fixed
+extension waits and reports the confirmation timeout. The experiment checks
+lab identity and deletes its uniquely named resources.
+
 ### Bounded intake and backpressure
 
 - PHP intake bounds unchanged: `PUBLISH_BUFFER_MAX_MESSAGES` (4096) /
