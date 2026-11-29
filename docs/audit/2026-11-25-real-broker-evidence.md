@@ -52,7 +52,9 @@ RabbitMQ 4.2.9 rejected both `if-unused=true` and `if-empty=true` queue-delete o
 
 On 2026-11-29, against revision `8e3d1110fe7877671e44ec1b27dde2346eaba809`, the opt-in `tests/Experiments/PayloadWorkerFailureTest.php` characterization used Laravel's real `Worker` and `DatabaseUuidFailedJobProvider`, an in-memory SQLite `failed_jobs` table, and a fake native delivery. For the raw JSON body `{}` with one allowed attempt, the provider raised an `ErrorException` on the missing `uuid`, no failed-job row was inserted, and the delivery fake observed one ACK request. The characterization passed (1 test, 4 assertions); the separate acceptance assertion that a delivery must either be persisted or not acknowledged failed.
 
-This confirms the failure at the Laravel/fake-delivery boundary. It does not by itself prove that a live broker received the asynchronous ACK; reproduce that boundary with a real broker before claiming a broker-observed loss. The regular suite excludes the opt-in experiment. A proposed constructor-level validation was rejected because `pop()` is also used by custom consumers of raw JSON; a later `fire()`-level prototype did not solve failure-provider persistence or Horizon events and remains unpublished. A safe fix needs to preserve raw-consumer compatibility and account for persistence failures before terminal settlement.
+The separate opt-in `PayloadBrokerAuditTest.php` repeated the scenario against RabbitMQ 4.2.9 using the extension built from revision `85754a0d52f45720a388f4231899218f1259d8e1` (2 tests passed). It called `Worker::process` with an explicit failed-job provider listener; it did not exercise the complete `queue:work` command. The job arrived on its first attempt, failed on missing `job`, and failed-job persistence then failed on missing `uuid`. The native ACK counter increased and no `failed_jobs` row existed. After the consumer closed, broker-side `rabbitmqctl` reported zero consumers and unacknowledged messages, and no redelivery was observed over three seconds. An unacknowledged control was redelivered after closure. The native counter records successful transport settlement, not an AMQP confirmation of the ACK; the broker observations and control support loss in this tested scenario, within the observation window.
+
+Both experiments are excluded from the regular suite and characterize pre-fix behavior; update them when that behavior changes. A proposed constructor-level validation was rejected because `pop()` is also used by custom consumers of raw JSON; a later `fire()`-level prototype did not solve failure-provider persistence or Horizon events and remains unpublished. A safe fix needs to preserve raw-consumer compatibility and account for persistence failures before terminal settlement. Laravel's shared failure ordering also warrants a separate test for a valid job when its failure provider is unavailable.
 
 Commands, from `packages/laravel-queue` without the native extension:
 
@@ -62,6 +64,14 @@ php vendor/bin/pest tests/Experiments/PayloadWorkerFailureTest.php --filter='req
 ```
 
 The second command is an intentionally failing acceptance check until remediation. The characterization asserts the observed pre-fix behavior and must be updated when that behavior changes; do not run the whole experiment as a permanent green CI gate.
+
+The broker experiment is specific to the isolated audit lab. Build the extension first, then from `packages/laravel-queue` run:
+
+```bash
+PAYLOAD_AUDIT_CONTAINER=rabbitrs-audit-7f3e-rabbitmq-1-1 php -d extension=../../target/debug/librabbit_rs_php.dylib vendor/bin/pest tests/Experiments/PayloadBrokerAuditTest.php
+```
+
+This command assumes macOS, a local Docker daemon and no intermediary proxy on the broker ports. Use the platform-specific extension artifact where applicable. Before creating or deleting a uniquely named queue, the test verifies the container identity, Compose labels, host ports and management node. It does not alter vhost permissions. The tests invoke `rabbitmqctl` in the named lab container to obtain counters unavailable through this lab's management API.
 
 ## Open investigations
 
