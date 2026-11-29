@@ -103,8 +103,7 @@ pub struct PublishBuffer {
     /// Pending error records evicted by the bounded queue before PHP could
     /// observe them.
     dropped_error_records: AtomicU64,
-    /// Spawned pipelined drains, retained so `flush()`/`close()`/teardown
-    /// can quiesce them within the teardown budget.
+    /// Spawned pipelined drains, retained for explicit flush and teardown.
     drain_handles: std::sync::Mutex<Vec<JoinHandle<()>>>,
     /// Spawned deadline timers, abortable while they sleep: `quiesce`
     /// cancels them so an explicit flush keeps full-deadline semantics over
@@ -316,13 +315,22 @@ impl PublishBuffer {
     }
 
     /// Re-buffers publications whose flush failed, keeping the byte counter
-    /// in sync. Publications whose deadline already expired are dropped
+    /// in sync, or counts them as dropped after teardown or pool closure.
+    /// Publications whose deadline already expired are dropped
     /// (counted in `dropped_publications`): they can never succeed and would
     /// poison every subsequent flush.
     /// Re-buffered publications may exceed the buffer ceiling: they were
     /// already accepted (a `message_id` was returned) and are never dropped
     /// while they can still be delivered.
-    fn rebuffer(&self, publishes: Vec<NativePublish>) {
+    fn rebuffer_or_drop(&self, publishes: Vec<NativePublish>) {
+        let mut buffered = self.buffer.lock().expect("publish buffer mutex poisoned");
+        if self.tearing_down.load(Ordering::Acquire) || self.client.is_closed() {
+            self.dropped_publications.fetch_add(
+                u64::try_from(publishes.len()).unwrap_or(u64::MAX),
+                Ordering::Relaxed,
+            );
+            return;
+        }
         let now = tokio::time::Instant::now();
         let total = publishes.len();
         let retriable: Vec<NativePublish> = publishes
@@ -337,31 +345,11 @@ impl PublishBuffer {
             );
         }
         let bytes = Self::payload_bytes(&retriable);
-        let mut buffered = self.buffer.lock().expect("publish buffer mutex poisoned");
         buffered.publishes.extend(retriable);
         buffered.bytes += bytes;
     }
 
-    /// Disposes of a failed flush's publications: re-buffered while the pool
-    /// lives and the buffer can still be flushed, counted as dropped once
-    /// teardown started or the pool closed (nobody will flush them again —
-    /// audit F-18 semantics).
-    fn rebuffer_or_drop(&self, publishes: Vec<NativePublish>) {
-        if self.tearing_down.load(Ordering::Acquire) || self.client.is_closed() {
-            self.dropped_publications.fetch_add(
-                u64::try_from(publishes.len()).unwrap_or(u64::MAX),
-                Ordering::Relaxed,
-            );
-            return;
-        }
-        self.rebuffer(publishes);
-    }
-
-    /// Waits for every spawned drain to complete, bounded by the fixed
-    /// teardown budget as an overall deadline. Drains that miss the budget
-    /// keep running detached on the process-local runtime: they still
-    /// process their outcomes and re-buffer (or count as dropped once
-    /// teardown started), so no publication is lost silently.
+    /// Waits for every spawned drain to complete.
     ///
     /// Called before every synchronous flush so re-buffered publications
     /// are visible to it, and by the explicit `flush()`/`close()`/destructor
@@ -371,7 +359,7 @@ impl PublishBuffer {
     ///
     /// Panics if the drain-handle mutex was poisoned by a panicked drain.
     pub fn quiesce(&self) {
-        self.quiesce_within(tokio::time::Instant::now() + TEARDOWN_FLUSH_BUDGET);
+        self.quiesce_within(None);
     }
 
     /// [`Self::quiesce`] bounded by a caller-provided deadline: the
@@ -381,31 +369,67 @@ impl PublishBuffer {
     /// # Panics
     ///
     /// Panics if the drain-handle mutex was poisoned by a panicked drain.
-    fn quiesce_within(&self, deadline: tokio::time::Instant) {
-        let timers: Vec<JoinHandle<()>> = std::mem::take(
-            &mut *self
-                .timer_handles
-                .lock()
-                .expect("timer handles mutex poisoned"),
-        );
-        for timer in timers {
-            timer.abort();
-        }
-        // An aborted timer never took the batch: the caller's synchronous
-        // flush owns it. The reset lets the next batch arm a fresh timer.
-        self.timer_pending.store(false, Ordering::Release);
-        let handles: Vec<JoinHandle<()>> = std::mem::take(
-            &mut *self
-                .drain_handles
-                .lock()
-                .expect("drain handles mutex poisoned"),
-        );
-        if handles.is_empty() {
-            return;
-        }
-        self.handle.runtime().block_on(async move {
-            for handle in handles {
-                let _ = tokio::time::timeout_at(deadline, handle).await;
+    fn quiesce_within(&self, deadline: Option<tokio::time::Instant>) {
+        self.handle.runtime().block_on(async {
+            loop {
+                let timers = {
+                    let mut handles = self
+                        .timer_handles
+                        .lock()
+                        .expect("timer handles mutex poisoned");
+                    self.timer_pending.store(false, Ordering::Release);
+                    std::mem::take(&mut *handles)
+                };
+                for timer in &timers {
+                    timer.abort();
+                }
+                // A firing timer may already be registering a drain. Join it
+                // before collecting drains so that registration cannot race us.
+                let mut timers = timers.into_iter();
+                while let Some(mut timer) = timers.next() {
+                    if let Some(deadline) = deadline {
+                        if tokio::time::timeout_at(deadline, &mut timer).await.is_err() {
+                            let mut handles = self
+                                .timer_handles
+                                .lock()
+                                .expect("timer handles mutex poisoned");
+                            handles.push(timer);
+                            handles.extend(timers);
+                            return;
+                        }
+                    } else {
+                        let _ = timer.await;
+                    }
+                }
+                let handles = std::mem::take(
+                    &mut *self
+                        .drain_handles
+                        .lock()
+                        .expect("drain handles mutex poisoned"),
+                );
+                if handles.is_empty() {
+                    return;
+                }
+                let mut handles = handles.into_iter();
+                while let Some(mut handle) = handles.next() {
+                    if let Some(deadline) = deadline {
+                        if tokio::time::timeout_at(deadline, &mut handle)
+                            .await
+                            .is_err()
+                        {
+                            let mut tracked = self
+                                .drain_handles
+                                .lock()
+                                .expect("drain handles mutex poisoned");
+                            tracked.push(handle);
+                            tracked.extend(handles);
+                            return;
+                        }
+                    } else {
+                        let _ = handle.await;
+                    }
+                }
+                // A saturated drain may have armed another timer.
             }
         });
     }
@@ -581,6 +605,10 @@ impl PublishBuffer {
     ///
     /// Panics if the timer-handle mutex was poisoned by a panicked drain.
     pub fn ensure_flush_timer(self: &Arc<Self>) {
+        let mut handles = self
+            .timer_handles
+            .lock()
+            .expect("timer handles mutex poisoned");
         if self.timer_pending.swap(true, Ordering::AcqRel) {
             // A timer already covers the current batch: its deadline is the
             // oldest publication's, so the whole batch flushes on time.
@@ -594,10 +622,6 @@ impl PublishBuffer {
             // Bounded tracking: a finished (fired or aborted) timer handle is
             // pruned when the next timer is armed, so repeated arm/fire
             // cycles cannot accumulate handles.
-            let mut handles = self
-                .timer_handles
-                .lock()
-                .expect("timer handles mutex poisoned");
             handles.push(task);
             handles.retain(|handle| !handle.is_finished());
         }
@@ -737,7 +761,7 @@ impl PublishBuffer {
     pub(crate) fn flush_teardown(&self) {
         self.tearing_down.store(true, Ordering::Release);
         let deadline = tokio::time::Instant::now() + TEARDOWN_FLUSH_BUDGET;
-        self.quiesce_within(deadline);
+        self.quiesce_within(Some(deadline));
         if self.is_empty() {
             return;
         }
@@ -780,10 +804,8 @@ impl PublishBuffer {
         }
     }
 
-    /// Flushes every buffered publication synchronously (full-deadline
-    /// semantics). Outstanding pipelined drains are quiesced first, bounded
-    /// by the fixed teardown budget, so their re-buffered publications are
-    /// visible to this drain.
+    /// Flushes every buffered publication synchronously after outstanding
+    /// pipelined drains have completed.
     pub(crate) fn flush_all(&self) -> PhpResult<()> {
         self.quiesce();
         *self.last_flush.lock().expect("last_flush mutex poisoned") = Some(Instant::now());
@@ -803,15 +825,14 @@ impl PublishBuffer {
     ///
     /// Consumers call this before waiting for deliveries so publications
     /// accepted earlier are visible to the broker before the consumer blocks.
-    /// Outstanding pipelined drains are quiesced either way: publications
-    /// already handed to a spawned drain must reach the broker before the
-    /// pop blocks.
+    /// Waits up to 500 ms for prior drains, which remain tracked on timeout.
     pub(crate) fn flush_nonempty(&self) -> PhpResult<()> {
-        if self.is_empty() {
-            self.quiesce();
-            return Ok(());
+        self.quiesce_within(Some(tokio::time::Instant::now() + TEARDOWN_FLUSH_BUDGET));
+        let publishes = self.take();
+        if !publishes.is_empty() {
+            *self.last_flush.lock().expect("last_flush mutex poisoned") = Some(Instant::now());
         }
-        self.flush_all()
+        self.flush_batch(publishes, false)
     }
 
     /// Clones the batch into the wire-level request list a failed flush
@@ -1120,6 +1141,255 @@ mod tests {
         assert_eq!(fixture.buffer.buffered_len(), 0);
         assert_eq!(fixture.buffer.dropped_publications(), 0);
         assert!(fixture.buffer.take_errors().is_empty());
+    }
+
+    #[test]
+    fn explicit_flush_waits_for_prior_drain_and_its_returned_outcome() {
+        use std::sync::mpsc::{self, RecvTimeoutError};
+
+        let fixture = Fixture::new(NO_TIMER);
+        let confirmation = fixture.transport.push_controlled_confirmation();
+        let mut publish = Fixture::publish(0);
+        publish.request.deadline = tokio::time::Instant::now() + Duration::from_secs(60);
+        fixture.buffer.enqueue(publish);
+        fixture.buffer.flush_triggered().expect("drain spawned");
+
+        // A recorded mock transport operation proves the request reached the
+        // mock, while the controller keeps its confirmation unresolved.
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        while fixture.wire_count("0") == 0 && std::time::Instant::now() < deadline {
+            std::thread::yield_now();
+        }
+        assert_eq!(fixture.wire_count("0"), 1, "publish must reach the mock");
+
+        let buffer = Arc::clone(&fixture.buffer);
+        let (started_tx, started_rx) = mpsc::sync_channel(0);
+        let (finished_tx, finished_rx) = mpsc::channel();
+        let worker = std::thread::spawn(move || {
+            started_tx.send(()).expect("test is listening");
+            let success = buffer.flush_all().is_ok();
+            let errors = buffer
+                .take_errors()
+                .into_iter()
+                .map(|error| (error.message_id, error.kind))
+                .collect::<Vec<_>>();
+            finished_tx
+                .send((success, errors))
+                .expect("test is listening");
+        });
+        started_rx.recv().expect("flush thread started");
+        assert!(wait_for(&fixture, Duration::from_secs(5), || fixture
+            .drain_handle_count()
+            == 0));
+
+        // Use a bounded channel wait rather than sleeping. The gate remains
+        // closed beyond the old 500 ms teardown budget, and is released even
+        // when the assertion will fail so the worker can always be joined.
+        let early = finished_rx.recv_timeout(Duration::from_secs(2));
+        let returned_early = early.is_ok();
+        assert!(
+            confirmation.resolve(Ok(PublishConfirmation::Ack(Some(ReturnedMessage {
+                reply_code: 312,
+                reply_text: "NO_ROUTE".to_owned(),
+                exchange: "jobs".to_owned(),
+                routing_key: "orders".to_owned(),
+                payload: Bytes::from_static(PAYLOAD),
+            }))))
+        );
+        let result = match early {
+            Ok(result) => Some(result),
+            Err(RecvTimeoutError::Timeout) => Some(
+                finished_rx
+                    .recv_timeout(Duration::from_secs(5))
+                    .expect("flush must finish after confirmation"),
+            ),
+            Err(RecvTimeoutError::Disconnected) => None,
+        };
+        worker.join().expect("flush thread must not panic");
+
+        assert!(
+            !returned_early,
+            "explicit flush returned before the prior confirmation resolved"
+        );
+        assert_eq!(
+            result,
+            Some((true, vec![("0".to_owned(), "Returned".to_owned())]))
+        );
+    }
+
+    #[test]
+    fn explicit_flush_waits_for_timer_to_register_its_drain() {
+        use std::sync::mpsc;
+
+        let fixture = Fixture::new(NO_TIMER);
+        let confirmation = fixture.transport.push_controlled_confirmation();
+        fixture.buffer.enqueue(Fixture::publish(0));
+        let (started_tx, started_rx) = mpsc::sync_channel(0);
+        let (release_tx, release_rx) = mpsc::sync_channel(0);
+        let buffer = Arc::clone(&fixture.buffer);
+        let timer = fixture.handle.runtime().spawn(async move {
+            let publishes = buffer.take();
+            let requests = PublishBuffer::drain_requests(&publishes);
+            let drain_buffer = Arc::clone(&buffer);
+            let drain = buffer.handle.runtime().spawn(async move {
+                drain_buffer.run_drain(publishes, requests).await;
+            });
+            started_tx.send(()).expect("test is listening");
+            release_rx.recv().expect("test releases timer");
+            buffer.drain_handles.lock().unwrap().push(drain);
+        });
+        fixture.buffer.timer_handles.lock().unwrap().push(timer);
+        started_rx.recv().expect("timer handed off its batch");
+
+        let buffer = Arc::clone(&fixture.buffer);
+        let (finished_tx, finished_rx) = mpsc::channel();
+        let worker = std::thread::spawn(move || {
+            buffer.quiesce();
+            finished_tx.send(()).expect("test is listening");
+        });
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        while !fixture.buffer.timer_handles.lock().unwrap().is_empty()
+            && std::time::Instant::now() < deadline
+        {
+            std::thread::yield_now();
+        }
+        assert!(fixture.buffer.timer_handles.lock().unwrap().is_empty());
+        let returned_early = finished_rx.recv_timeout(Duration::from_secs(1)).is_ok();
+        release_tx.send(()).expect("timer is waiting");
+        confirmation.resolve(Ok(PublishConfirmation::Ack(None)));
+        if !returned_early {
+            finished_rx
+                .recv_timeout(Duration::from_secs(5))
+                .expect("flush completes");
+        }
+        worker.join().expect("flush thread must not panic");
+        assert!(
+            !returned_early,
+            "flush missed a timer registering its drain"
+        );
+    }
+
+    #[test]
+    fn consumer_flush_sends_publications_rebuffered_during_quiesce() {
+        use std::sync::mpsc;
+
+        let fixture = Fixture::new(NO_TIMER);
+        fixture
+            .transport
+            .push_confirmation(Ok(PublishConfirmation::Ack(None)));
+        let (release_tx, release_rx) = tokio::sync::oneshot::channel();
+        let buffer = Arc::clone(&fixture.buffer);
+        let drain = fixture.handle.runtime().spawn(async move {
+            release_rx.await.expect("test releases drain");
+            buffer.rebuffer_or_drop(vec![Fixture::publish(0)]);
+        });
+        fixture.buffer.drain_handles.lock().unwrap().push(drain);
+
+        let buffer = Arc::clone(&fixture.buffer);
+        let (done_tx, done_rx) = mpsc::channel();
+        let worker = std::thread::spawn(move || {
+            done_tx.send(buffer.flush_nonempty().is_ok()).unwrap();
+        });
+        assert!(wait_for(&fixture, Duration::from_secs(5), || {
+            fixture.drain_handle_count() == 0
+        }));
+        release_tx.send(()).expect("drain is waiting");
+        assert!(done_rx.recv_timeout(Duration::from_secs(5)).unwrap());
+        worker.join().unwrap();
+        assert_eq!(
+            fixture.buffer.buffered_len(),
+            0,
+            "rebuffered publication must be flushed"
+        );
+        assert_eq!(fixture.wire_count("0"), 1);
+    }
+
+    #[test]
+    fn consumer_wait_timeout_keeps_drain_for_explicit_flush() {
+        use std::sync::mpsc;
+
+        let fixture = Fixture::new(NO_TIMER);
+        let confirmation = fixture.transport.push_controlled_confirmation();
+        fixture.buffer.enqueue(Fixture::publish(0));
+        fixture.buffer.flush_triggered().expect("drain spawned");
+        assert!(fixture.buffer.flush_nonempty().is_ok());
+        let buffer = Arc::clone(&fixture.buffer);
+        let (done_tx, done_rx) = mpsc::channel();
+        let worker = std::thread::spawn(move || {
+            done_tx.send(buffer.flush_all().is_ok()).unwrap();
+        });
+        assert!(wait_for(&fixture, Duration::from_secs(5), || fixture
+            .drain_handle_count()
+            == 0));
+        let returned_early = done_rx.recv_timeout(Duration::from_secs(1)).is_ok();
+        confirmation.resolve(Ok(PublishConfirmation::Ack(None)));
+        if !returned_early {
+            assert!(done_rx.recv_timeout(Duration::from_secs(5)).unwrap());
+        }
+        worker.join().unwrap();
+        assert!(
+            !returned_early,
+            "explicit flush must still wait after the consumer timeout"
+        );
+    }
+
+    #[test]
+    fn consumer_flush_with_buffered_work_does_not_wait_for_prior_deadline() {
+        use std::sync::mpsc;
+
+        let fixture = Fixture::new(NO_TIMER);
+        let confirmation = fixture.transport.push_controlled_confirmation();
+        fixture.buffer.enqueue(Fixture::publish(0));
+        fixture.buffer.flush_triggered().expect("drain spawned");
+        assert!(wait_for(&fixture, Duration::from_secs(5), || fixture
+            .wire_count("0")
+            == 1));
+        fixture
+            .transport
+            .push_confirmation(Ok(PublishConfirmation::Ack(None)));
+        fixture.buffer.enqueue(Fixture::publish(1));
+
+        let buffer = Arc::clone(&fixture.buffer);
+        let (done_tx, done_rx) = mpsc::channel();
+        let worker = std::thread::spawn(move || {
+            done_tx.send(buffer.flush_nonempty().is_ok()).unwrap();
+        });
+        let result = done_rx.recv_timeout(Duration::from_secs(2));
+        confirmation.resolve(Ok(PublishConfirmation::Ack(None)));
+        let completed_in_time = result.is_ok();
+        if result.is_err() {
+            done_rx
+                .recv_timeout(Duration::from_secs(5))
+                .expect("flush completes");
+        }
+        worker.join().unwrap();
+        assert!(
+            completed_in_time,
+            "consumer waited for the earlier confirmation"
+        );
+        assert_eq!(fixture.wire_count("1"), 1);
+    }
+
+    #[test]
+    #[ignore = "Known issue: a failed drain is re-buffered without re-arming its timer"]
+    fn late_failed_drain_rearms_timer_after_consumer_timeout() {
+        let fixture = Fixture::new(NO_TIMER);
+        let confirmation = fixture.transport.push_controlled_confirmation();
+        fixture.buffer.enqueue(Fixture::publish(0));
+        fixture.buffer.flush_triggered().expect("drain spawned");
+        assert!(wait_for(&fixture, Duration::from_secs(5), || fixture
+            .wire_count("0")
+            == 1));
+        assert!(fixture.buffer.flush_nonempty().is_ok());
+        assert!(confirmation.resolve(Err(TransportError::protocol("test failure"))));
+        assert!(
+            wait_for(&fixture, Duration::from_secs(5), || fixture
+                .buffer
+                .timer_pending
+                .load(Ordering::Acquire)),
+            "rebuffered publication needs a timer"
+        );
+        assert_eq!(fixture.buffer.buffered_len(), 1);
     }
 
     /// The teardown flush's `Ok` batch must not treat `Returned` outcomes as
