@@ -306,8 +306,8 @@ class RabbitMqQueue extends Queue implements ClearableQueue, QueueContract
      * {@see BATCH_MAX_PAYLOAD_BYTES}) instead of one oversized call the
      * native layer would reject wholesale. Delivery stays at-least-once
      * with partial success: a chunk that fails after earlier chunks were
-     * published keeps those publications, and the caller retry re-publishes
-     * every job — the stable message_id keeps the duplicates identifiable.
+     * published keeps those publications. A new bulk call normally creates
+     * new payload UUIDs; use a durable business key to identify duplicates.
      *
      * @param  array<array-key, \Closure|string|object>|string  $jobs
      * @param  mixed  $data
@@ -451,9 +451,9 @@ class RabbitMqQueue extends Queue implements ClearableQueue, QueueContract
      * firing its batch events per chunk), and settlement errors drain after
      * every chunk so a pipelined publish failure surfaces with its chunk
      * instead of deferring past the whole bulk. A chunk that fails after
-     * earlier chunks were published keeps those publications: delivery is
-     * at-least-once, the caller retry re-publishes, and the stable
-     * message_id keeps the duplicates identifiable.
+     * earlier chunks were published keeps those publications. A new bulk
+     * call normally creates new payload UUIDs; identify logical retries with a
+     * durable business key rather than relying on the generated message_id.
      *
      * @param  list<array{job: mixed, delay: mixed, payload: string, native: array<string, mixed>}>  $messages
      * @return list<string>
