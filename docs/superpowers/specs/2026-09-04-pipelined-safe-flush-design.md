@@ -97,6 +97,14 @@ its confirmation: the pre-fix extension returns success, while the fixed
 extension waits and reports the confirmation timeout. The experiment checks
 lab identity and deletes its uniquely named resources.
 
+The opt-in `crates/rabbit-rs-php/tests/Experiments/timer-saturation.php` holds
+confirmations for eight distinct batches. Before the timer admission fix, the
+ninth publication leaves the buffer while awaiting a permit; after the fix, it
+stays buffered under backpressure and is sent when a slot becomes available.
+The test observes broker deliveries and native counters; it infers drain-slot
+occupancy rather than observing permits directly. It checks lab identity and
+cleans up its uniquely named resources.
+
 ### Bounded intake and backpressure
 
 - PHP intake bounds unchanged: `PUBLISH_BUFFER_MAX_MESSAGES` (4096) /
