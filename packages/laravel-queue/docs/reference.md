@@ -165,7 +165,7 @@ $messageIds = Queue::connection('rabbit-rs')->bulk([
 
 Bulk publishing sends the immediate jobs through `publishBatch` in chunks that respect the native batch bounds: at most **256 messages** and **1 MiB of cumulative payload** per native call. The native layer rejects any single call beyond either bound wholesale (validation precedes send: nothing is published), so a bulk past the bounds is split into consecutive calls; a bulk within the bounds stays a single call. A single payload larger than 1 MiB cannot be split — its chunk fails with the native per-message error naming the limit.
 
-Bulk publication can have **partial success**: if a chunk fails after earlier chunks were published, those publications remain and the failure surfaces to the caller. A new `bulk()` call normally creates new Laravel payload UUIDs and can publish those jobs again with different `message_id` values. Use a durable business identifier in each job to recognize logical duplicates across separate calls. Recovery replay of the same prepared publication retains its original `message_id`.
+Bulk publication can have **partial success**: if a chunk fails after earlier chunks were published, those publications are not rolled back and may already have been delivered. A new `bulk()` call normally creates new Laravel payload UUIDs and can publish those jobs again with different `message_id` values. Give each business operation a durable identifier that is reused for retries and differs for separate operations. Recovery replay of the same prepared publication retains its original `message_id`.
 
 Jobs marked `dispatchAfterCommit` are deferred to the transaction commit callback (chunked the same way at commit time).
 
@@ -288,7 +288,7 @@ $pool->onBackpressure(function (string $broker, int $inFlight, int $capacity): v
 
 `RabbitMqJob` extends `Illuminate\Queue\Jobs\Job` and implements:
 
-- `getJobId()` — returns the stable `message_id` (UUID from Laravel payload)
+- `getJobId()` — returns the publication's `message_id`, normally the Laravel payload UUID; raw publishes can supply an ID or use a generated one
 - `getRawBody()` — returns the raw payload string
 - `attempts()` — returns the delivery attempt count (from `x-acquired-count` / `x-delivery-count` headers)
 - `delete()` — sends `basic.ack` and releases the delivery handle

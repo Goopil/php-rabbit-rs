@@ -305,8 +305,8 @@ class RabbitMqQueue extends Queue implements ClearableQueue, QueueContract
      * the native batch bounds ({@see BATCH_MAX_MESSAGES},
      * {@see BATCH_MAX_PAYLOAD_BYTES}) instead of one oversized call the
      * native layer would reject wholesale. Delivery stays at-least-once
-     * with partial success: a chunk that fails after earlier chunks were
-     * published keeps those publications. A new bulk call normally creates
+     * with partial success: if a chunk fails, earlier publications are not
+     * rolled back. A new bulk call normally creates
      * new payload UUIDs; use a durable business key to identify duplicates.
      *
      * @param  array<array-key, \Closure|string|object>|string  $jobs
@@ -450,8 +450,8 @@ class RabbitMqQueue extends Queue implements ClearableQueue, QueueContract
      * Each chunk is a regular `publishBatch` (the Horizon subclass keeps
      * firing its batch events per chunk), and settlement errors drain after
      * every chunk so a pipelined publish failure surfaces with its chunk
-     * instead of deferring past the whole bulk. A chunk that fails after
-     * earlier chunks were published keeps those publications. A new bulk
+     * instead of deferring past the whole bulk. A chunk failure does not
+     * roll back earlier publications. A new bulk
      * call normally creates new payload UUIDs; identify logical retries with a
      * durable business key rather than relying on the generated message_id.
      *
