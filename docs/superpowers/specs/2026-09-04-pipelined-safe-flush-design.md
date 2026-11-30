@@ -108,15 +108,14 @@ lab identity and deletes its uniquely named resources.
   `try_publish` with `Backpressure`, and the drain re-buffers the whole
   batch (conservative superset, #83 contract), pushing back on the producer.
 - Concurrent spawned drains are explicitly capped (semaphore, 8). When the
-  cap is hit the flushing `publish()` waits briefly for a slot. Timer-driven
-  tasks may still wait for a slot while retaining a batch; their admission is
-  not strictly bounded and remains an open issue.
+  cap is hit the flushing `publish()` waits briefly for a slot. At most one
+  timer waits for a slot, and its publications remain in the buffer.
 
 ### Memory bound
 
 The buffer, active-drain semaphore, and actor windows have individual
-limits. They do not establish a total memory bound while timer-driven tasks
-can retain batches waiting for a drain slot.
+limits. Re-buffered publications can exceed the buffer ceiling; these limits
+alone do not establish a strict total memory bound.
 
 ## 3. Outcome surfacing contract (what the prototype dropped)
 
