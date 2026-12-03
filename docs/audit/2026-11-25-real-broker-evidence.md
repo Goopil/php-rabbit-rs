@@ -1,0 +1,82 @@
+# Real-Broker Reliability Evidence
+
+## Run 2026-11-26: initial plugin and TTL binding experiments
+
+- Tested revision: `778ec9d043b93110f1f6cbfee4ff3f8cfcbba51b` (`origin/main` as locally fetched); branch `test/broker-reliability`. The test files were uncommitted additions at the time of this run.
+- Environment: isolated Compose project `rabbitrs-audit-7f3e`, three healthy RabbitMQ 4.2.9 nodes, delayed-message plugin 4.2.0, Toxiproxy. PHP dependencies were installed separately in the worktree; the local extension was rebuilt with `extension-tests`.
+- Baseline `rtk ./scripts/check.sh`: failed at `cargo-deny` on `url 2.5.8`, `RUSTSEC-2026-0592`. A separate existing branch `fix/url-rustsec-2026-0592` contains the dependency fix; it was not modified here.
+- Existing `rtk ./scripts/test-laravel.sh tests/Integration/DelayedJobTest.php`: 2 passed, 3 assertions.
+- New `rtk ./scripts/test-laravel.sh tests/Integration/RealBrokerReliabilityTest.php`: 2 passed, 31 assertions. The first verified the returned message ID through a private proxy. The second established an AMQP handshake, applied upstream and downstream timeout toxics, observed the socket close, removed the toxics, and established another handshake. Proxy creation/removal and toxic state were checked via the API.
+
+### Delayed routing when a binding disappears
+
+Command (requires the isolated audit lab and Docker identity checks): `PAYLOAD_AUDIT_CONTAINER=rabbitrs-audit-7f3e-rabbitmq-1-1 rtk ./scripts/test-laravel.sh --with-extension tests/Experiments/DelayedRoutingAcceptanceTest.php`.
+
+For plugin mode, a custom exchange's delayed binding was created explicitly. A confirmed control message arrived with its original ID. A second delayed publication was confirmed; the binding was deleted and its absence verified through management, then restored after seven seconds. The original experiment did not record enough timing information to prove that removal completed before the four-second delay elapsed. No corresponding job arrived during the following ten-second observation window. The acceptance assertion failed at the expected delivery assertion.
+
+For TTL mode the same experiment was repeated with a broker-declared quorum bucket. Management reported `x-message-ttl=5000`, `x-expires=65000`, the expected dead-letter target and no effective policy. The bound control arrived; the second publication was confirmed before its target binding was removed. No corresponding job arrived within ten seconds of restoring the binding. A follow-up isolated TTL-only run reproduced the expected delivery assertion failure (15 assertions); the bucket and destination resources were retained for inspection.
+
+**Interpretation:** These runs did not meet the stated eventual-delivery acceptance window. The original experiment did not prove that binding removal completed before delivery was due, so the timing of the missing-binding fault remains unverified. They do not establish an upper bound on broker latency or prove when a message was discarded. The initial runs did not print individual message IDs; the experiment was subsequently updated to print them. Repeat with verified timing, separately verified at-least-once dead-letter policy and more detailed broker-side evidence before selecting or certifying a correction.
+
+### TTL with an effective at-least-once dead-letter policy
+
+Command: `PAYLOAD_AUDIT_CONTAINER=rabbitrs-audit-7f3e-rabbitmq-1-1 rtk ./scripts/test-laravel.sh --with-extension tests/Experiments/DelayedRoutingAcceptanceTest.php --filter=ttl_at_least_once`.
+
+The experiment created a policy matching only its unique bucket and verified through management that `dead-letter-strategy=at-least-once` and `overflow=reject-publish` were effective. The positive control arrived. A second publication was confirmed with message ID `c2e6638b-f2a4-4563-8fcb-c09c7433940b`; its routing binding was removed and later restored, but the original test did not prove the removal preceded expiry of the five-second message TTL. The job did not arrive during the next 90 seconds. Management polling observed that the bucket disappeared 63.784 seconds after restoration, while the PHP pool was still open. The bucket's recorded `x-expires` was 65 seconds. A previous run with the same effective policy also failed to deliver within 90 seconds.
+
+This narrows the lifecycle risk: turning on the safer dead-letter policy alone did not meet the acceptance test, and the bucket itself disappeared during the observation window. The test does **not** establish whether the message remained in the bucket at the instant of disappearance or whether queue expiry caused its disappearance. Capture broker-side pending dead-letter state and a deletion event before making that causal claim. The test-owned destination and policy remain in the isolated lab for inspection; do not switch off the policy while it might still protect pending work.
+
+An earlier plugin run without a manually created custom delayed binding failed its positive control. Inspection of `topology/plan.rs` shows the plan binds the shared `rabbit-rs.delayed` exchange but does not add bindings for `{custom-exchange}.delayed`. Treat this as a separate candidate finding: add a focused regression with explicit management observations before classifying its scope.
+
+Further source review found that the topology plan explicitly treats custom delayed-exchange bindings as an infrastructure responsibility even in declare mode. The Laravel reference clearly describes this responsibility for external and verify modes, but does not state it equally clearly for declare mode. The earlier failed control therefore establishes a documentation/operational gap, not by itself a violation of the implementation's intended topology contract. Verify management bindings and the documented configuration before deciding whether to change topology behavior.
+
+On 2026-11-27, `DelayedRoutingAcceptanceTest.php --filter='observes custom delayed routing'` passed against the isolated broker (1 test, 7 assertions). After a confirmed plugin-delayed publication on a unique custom route in declare mode, the management API showed that the custom delayed exchange existed but had no binding to the test queue. The test then created and verified the queue-name binding, and the control message arrived with its original ID and was acknowledged. The original test did not record whether the binding was confirmed before the delay elapsed. It does not establish safe routing if the binding disappears later.
+
+## Run 2026-11-27: publish error retention
+
+The focused `PublishErrorRetentionTest.php` passed against the isolated real broker from the remediation worktree (1 test, 5 assertions): three distinct mandatory returns were accounted for, and the native publish-error eviction counter remained zero. This test covers the scenario it exercises, not the separate destructor-time or bounded-queue overflow cases.
+
+## Run 2026-11-27: pool recovery through Toxiproxy
+
+After updating the investigation branch to include main revision `1c1aea2ace67b2fc486f521495c7d9865f51f0d3`, all three `RealBrokerReliabilityTest.php` scenarios passed against the isolated lab (62 assertions). The recovery scenario publishes a control message, cuts both proxy directions, observes a non-ready pool state, accepts a second message into the local publish buffer during the outage, restores the proxy, observes a reconnect and ready state, and consumes both messages with distinct original IDs. It allows duplicate deliveries and does not acknowledge the control immediately before the cut. The tests create unique queues and proxies, verify their deletion, and do not rewrite the vhost's shared permissions.
+
+A fourth scenario then established a consumer, received a uniquely identified publication without acknowledging it, cut and restored both proxy directions, and observed the pool reconnect. The broker redelivered the same ID and payload after recovery, with the Laravel attempt count increasing from one to more than one; the replacement delivery was acknowledged. The complete file passed four tests with 88 assertions. This observation does not test an acknowledgement issued with the stale pre-outage delivery token.
+
+The second publication was deliberately held in the local buffer until after recovery. This proves this buffered-outage path; it does **not** establish replay of an unconfirmed publication that had already reached the broker before the cut, nor durability across process termination. Those cases remain open.
+
+### Cleanup limitation
+
+RabbitMQ 4.2.9 rejected both `if-unused=true` and `if-empty=true` queue-delete options for quorum queues with HTTP 400. The original TTL test's cleanup assertion therefore masked its main delivery failure. The experiment now retains TTL resources instead of forcing deletion. Do not run the lab's `down -v` scripts against a shared Compose project. The owned isolated lab remains available for inspection; cleanup requires verifying ownership and an explicit safe lifecycle for the retained test messages.
+
+## Laravel failed-job persistence for raw JSON without UUID
+
+On 2026-11-29, against revision `8e3d1110fe7877671e44ec1b27dde2346eaba809`, the opt-in `tests/Experiments/PayloadWorkerFailureTest.php` characterization used Laravel's real `Worker` and `DatabaseUuidFailedJobProvider`, an in-memory SQLite `failed_jobs` table, and a fake native delivery. For the raw JSON body `{}` with one allowed attempt, the provider raised an `ErrorException` on the missing `uuid`, no failed-job row was inserted, and the delivery fake observed one ACK request. The characterization passed (1 test, 4 assertions); the separate acceptance assertion that a delivery must either be persisted or not acknowledged failed.
+
+The separate opt-in `PayloadBrokerAuditTest.php` repeated the scenario against RabbitMQ 4.2.9 using the extension built from revision `85754a0d52f45720a388f4231899218f1259d8e1` (2 tests passed). It called `Worker::process` with an explicit failed-job provider listener; it did not exercise the complete `queue:work` command. The job arrived on its first attempt, failed on missing `job`, and failed-job persistence then failed on missing `uuid`. The native ACK counter increased and no `failed_jobs` row existed. After the consumer closed, broker-side `rabbitmqctl` reported zero consumers and unacknowledged messages, and no redelivery was observed over three seconds. An unacknowledged control was redelivered after closure. The native counter records successful transport settlement, not an AMQP confirmation of the ACK; the broker observations and control support loss in this tested scenario, within the observation window.
+
+Both experiments are excluded from the regular suite and characterize pre-fix behavior; update them when that behavior changes. A proposed constructor-level validation was rejected because `pop()` is also used by custom consumers of raw JSON; a later `fire()`-level prototype did not solve failure-provider persistence or Horizon events and remains unpublished. A safe fix needs to preserve raw-consumer compatibility and account for persistence failures before terminal settlement. Laravel's shared failure ordering also warrants a separate test for a valid job when its failure provider is unavailable.
+
+Commands, from `packages/laravel-queue` without the native extension:
+
+```bash
+php vendor/bin/pest tests/Experiments/PayloadWorkerFailureTest.php --filter='characterizes an ACK call'
+php vendor/bin/pest tests/Experiments/PayloadWorkerFailureTest.php --filter='requires a failed raw payload'
+```
+
+The second command is an intentionally failing acceptance check until remediation. The characterization asserts the observed pre-fix behavior and must be updated when that behavior changes; do not run the whole experiment as a permanent green CI gate.
+
+The broker experiment is specific to the isolated audit lab. Build the extension first, then from `packages/laravel-queue` run:
+
+```bash
+PAYLOAD_AUDIT_CONTAINER=rabbitrs-audit-7f3e-rabbitmq-1-1 php -d extension=../../target/debug/librabbit_rs_php.dylib vendor/bin/pest tests/Experiments/PayloadBrokerAuditTest.php
+```
+
+This command assumes macOS, a local Docker daemon and no intermediary proxy on the broker ports. Use the platform-specific extension artifact where applicable. Before creating or deleting a uniquely named queue, the test verifies the container identity, Compose labels, host ports and management node. It does not alter vhost permissions. The tests invoke `rabbitmqctl` in the named lab container to obtain counters unavailable through this lab's management API.
+
+## Open investigations
+
+- Inspect the broker-side pending dead-letter state and queue deletion event under the test-scoped at-least-once policy; test a missing DLQ destination separately.
+- Investigate `x-expires` after all publishers stop and after bucket configuration rotation; an empty queue disappearing does not prove loss.
+- Test classic-queue retries, invalid Laravel payloads, multiple asynchronous errors, and bulk partial success with real broker evidence.
+- Exercise plugin and auto-mode resolution without the plugin; use a separate owned Compose project or a serial profile transition after checking lab ownership.
+- Capture baseline and post-change performance measurements. No performance gain has been measured yet.
