@@ -59,7 +59,7 @@ pub(crate) const TEARDOWN_FLUSH_BUDGET: Duration = Duration::from_millis(500);
 const MAX_CONCURRENT_DRAINS: usize = 8;
 /// Cap on pending error records awaiting PHP surfacing. On overflow the
 /// oldest record is evicted and counted in `dropped_error_records_total`
-/// (surfaced by `stats()`), so records are never lost silently.
+/// (surfaced by `stats()` and `droppedErrorRecordsTotal()`).
 const MAX_PENDING_ERRORS: usize = 4096;
 
 /// One non-confirmed publish outcome awaiting PHP surfacing.
@@ -184,7 +184,7 @@ impl PublishBuffer {
     ///
     /// The queue is bounded: past [`MAX_PENDING_ERRORS`] the oldest record
     /// is evicted and counted, so a drain storm can never grow memory
-    /// unbounded and the loss remains observable via `stats()`.
+    /// unbounded and the loss remains observable via the pool's counter.
     fn record_error(&self, error: PendingPublishError) {
         let mut pending = self
             .pending_errors
@@ -1064,6 +1064,37 @@ mod tests {
                 tokio::time::sleep(Duration::from_millis(2)).await;
             }
         })
+    }
+
+    #[test]
+    fn close_flush_counts_evicted_error_records() {
+        let fixture = Fixture::new(NO_TIMER);
+        for id in 0..MAX_PENDING_ERRORS {
+            fixture.buffer.record_error(PendingPublishError {
+                message_id: id.to_string(),
+                kind: "Returned".to_owned(),
+                message: "unroutable".to_owned(),
+            });
+        }
+        fixture
+            .transport
+            .push_confirmation(Ok(PublishConfirmation::Ack(Some(ReturnedMessage {
+                reply_code: 312,
+                reply_text: "NO_ROUTE".to_owned(),
+                exchange: "jobs".to_owned(),
+                routing_key: "orders".to_owned(),
+                payload: Bytes::from_static(PAYLOAD),
+            }))));
+        fixture.buffer.enqueue(Fixture::publish(9999));
+
+        fixture.buffer.flush_all_for_close().expect("close flush");
+
+        assert_eq!(fixture.buffer.dropped_error_records(), 1);
+        let errors = fixture.buffer.take_errors();
+        assert_eq!(errors.len(), MAX_PENDING_ERRORS);
+        assert_eq!(errors.first().unwrap().message_id, "1");
+        assert_eq!(errors.last().unwrap().message_id, "9999");
+        assert_eq!(fixture.buffer.dropped_error_records(), 1);
     }
 
     /// Sustained pipelined flushing without any `quiesce()` must not
