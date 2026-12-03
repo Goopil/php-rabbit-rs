@@ -88,6 +88,13 @@ struct Buffered {
     bytes: usize,
 }
 
+#[derive(Default)]
+struct TimerState {
+    handles: Vec<JoinHandle<()>>,
+    // Timed-out quiesce can restore a handle without restoring its ownership.
+    owner: Option<tokio::task::Id>,
+}
+
 /// Shared publish buffer with batched flush semantics.
 pub struct PublishBuffer {
     client: Arc<ClientPool>,
@@ -108,7 +115,7 @@ pub struct PublishBuffer {
     /// Spawned deadline timers, abortable while they sleep: `quiesce`
     /// cancels them so an explicit flush keeps full-deadline semantics over
     /// the still-buffered batch (a timer never holds a taken batch).
-    timer_handles: std::sync::Mutex<Vec<JoinHandle<()>>>,
+    timer_handles: std::sync::Mutex<TimerState>,
     /// Bounded concurrent spawned drains (backpressure when the pipeline
     /// falls behind production).
     drain_permits: Arc<tokio::sync::Semaphore>,
@@ -116,10 +123,27 @@ pub struct PublishBuffer {
     /// count their publications as dropped instead of re-buffering them
     /// into a buffer nobody will flush again.
     tearing_down: AtomicBool,
-    /// Set while a timer task is scheduled to enforce the current batch's
-    /// interval deadline. The flag keeps one timer per batch: the deadline
-    /// covers every publication enqueued before it fires.
-    timer_pending: AtomicBool,
+    #[cfg(test)]
+    timer_saturation_hook: std::sync::Mutex<
+        Option<(
+            std::sync::mpsc::SyncSender<()>,
+            std::sync::mpsc::Receiver<()>,
+        )>,
+    >,
+    #[cfg(test)]
+    timer_start_hook: std::sync::Mutex<
+        Option<(
+            std::sync::mpsc::SyncSender<()>,
+            std::sync::mpsc::Receiver<()>,
+        )>,
+    >,
+    #[cfg(test)]
+    timer_permit_hook: std::sync::Mutex<
+        Option<(
+            std::sync::mpsc::SyncSender<()>,
+            std::sync::mpsc::Receiver<()>,
+        )>,
+    >,
     /// Time-based flush trigger interval. Wired from the validated
     /// configuration (`publisher.flush_interval`, default 1 millisecond —
     /// issue #194); the test surface overrides it so tests can fill the
@@ -149,10 +173,15 @@ impl PublishBuffer {
             pending_errors: std::sync::Mutex::new(VecDeque::new()),
             dropped_error_records: AtomicU64::new(0),
             drain_handles: std::sync::Mutex::new(Vec::new()),
-            timer_handles: std::sync::Mutex::new(Vec::new()),
+            timer_handles: std::sync::Mutex::new(TimerState::default()),
             drain_permits: Arc::new(tokio::sync::Semaphore::new(MAX_CONCURRENT_DRAINS)),
             tearing_down: AtomicBool::new(false),
-            timer_pending: AtomicBool::new(false),
+            #[cfg(test)]
+            timer_saturation_hook: std::sync::Mutex::new(None),
+            #[cfg(test)]
+            timer_start_hook: std::sync::Mutex::new(None),
+            #[cfg(test)]
+            timer_permit_hook: std::sync::Mutex::new(None),
             flush_interval,
             flush_threshold: BUFFER_THRESHOLD,
         }
@@ -373,12 +402,12 @@ impl PublishBuffer {
         self.handle.runtime().block_on(async {
             loop {
                 let timers = {
-                    let mut handles = self
+                    let mut timers = self
                         .timer_handles
                         .lock()
                         .expect("timer handles mutex poisoned");
-                    self.timer_pending.store(false, Ordering::Release);
-                    std::mem::take(&mut *handles)
+                    timers.owner = None;
+                    std::mem::take(&mut timers.handles)
                 };
                 for timer in &timers {
                     timer.abort();
@@ -393,8 +422,8 @@ impl PublishBuffer {
                                 .timer_handles
                                 .lock()
                                 .expect("timer handles mutex poisoned");
-                            handles.push(timer);
-                            handles.extend(timers);
+                            handles.handles.push(timer);
+                            handles.handles.extend(timers);
                             return;
                         }
                     } else {
@@ -408,7 +437,16 @@ impl PublishBuffer {
                         .expect("drain handles mutex poisoned"),
                 );
                 if handles.is_empty() {
-                    return;
+                    if self
+                        .timer_handles
+                        .lock()
+                        .expect("timer handles mutex poisoned")
+                        .handles
+                        .is_empty()
+                    {
+                        return;
+                    }
+                    continue;
                 }
                 let mut handles = handles.into_iter();
                 while let Some(mut handle) = handles.next() {
@@ -605,11 +643,11 @@ impl PublishBuffer {
     ///
     /// Panics if the timer-handle mutex was poisoned by a panicked drain.
     pub fn ensure_flush_timer(self: &Arc<Self>) {
-        let mut handles = self
+        let mut timers = self
             .timer_handles
             .lock()
             .expect("timer handles mutex poisoned");
-        if self.timer_pending.swap(true, Ordering::AcqRel) {
+        if timers.owner.is_some() {
             // A timer already covers the current batch: its deadline is the
             // oldest publication's, so the whole batch flushes on time.
             return;
@@ -618,13 +656,26 @@ impl PublishBuffer {
         let task = self.handle.runtime().spawn(async move {
             buffer.run_flush_timer().await;
         });
+        timers.owner = Some(task.id());
         {
             // Bounded tracking: a finished (fired or aborted) timer handle is
             // pruned when the next timer is armed, so repeated arm/fire
             // cycles cannot accumulate handles.
-            handles.push(task);
-            handles.retain(|handle| !handle.is_finished());
+            timers.handles.push(task);
+            timers.handles.retain(|handle| !handle.is_finished());
         }
+    }
+
+    fn release_timer(&self) -> bool {
+        let mut timers = self
+            .timer_handles
+            .lock()
+            .expect("timer handles mutex poisoned");
+        if timers.owner != Some(tokio::task::id()) {
+            return false;
+        }
+        timers.owner = None;
+        true
     }
 
     /// Enforces the armed batch deadline (runs on the runtime).
@@ -637,13 +688,67 @@ impl PublishBuffer {
     /// batch stays buffered, and the synchronous flush owns it.
     async fn run_flush_timer(self: Arc<Self>) {
         tokio::time::sleep(self.flush_interval).await;
-        self.timer_pending.store(false, Ordering::Release);
+        #[cfg(test)]
+        if let Some((started, release)) = self.timer_start_hook.lock().unwrap().take() {
+            started.send(()).unwrap();
+            let _ = release.recv_timeout(Duration::from_secs(3));
+        }
         if !self.should_flush() {
+            if !self.release_timer() {
+                return;
+            }
+            if !self.is_empty() {
+                self.ensure_flush_timer();
+            }
             return;
         }
+        let permit = tokio::time::timeout(
+            TEARDOWN_FLUSH_BUDGET,
+            self.drain_permits.clone().acquire_owned(),
+        )
+        .await;
+        let Ok(Ok(permit)) = permit else {
+            #[cfg(test)]
+            if let Some((started, release)) = self.timer_saturation_hook.lock().unwrap().take() {
+                started.send(()).unwrap();
+                let _ = release.recv_timeout(Duration::from_secs(3));
+            }
+            if !self.release_timer() {
+                return;
+            }
+            let message_id = self
+                .buffer
+                .lock()
+                .expect("publish buffer mutex poisoned")
+                .publishes
+                .first()
+                .map(|publish| publish.request.properties.message_id.as_ref().to_owned());
+            if let Some(message_id) = message_id {
+                self.ensure_flush_timer();
+                self.record_error(PendingPublishError {
+                    message_id,
+                    kind: "Backpressure".to_owned(),
+                    message: "publish drain pipeline is saturated; retry after flush".to_owned(),
+                });
+            }
+            return;
+        };
+        #[cfg(test)]
+        if let Some((started, release)) = self.timer_permit_hook.lock().unwrap().take() {
+            started.send(()).unwrap();
+            let _ = release.recv_timeout(Duration::from_secs(3));
+        }
+        let mut timers = self
+            .timer_handles
+            .lock()
+            .expect("timer handles mutex poisoned");
+        if timers.owner != Some(tokio::task::id()) {
+            return;
+        }
+        // Register the drain before quiesce can revoke this timer's ownership.
         let buffer = Arc::clone(&self);
         let task = self.handle.runtime().spawn(async move {
-            buffer.run_timer_drain().await;
+            buffer.run_timer_drain(permit).await;
         });
         {
             // Same bounded tracking as `flush_pipelined`: prune completed
@@ -656,43 +761,17 @@ impl PublishBuffer {
             handles.push(task);
             handles.retain(|handle| !handle.is_finished());
         }
+        timers.owner = None;
     }
 
     /// Timer-initiated pipelined drain (runs on the runtime). Mirrors
-    /// `flush_pipelined` without its synchronous permit wait: this task
-    /// already runs on the runtime, where `block_on` would panic. On
-    /// saturation the batch is re-buffered with a fresh flush timer armed and
-    /// the backpressure surfaces at the next operation, like every other
-    /// non-confirmed outcome.
-    async fn run_timer_drain(self: Arc<Self>) {
+    /// `flush_pipelined` after the timer has acquired its drain permit.
+    async fn run_timer_drain(self: Arc<Self>, _permit: tokio::sync::OwnedSemaphorePermit) {
         let publishes = self.take();
         if publishes.is_empty() {
             return;
         }
         let requests = Self::drain_requests(&publishes);
-        let permit = tokio::time::timeout(
-            TEARDOWN_FLUSH_BUDGET,
-            self.drain_permits.clone().acquire_owned(),
-        )
-        .await;
-        let Ok(Ok(permit)) = permit else {
-            let message_id = publishes
-                .first()
-                .map(|publish| publish.request.properties.message_id.as_ref().to_owned())
-                .unwrap_or_default();
-            self.rebuffer_or_drop(publishes);
-            // Same interval contract as the synchronous saturation path: the
-            // re-buffered batch keeps a flush timer armed (idempotent — the
-            // timer that spawned this drain already cleared `timer_pending`).
-            self.ensure_flush_timer();
-            self.record_error(PendingPublishError {
-                message_id,
-                kind: "Backpressure".to_owned(),
-                message: "publish drain pipeline is saturated; retry after flush".to_owned(),
-            });
-            return;
-        };
-        let _permit = permit;
         self.run_drain(publishes, requests).await;
     }
 
@@ -928,12 +1007,12 @@ mod tests {
     }
 
     /// The production runtime shape: a single-worker multi-thread runtime.
-    struct BackgroundRuntimeFactory;
+    struct BackgroundRuntimeFactory(usize);
 
     impl RuntimeFactory for BackgroundRuntimeFactory {
         fn create(&self) -> std::io::Result<tokio::runtime::Runtime> {
             tokio::runtime::Builder::new_multi_thread()
-                .worker_threads(1)
+                .worker_threads(self.0)
                 .enable_all()
                 .build()
         }
@@ -952,10 +1031,14 @@ mod tests {
 
     impl Fixture {
         fn new(flush_interval: Duration) -> Self {
+            Self::with_workers(flush_interval, 1)
+        }
+
+        fn with_workers(flush_interval: Duration, workers: usize) -> Self {
             let transport = Arc::new(MockTransport::default());
             let registry = RuntimeRegistry::with_dependencies(
                 Arc::new(FixedPid),
-                Arc::new(BackgroundRuntimeFactory),
+                Arc::new(BackgroundRuntimeFactory(workers)),
             );
             let config: Arc<rabbit_rs_core::config::ValidatedConfig> = Config {
                 brokers: vec![BrokerConfig {
@@ -1043,6 +1126,10 @@ mod tests {
                 .expect("drain handles mutex poisoned")
                 .len()
         }
+
+        fn timer_pending(&self) -> bool {
+            self.buffer.timer_handles.lock().unwrap().owner.is_some()
+        }
     }
 
     /// Bounded real-time wait for `condition`. The buffer's `block_on` facade
@@ -1064,6 +1151,20 @@ mod tests {
                 tokio::time::sleep(Duration::from_millis(2)).await;
             }
         })
+    }
+
+    fn start_timer_waiting_for_permit(fixture: &Fixture) {
+        let (started_tx, started_rx) = std::sync::mpsc::sync_channel(0);
+        let (release_tx, release_rx) = std::sync::mpsc::sync_channel(0);
+        *fixture.buffer.timer_start_hook.lock().unwrap() = Some((started_tx, release_rx));
+        fixture.buffer.ensure_flush_timer();
+        started_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+        release_tx.send(()).unwrap();
+        let (marker_tx, marker_rx) = std::sync::mpsc::channel();
+        fixture.handle.runtime().spawn(async move {
+            marker_tx.send(()).unwrap();
+        });
+        marker_rx.recv_timeout(Duration::from_secs(2)).unwrap();
     }
 
     #[test]
@@ -1121,6 +1222,379 @@ mod tests {
         assert_eq!(fixture.buffer.dropped_publications(), 0);
     }
 
+    #[test]
+    fn timer_keeps_batches_buffered_until_a_drain_slot_is_available() {
+        let fixture = Fixture::new(SHORT_INTERVAL);
+        let mut permits: Vec<_> = (0..MAX_CONCURRENT_DRAINS)
+            .map(|_| {
+                fixture
+                    .buffer
+                    .drain_permits
+                    .clone()
+                    .try_acquire_owned()
+                    .expect("available drain permit")
+            })
+            .collect();
+
+        for id in 0..3 {
+            fixture.buffer.enqueue(Fixture::publish(id));
+            fixture.buffer.ensure_flush_timer();
+            assert!(wait_for(&fixture, Duration::from_secs(2), || {
+                fixture.drain_handle_count() > id as usize
+                    || fixture.buffer.pending_errors.lock().unwrap().len() > id as usize
+            }));
+        }
+
+        assert_eq!(
+            fixture.buffer.buffered_len(),
+            3,
+            "timer extracted work while saturated"
+        );
+        assert_eq!(fixture.drain_handle_count(), 0);
+        assert!(fixture.timer_pending());
+        for _ in 0..3 {
+            fixture
+                .transport
+                .push_confirmation(Ok(PublishConfirmation::Ack(None)));
+        }
+        drop(permits.pop());
+        assert!(wait_for(&fixture, Duration::from_secs(5), || {
+            fixture.wire_ids().len() == 3
+        }));
+        assert_eq!(fixture.buffer.buffered_len(), 0);
+        assert_eq!(fixture.buffer.dropped_publications(), 0);
+    }
+
+    #[test]
+    fn timer_rearms_when_a_batch_arrives_during_saturation_timeout() {
+        let fixture = Fixture::new(SHORT_INTERVAL);
+        let permits: Vec<_> = (0..MAX_CONCURRENT_DRAINS)
+            .map(|_| {
+                fixture
+                    .buffer
+                    .drain_permits
+                    .clone()
+                    .try_acquire_owned()
+                    .unwrap()
+            })
+            .collect();
+        let (started_tx, started_rx) = std::sync::mpsc::sync_channel(0);
+        let (release_tx, release_rx) = std::sync::mpsc::sync_channel(0);
+        *fixture.buffer.timer_saturation_hook.lock().unwrap() = Some((started_tx, release_rx));
+        fixture.buffer.enqueue(Fixture::publish(0));
+        let batch = fixture.buffer.take();
+        fixture.buffer.ensure_flush_timer();
+        let timer = fixture
+            .buffer
+            .timer_handles
+            .lock()
+            .unwrap()
+            .handles
+            .last()
+            .unwrap()
+            .abort_handle();
+        started_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+        fixture.buffer.rebuffer_or_drop(batch);
+        fixture.buffer.ensure_flush_timer();
+        release_tx.send(()).unwrap();
+        assert!(wait_for(&fixture, Duration::from_secs(2), || timer.is_finished()));
+        assert!(fixture.timer_pending(), "new batch lost its timer");
+        fixture
+            .transport
+            .push_confirmation(Ok(PublishConfirmation::Ack(None)));
+        drop(permits);
+        assert!(wait_for(&fixture, Duration::from_secs(5), || fixture
+            .wire_count("0")
+            == 1));
+    }
+
+    #[test]
+    fn timer_rearms_if_an_older_batch_was_flushed_before_it_fired() {
+        let fixture = Fixture::new(SHORT_INTERVAL);
+        let (started_tx, started_rx) = std::sync::mpsc::sync_channel(0);
+        let (release_tx, release_rx) = std::sync::mpsc::sync_channel(0);
+        *fixture.buffer.timer_start_hook.lock().unwrap() = Some((started_tx, release_rx));
+        for _ in 0..2 {
+            fixture
+                .transport
+                .push_confirmation(Ok(PublishConfirmation::Ack(None)));
+        }
+        fixture.buffer.enqueue(Fixture::publish(0));
+        fixture.buffer.ensure_flush_timer();
+        let timer = fixture
+            .buffer
+            .timer_handles
+            .lock()
+            .unwrap()
+            .handles
+            .last()
+            .unwrap()
+            .abort_handle();
+        started_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+        fixture.buffer.flush_triggered().unwrap();
+        fixture.buffer.enqueue(Fixture::publish(1));
+        fixture.buffer.ensure_flush_timer();
+        *fixture.buffer.last_flush.lock().unwrap() = Some(Instant::now() + Duration::from_secs(60));
+        release_tx.send(()).unwrap();
+        assert!(wait_for(&fixture, Duration::from_secs(2), || timer.is_finished()));
+        assert!(fixture.timer_pending(), "new batch lost its timer");
+        *fixture.buffer.last_flush.lock().unwrap() = Some(
+            Instant::now()
+                .checked_sub(SHORT_INTERVAL)
+                .expect("test instant is in range"),
+        );
+        assert!(wait_for(&fixture, Duration::from_secs(5), || {
+            fixture.wire_count("0") == 1 && fixture.wire_count("1") == 1
+        }));
+    }
+
+    #[test]
+    fn quiesced_timer_cannot_clear_a_new_timers_pending_flag() {
+        let fixture = Fixture::new(Duration::from_millis(250));
+        let (started_tx, started_rx) = std::sync::mpsc::sync_channel(0);
+        let (release_tx, release_rx) = std::sync::mpsc::sync_channel(0);
+        *fixture.buffer.timer_start_hook.lock().unwrap() = Some((started_tx, release_rx));
+        fixture.buffer.enqueue(Fixture::publish(0));
+        *fixture.buffer.last_flush.lock().unwrap() = Some(Instant::now() + Duration::from_secs(60));
+        fixture.buffer.ensure_flush_timer();
+        let old_timer = fixture
+            .buffer
+            .timer_handles
+            .lock()
+            .unwrap()
+            .handles
+            .last()
+            .unwrap()
+            .abort_handle();
+        started_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+        let drain_guard = fixture.buffer.drain_handles.lock().unwrap();
+        let buffer = Arc::clone(&fixture.buffer);
+        let worker = std::thread::spawn(move || buffer.quiesce());
+        let deadline = std::time::Instant::now() + Duration::from_secs(2);
+        while !fixture
+            .buffer
+            .timer_handles
+            .lock()
+            .unwrap()
+            .handles
+            .is_empty()
+            && std::time::Instant::now() < deadline
+        {
+            std::thread::yield_now();
+        }
+        let registry_was_empty = fixture
+            .buffer
+            .timer_handles
+            .lock()
+            .unwrap()
+            .handles
+            .is_empty();
+        fixture.buffer.ensure_flush_timer();
+        let new_timer_id = fixture
+            .buffer
+            .timer_handles
+            .lock()
+            .unwrap()
+            .handles
+            .last()
+            .unwrap()
+            .id();
+        release_tx.send(()).unwrap();
+        let finished = wait_for(&fixture, Duration::from_secs(2), || old_timer.is_finished());
+        let live_timers = fixture
+            .buffer
+            .timer_handles
+            .lock()
+            .unwrap()
+            .handles
+            .iter()
+            .filter(|timer| !timer.is_finished())
+            .count();
+        drop(drain_guard);
+        worker.join().unwrap();
+        assert!(registry_was_empty, "quiesce did not take the old timer");
+        assert_ne!(new_timer_id, old_timer.id());
+        assert!(finished);
+        assert_eq!(live_timers, 1, "an old timer cleared the new timer's flag");
+    }
+
+    #[test]
+    fn restored_old_timer_cannot_clear_a_new_owner() {
+        let fixture = Fixture::with_workers(Duration::from_millis(250), 2);
+        let (started_tx, started_rx) = std::sync::mpsc::sync_channel(0);
+        let (release_tx, release_rx) = std::sync::mpsc::sync_channel(0);
+        *fixture.buffer.timer_start_hook.lock().unwrap() = Some((started_tx, release_rx));
+        fixture.buffer.enqueue(Fixture::publish(0));
+        *fixture.buffer.last_flush.lock().unwrap() = Some(Instant::now() + Duration::from_secs(60));
+        fixture.buffer.ensure_flush_timer();
+        let old = fixture
+            .buffer
+            .timer_handles
+            .lock()
+            .unwrap()
+            .handles
+            .last()
+            .unwrap()
+            .abort_handle();
+        started_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+        fixture.buffer.quiesce_within(Some(
+            tokio::time::Instant::now()
+                .checked_sub(Duration::from_secs(1))
+                .unwrap(),
+        ));
+        let restored = fixture
+            .buffer
+            .timer_handles
+            .lock()
+            .unwrap()
+            .handles
+            .iter()
+            .any(|timer| timer.id() == old.id());
+        fixture.buffer.ensure_flush_timer();
+        let new_id = fixture
+            .buffer
+            .timer_handles
+            .lock()
+            .unwrap()
+            .handles
+            .last()
+            .unwrap()
+            .id();
+        release_tx.send(()).unwrap();
+        let finished = wait_for(&fixture, Duration::from_secs(2), || old.is_finished());
+        let live: Vec<_> = fixture
+            .buffer
+            .timer_handles
+            .lock()
+            .unwrap()
+            .handles
+            .iter()
+            .filter(|timer| !timer.is_finished())
+            .map(JoinHandle::id)
+            .collect();
+        fixture.buffer.quiesce();
+        assert!(
+            restored,
+            "quiesce did not restore the old timer after timeout"
+        );
+        assert_ne!(old.id(), new_id);
+        assert!(finished);
+        assert_eq!(
+            live,
+            vec![new_id],
+            "restored timer cleared the new owner's flag"
+        );
+    }
+
+    #[test]
+    fn timed_out_quiesce_prevents_nonowner_timer_from_starting_drain() {
+        let fixture = Fixture::with_workers(SHORT_INTERVAL, 2);
+        let (started_tx, started_rx) = std::sync::mpsc::sync_channel(0);
+        let (release_tx, release_rx) = std::sync::mpsc::sync_channel(0);
+        *fixture.buffer.timer_permit_hook.lock().unwrap() = Some((started_tx, release_rx));
+        fixture.buffer.enqueue(Fixture::publish(0));
+        fixture.buffer.ensure_flush_timer();
+        let old = fixture
+            .buffer
+            .timer_handles
+            .lock()
+            .unwrap()
+            .handles
+            .last()
+            .unwrap()
+            .abort_handle();
+        started_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+        fixture.buffer.quiesce_within(Some(
+            tokio::time::Instant::now()
+                .checked_sub(Duration::from_secs(1))
+                .unwrap(),
+        ));
+        let restored = fixture
+            .buffer
+            .timer_handles
+            .lock()
+            .unwrap()
+            .handles
+            .iter()
+            .any(|timer| timer.id() == old.id());
+        release_tx.send(()).unwrap();
+        let finished = wait_for(&fixture, Duration::from_secs(2), || old.is_finished());
+        let handles = fixture.drain_handle_count();
+        let buffered = fixture.buffer.buffered_len();
+        fixture.buffer.quiesce();
+        assert!(
+            restored,
+            "quiesce did not restore the old timer after timeout"
+        );
+        assert!(finished);
+        assert_eq!(handles, 0, "nonowner timer started a drain");
+        assert_eq!(buffered, 1, "nonowner timer extracted the batch");
+    }
+
+    #[test]
+    fn saturated_timer_reports_backpressure_and_retries() {
+        let fixture = Fixture::new(SHORT_INTERVAL);
+        let permits: Vec<_> = (0..MAX_CONCURRENT_DRAINS)
+            .map(|_| {
+                fixture
+                    .buffer
+                    .drain_permits
+                    .clone()
+                    .try_acquire_owned()
+                    .unwrap()
+            })
+            .collect();
+        fixture.buffer.enqueue(Fixture::publish(7));
+        fixture.buffer.ensure_flush_timer();
+        assert!(wait_for(&fixture, Duration::from_secs(2), || {
+            !fixture.buffer.pending_errors.lock().unwrap().is_empty()
+        }));
+        let errors = fixture.buffer.take_errors();
+        assert_eq!(errors.len(), 1);
+        assert_eq!(errors[0].message_id, "7");
+        assert_eq!(errors[0].kind, "Backpressure");
+        assert_eq!(fixture.buffer.buffered_len(), 1);
+        fixture
+            .transport
+            .push_confirmation(Ok(PublishConfirmation::Ack(None)));
+        drop(permits);
+        assert!(wait_for(&fixture, Duration::from_secs(5), || fixture
+            .wire_count("7")
+            == 1));
+    }
+
+    #[test]
+    fn quiesce_and_teardown_cancel_timer_waiting_for_a_permit() {
+        let fixture = Fixture::new(SHORT_INTERVAL);
+        let permits: Vec<_> = (0..MAX_CONCURRENT_DRAINS)
+            .map(|_| {
+                fixture
+                    .buffer
+                    .drain_permits
+                    .clone()
+                    .try_acquire_owned()
+                    .unwrap()
+            })
+            .collect();
+        fixture.buffer.enqueue(Fixture::publish(7));
+        start_timer_waiting_for_permit(&fixture);
+        fixture.buffer.quiesce();
+        assert!(!fixture.timer_pending());
+        assert_eq!(fixture.buffer.buffered_len(), 1);
+        assert_eq!(fixture.drain_handle_count(), 0);
+
+        start_timer_waiting_for_permit(&fixture);
+        fixture
+            .transport
+            .push_confirmation(Ok(PublishConfirmation::Ack(None)));
+        fixture.buffer.flush_teardown();
+        drop(permits);
+        fixture.buffer.quiesce();
+        assert_eq!(fixture.wire_count("7"), 1);
+        assert_eq!(fixture.buffer.buffered_len(), 0);
+        assert_eq!(fixture.buffer.dropped_publications(), 0);
+    }
+
     /// A permit-timeout re-buffer must leave the batch with an armed flush
     /// timer: the re-buffered publication is retried within the flush
     /// interval even though PHP never publishes again (issue #218 contract).
@@ -1150,7 +1624,7 @@ mod tests {
         // covers it (the oversized interval in the other tests keeps the
         // timer inert, so the saturation path is the only arming here).
         assert!(
-            fixture.buffer.timer_pending.load(Ordering::Acquire),
+            fixture.timer_pending(),
             "a re-buffered batch must have a flush timer armed"
         );
         // Free the pipeline and script the retry's confirmation: the armed
@@ -1269,7 +1743,13 @@ mod tests {
             release_rx.recv().expect("test releases timer");
             buffer.drain_handles.lock().unwrap().push(drain);
         });
-        fixture.buffer.timer_handles.lock().unwrap().push(timer);
+        fixture
+            .buffer
+            .timer_handles
+            .lock()
+            .unwrap()
+            .handles
+            .push(timer);
         started_rx.recv().expect("timer handed off its batch");
 
         let buffer = Arc::clone(&fixture.buffer);
@@ -1279,12 +1759,26 @@ mod tests {
             finished_tx.send(()).expect("test is listening");
         });
         let deadline = std::time::Instant::now() + Duration::from_secs(5);
-        while !fixture.buffer.timer_handles.lock().unwrap().is_empty()
+        while !fixture
+            .buffer
+            .timer_handles
+            .lock()
+            .unwrap()
+            .handles
+            .is_empty()
             && std::time::Instant::now() < deadline
         {
             std::thread::yield_now();
         }
-        assert!(fixture.buffer.timer_handles.lock().unwrap().is_empty());
+        assert!(
+            fixture
+                .buffer
+                .timer_handles
+                .lock()
+                .unwrap()
+                .handles
+                .is_empty()
+        );
         let returned_early = finished_rx.recv_timeout(Duration::from_secs(1)).is_ok();
         release_tx.send(()).expect("timer is waiting");
         confirmation.resolve(Ok(PublishConfirmation::Ack(None)));
@@ -1414,10 +1908,7 @@ mod tests {
         assert!(fixture.buffer.flush_nonempty().is_ok());
         assert!(confirmation.resolve(Err(TransportError::protocol("test failure"))));
         assert!(
-            wait_for(&fixture, Duration::from_secs(5), || fixture
-                .buffer
-                .timer_pending
-                .load(Ordering::Acquire)),
+            wait_for(&fixture, Duration::from_secs(5), || fixture.timer_pending()),
             "rebuffered publication needs a timer"
         );
         assert_eq!(fixture.buffer.buffered_len(), 1);

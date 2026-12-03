@@ -80,8 +80,9 @@ later explicit flush. A synchronous flush of buffered work can take longer
 than that wait.
 
 A late failed drain can re-buffer work after the consumer has cancelled its
-timer. Re-arming safely and bounding timer-driven drains under saturation
-remain open; the ignored regression test records the former case.
+timer. Re-arming safely remains open; the ignored regression test records
+this case. Under saturation, one timer waits for a drain permit while its
+publications remain in the buffer.
 
 The destructor shares a single 500 ms budget between quiescing and the final
 batch flush. A drain that outlives this budget continues on the process-local
@@ -96,6 +97,14 @@ its confirmation: the pre-fix extension returns success, while the fixed
 extension waits and reports the confirmation timeout. The experiment checks
 lab identity and deletes its uniquely named resources.
 
+The opt-in `crates/rabbit-rs-php/tests/Experiments/timer-saturation.php` holds
+confirmations for eight distinct batches. Before the timer admission fix, the
+ninth publication leaves the buffer while awaiting a permit; after the fix, it
+stays buffered under backpressure and is sent when a slot becomes available.
+The test observes broker deliveries and native counters; it infers drain-slot
+occupancy rather than observing permits directly. It checks lab identity and
+cleans up its uniquely named resources.
+
 ### Bounded intake and backpressure
 
 - PHP intake bounds unchanged: `PUBLISH_BUFFER_MAX_MESSAGES` (4096) /
@@ -107,15 +116,14 @@ lab identity and deletes its uniquely named resources.
   `try_publish` with `Backpressure`, and the drain re-buffers the whole
   batch (conservative superset, #83 contract), pushing back on the producer.
 - Concurrent spawned drains are explicitly capped (semaphore, 8). When the
-  cap is hit the flushing `publish()` waits briefly for a slot. Timer-driven
-  tasks may still wait for a slot while retaining a batch; their admission is
-  not strictly bounded and remains an open issue.
+  cap is hit the flushing `publish()` waits briefly for a slot. At most one
+  timer waits for a slot, and its publications remain in the buffer.
 
 ### Memory bound
 
 The buffer, active-drain semaphore, and actor windows have individual
-limits. They do not establish a total memory bound while timer-driven tasks
-can retain batches waiting for a drain slot.
+limits. Re-buffered publications can exceed the buffer ceiling; these limits
+alone do not establish a strict total memory bound.
 
 ## 3. Outcome surfacing contract (what the prototype dropped)
 
