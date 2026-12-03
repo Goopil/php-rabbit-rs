@@ -22,10 +22,10 @@ The delivery contract is:
 
 - **No silent loss** — every publish on the confirmed delivery path (`safe` mode) is either confirmed or the caller is notified of failure
 - **Duplicates permitted** — in failure windows, the same message may be delivered more than once
-- **Duplicates identifiable** — each message carries a stable `message_id` (UUID from Laravel payload)
+- **Duplicates identifiable** — each publication retains its `message_id` across recovery replay and redelivery
 - **Redeliveries observable** — metrics provide partial signals; identifying repeated business operations requires application-level tracking
 
-This means your jobs **must be idempotent**. Use the `message_id` to detect and handle duplicates at the application level.
+This means your jobs **must be idempotent**. Use the `message_id` to recognize repeats of the same publication. Separate Laravel dispatches normally generate new payload UUIDs: use a durable business operation identifier, reused for retries and distinct for separate operations, to recognize logical duplicates across dispatches.
 
 ### Publisher confirms
 
