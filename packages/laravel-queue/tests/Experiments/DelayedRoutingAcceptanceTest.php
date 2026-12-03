@@ -5,66 +5,28 @@ declare(strict_types=1);
 use Goopil\RabbitRs\Laravel\Jobs\RabbitMqJob;
 use PHPUnit\Framework\Assert;
 
-final class DelayExperimentManagement
-{
-    /** @return array{int, string} */
-    public static function request(string $method, string $path, ?array $payload = null): array
-    {
-        $curl = curl_init('http://127.0.0.1:15672'.$path);
-        curl_setopt_array($curl, [
-            CURLOPT_CUSTOMREQUEST => $method,
-            CURLOPT_RETURNTRANSFER => true,
-            CURLOPT_TIMEOUT => 5,
-            CURLOPT_USERPWD => 'admin:admin_lab',
-        ]);
-        if ($payload !== null) {
-            curl_setopt($curl, CURLOPT_POSTFIELDS, json_encode($payload, JSON_THROW_ON_ERROR));
-            curl_setopt($curl, CURLOPT_HTTPHEADER, ['Content-Type: application/json']);
-        }
-        $body = curl_exec($curl);
-        $status = curl_getinfo($curl, CURLINFO_RESPONSE_CODE);
-        curl_close($curl);
-
-        return [$status, $body === false ? '' : $body];
-    }
-
-    /** @return array<string, mixed> */
-    public static function binding(string $exchange, string $queue): array
-    {
-        $vhost = rawurlencode(ORDERS_VHOST);
-        [$status, $body] = self::request('GET', '/api/exchanges/'.$vhost.'/'.rawurlencode($exchange).'/bindings/source');
-        Assert::assertSame(200, $status, 'The delayed exchange must exist');
-        $bindings = json_decode($body, true, flags: JSON_THROW_ON_ERROR);
-        $matching = array_values(array_filter($bindings, static fn (array $binding): bool => ($binding['destination'] ?? null) === $queue && ($binding['routing_key'] ?? null) === $queue));
-        Assert::assertCount(1, $matching, 'The exact test-owned delayed binding must exist');
-
-        return $matching[0];
-    }
-
-    /** @return list<array<string, mixed>> */
-    public static function buckets(string $exchange): array
-    {
-        [$status, $body] = self::request('GET', '/api/queues/'.rawurlencode(ORDERS_VHOST));
-        Assert::assertSame(200, $status, 'The management queue listing must be available');
-        $queues = json_decode($body, true, flags: JSON_THROW_ON_ERROR);
-
-        return array_values(array_filter($queues, static fn (array $queue): bool => str_starts_with($queue['name'] ?? '', 'rabbit-rs.delay.')
-            && ($queue['arguments']['x-dead-letter-exchange'] ?? null) === $exchange));
-    }
-}
+require_once __DIR__.'/DelayExperimentManagement.php';
 
 it('retains a confirmed delayed publication while its binding is temporarily absent', function (string $mode) {
     if (! extension_loaded('rabbit_rs')) {
         $this->fail('ext-rabbit_rs is required for this experiment');
     }
-    $queueName = uniqueQueue('rabbit-rs-it-delay-accept');
-    $exchange = uniqueQueue('rabbit-rs-it-delay-exchange');
+    DelayExperimentManagement::authorize();
+    $queueName = 'rabbit-rs-it-delay-accept-'.bin2hex(random_bytes(12));
+    $exchange = 'rabbit-rs-it-delay-exchange-'.bin2hex(random_bytes(12));
     $delayedExchange = $exchange.'.delayed';
     $usesTtl = str_starts_with($mode, 'ttl');
     $policyName = $queueName.'-policy';
+    $delaySeconds = 30;
     $pool = null;
+    $owned = false;
     try {
-        grantRabbitRsConfigure();
+        foreach (['queues' => $queueName, 'exchanges' => $exchange, 'delayed' => $delayedExchange] as $kind => $name) {
+            $type = $kind === 'queues' ? 'queues' : 'exchanges';
+            [$status] = DelayExperimentManagement::request('GET', '/api/'.$type.'/'.rawurlencode(ORDERS_VHOST).'/'.rawurlencode($name));
+            Assert::assertSame(404, $status, 'Test-owned resource name must not already exist');
+        }
+        $owned = true;
         [$pool, $queue] = integrationPoolAndQueue(
             $this->app,
             $queueName,
@@ -76,7 +38,8 @@ it('retains a confirmed delayed publication while its binding is temporarily abs
             connectOverrides: ['block_for' => 1],
             connectionName: 'rabbit-rs-delay-acceptance',
         );
-        $controlId = $queue->later(4, 'stdClass', ['control' => true]);
+        $controlStarted = hrtime(true);
+        $controlId = $queue->later($delaySeconds, 'stdClass', ['control' => true]);
         $pool->flush();
         $vhost = rawurlencode(ORDERS_VHOST);
         $targetExchange = $usesTtl ? $exchange : $delayedExchange;
@@ -89,7 +52,16 @@ it('retains a confirmed delayed publication while its binding is temporarily abs
             expect($status)->toBe(201, 'The explicit control binding must be created');
         }
         DelayExperimentManagement::binding($targetExchange, $queueName);
-        $deadline = microtime(true) + 12;
+        $controlDelayMs = $delaySeconds * 1000;
+        if ($usesTtl) {
+            $controlBuckets = DelayExperimentManagement::buckets($exchange);
+            expect($controlBuckets)->toHaveCount(1);
+            $controlDelayMs = $controlBuckets[0]['arguments']['x-message-ttl'] ?? null;
+            Assert::assertIsInt($controlDelayMs, 'The TTL bucket must report its effective message TTL');
+            Assert::assertGreaterThanOrEqual($delaySeconds * 1000, $controlDelayMs, 'The effective TTL must cover the requested delay');
+        }
+        Assert::assertLessThan($controlStarted + $controlDelayMs * 1_000_000, hrtime(true), 'Control binding was not confirmed before the earliest possible delivery');
+        $deadline = microtime(true) + $controlDelayMs / 1000 + 15;
         $control = null;
         do {
             $control = $queue->pop();
@@ -99,6 +71,8 @@ it('retains a confirmed delayed publication while its binding is temporarily abs
         $control->delete();
 
         if ($mode === 'ttl_at_least_once') {
+            [$status] = DelayExperimentManagement::request('GET', '/api/policies/'.$vhost.'/'.rawurlencode($policyName));
+            Assert::assertSame(404, $status, 'Test-owned policy name must not already exist');
             $buckets = DelayExperimentManagement::buckets($exchange);
             expect($buckets)->toHaveCount(1);
             [$status] = DelayExperimentManagement::request('PUT', '/api/policies/'.$vhost.'/'.rawurlencode($policyName), [
@@ -122,14 +96,19 @@ it('retains a confirmed delayed publication while its binding is temporarily abs
         }
 
         $binding = DelayExperimentManagement::binding($targetExchange, $queueName);
-        $id = $queue->later(4, 'stdClass', ['experiment' => $queueName]);
+        $publishStarted = hrtime(true);
+        $id = $queue->later($delaySeconds, 'stdClass', ['experiment' => $queueName]);
         $pool->flush();
+        $publishConfirmed = hrtime(true);
+        $effectiveDelayMs = $delaySeconds * 1000;
         fwrite(STDERR, 'Confirmed experiment publication: '
             .json_encode(['mode' => $mode, 'message_id' => $id, 'queue' => $queueName], JSON_THROW_ON_ERROR).PHP_EOL);
         if ($usesTtl) {
             $buckets = DelayExperimentManagement::buckets($exchange);
-            expect($buckets)->toHaveCount(1)
-                ->and($buckets[0]['arguments']['x-message-ttl'] ?? null)->toBe(5000);
+            expect($buckets)->toHaveCount(1);
+            $effectiveDelayMs = $buckets[0]['arguments']['x-message-ttl'] ?? null;
+            Assert::assertIsInt($effectiveDelayMs, 'The TTL bucket must report its effective message TTL');
+            Assert::assertGreaterThanOrEqual($delaySeconds * 1000, $effectiveDelayMs, 'The effective TTL must cover the requested delay');
         }
         $path = '/api/bindings/'.$vhost.'/e/'.rawurlencode($targetExchange).'/q/'
             .rawurlencode($queueName).'/'.rawurlencode($binding['properties_key']);
@@ -141,10 +120,14 @@ it('retains a confirmed delayed publication while its binding is temporarily abs
         expect($status)->toBe(200)
             ->and(array_column(json_decode($body, true, flags: JSON_THROW_ON_ERROR), 'destination'))
             ->not->toContain($queueName);
+        Assert::assertLessThan($publishStarted + $effectiveDelayMs * 1_000_000, hrtime(true), 'Binding removal was not confirmed before the earliest possible delivery');
 
         // Let the confirmed publish reach its due time while the binding is
         // absent, then restore only this test-owned binding through topology.
-        usleep(7_000_000);
+        $restoreAt = $publishConfirmed + ($effectiveDelayMs + 2000) * 1_000_000;
+        while (($remaining = $restoreAt - hrtime(true)) > 0) {
+            usleep((int) min(1_000_000, ceil($remaining / 1000)));
+        }
         if ($usesTtl) {
             $observed = DelayExperimentManagement::buckets($exchange);
             fwrite(STDERR, 'TTL bucket state before binding restoration: '
@@ -179,15 +162,18 @@ it('retains a confirmed delayed publication while its binding is temporarily abs
             $pool->close();
         }
         $vhost = rawurlencode(ORDERS_VHOST);
-        if ($usesTtl) {
+        if ($owned && $usesTtl) {
             // RabbitMQ 4.2 rejects conditional deletion of quorum queues.
             // Retain the owned topology so pending work cannot be deleted.
             fwrite(STDERR, 'Retained TTL experiment resources: '
                 .json_encode(['queue' => $queueName, 'exchange' => $exchange, 'policy' => $mode === 'ttl_at_least_once' ? $policyName : null], JSON_THROW_ON_ERROR).PHP_EOL);
-        } else {
-            deleteQueue($queueName);
-            DelayExperimentManagement::request('DELETE', '/api/exchanges/'.$vhost.'/'.rawurlencode($exchange));
-            DelayExperimentManagement::request('DELETE', '/api/exchanges/'.$vhost.'/'.rawurlencode($delayedExchange));
+        } elseif ($owned) {
+            [$status] = DelayExperimentManagement::request('DELETE', '/api/queues/'.$vhost.'/'.rawurlencode($queueName));
+            Assert::assertContains($status, [204, 404], 'Owned queue cleanup failed');
+            [$status] = DelayExperimentManagement::request('DELETE', '/api/exchanges/'.$vhost.'/'.rawurlencode($exchange));
+            Assert::assertContains($status, [204, 404], 'Owned exchange cleanup failed');
+            [$status] = DelayExperimentManagement::request('DELETE', '/api/exchanges/'.$vhost.'/'.rawurlencode($delayedExchange));
+            Assert::assertContains($status, [204, 404], 'Owned delayed exchange cleanup failed');
         }
     }
 })->with(['plugin', 'ttl', 'ttl_at_least_once']);
@@ -196,13 +182,20 @@ it('observes custom delayed routing in declare mode before and after external bi
     if (! extension_loaded('rabbit_rs')) {
         $this->fail('ext-rabbit_rs is required for this experiment');
     }
-    $queueName = uniqueQueue('rabbit-rs-it-custom-delay');
-    $exchange = uniqueQueue('rabbit-rs-it-custom-exchange');
+    DelayExperimentManagement::authorize();
+    $queueName = 'rabbit-rs-it-custom-delay-'.bin2hex(random_bytes(12));
+    $exchange = 'rabbit-rs-it-custom-exchange-'.bin2hex(random_bytes(12));
     $delayedExchange = $exchange.'.delayed';
     $vhost = rawurlencode(ORDERS_VHOST);
     $pool = null;
+    $owned = false;
     try {
-        grantRabbitRsConfigure();
+        foreach (['queues' => $queueName, 'exchanges' => $exchange, 'delayed' => $delayedExchange] as $kind => $name) {
+            $type = $kind === 'queues' ? 'queues' : 'exchanges';
+            [$status] = DelayExperimentManagement::request('GET', '/api/'.$type.'/'.rawurlencode(ORDERS_VHOST).'/'.rawurlencode($name));
+            Assert::assertSame(404, $status, 'Test-owned resource name must not already exist');
+        }
+        $owned = true;
         [$pool, $queue] = integrationPoolAndQueue(
             $this->app,
             $queueName,
@@ -214,7 +207,9 @@ it('observes custom delayed routing in declare mode before and after external bi
             connectOverrides: ['block_for' => 1],
             connectionName: 'rabbit-rs-custom-delay-evidence',
         );
-        $id = $queue->later(5, 'stdClass', ['control' => true]);
+        $delaySeconds = 30;
+        $publishStarted = hrtime(true);
+        $id = $queue->later($delaySeconds, 'stdClass', ['control' => true]);
         $pool->flush();
         [$status, $body] = DelayExperimentManagement::request('GET', '/api/exchanges/'.$vhost.'/'.rawurlencode($delayedExchange).'/bindings/source');
         expect($status)->toBe(200);
@@ -228,7 +223,8 @@ it('observes custom delayed routing in declare mode before and after external bi
         ]);
         expect($status)->toBe(201);
         DelayExperimentManagement::binding($delayedExchange, $queueName);
-        $deadline = microtime(true) + 12;
+        Assert::assertLessThan($publishStarted + $delaySeconds * 1_000_000_000, hrtime(true), 'Control binding was not confirmed before the earliest possible delivery');
+        $deadline = microtime(true) + $delaySeconds + 15;
         $job = null;
         do {
             $job = $queue->pop();
@@ -240,8 +236,13 @@ it('observes custom delayed routing in declare mode before and after external bi
         if ($pool !== null) {
             $pool->close();
         }
-        deleteQueue($queueName);
-        DelayExperimentManagement::request('DELETE', '/api/exchanges/'.$vhost.'/'.rawurlencode($exchange));
-        DelayExperimentManagement::request('DELETE', '/api/exchanges/'.$vhost.'/'.rawurlencode($delayedExchange));
+        if ($owned) {
+            [$status] = DelayExperimentManagement::request('DELETE', '/api/queues/'.$vhost.'/'.rawurlencode($queueName));
+            Assert::assertContains($status, [204, 404], 'Owned queue cleanup failed');
+            [$status] = DelayExperimentManagement::request('DELETE', '/api/exchanges/'.$vhost.'/'.rawurlencode($exchange));
+            Assert::assertContains($status, [204, 404], 'Owned exchange cleanup failed');
+            [$status] = DelayExperimentManagement::request('DELETE', '/api/exchanges/'.$vhost.'/'.rawurlencode($delayedExchange));
+            Assert::assertContains($status, [204, 404], 'Owned delayed exchange cleanup failed');
+        }
     }
 });
