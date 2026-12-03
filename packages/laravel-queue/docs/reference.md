@@ -290,11 +290,28 @@ $pool->onBackpressure(function (string $broker, int $inFlight, int $capacity): v
 
 - `getJobId()` — returns the publication's `message_id`, normally the Laravel payload UUID; raw publishes can supply an ID or use a generated one
 - `getRawBody()` — returns the raw payload string
-- `attempts()` — returns the delivery attempt count (from `x-acquired-count` / `x-delivery-count` headers)
+- `attempts()` — returns the resolved delivery attempt count (see [Attempt counts and classic queues](#attempt-counts-and-classic-queues))
 - `delete()` — sends `basic.ack` and releases the delivery handle
 - `release($delay)` — sends `basic.reject(requeue=true)` for delay 0, or republicates via the delay mode for delay > 0
 
 The delivery handle is released after a terminal transition (ack, reject, or release) to prevent double-settlement.
+
+#### Attempt counts and classic queues
+
+Rabbit RS resolves attempts from the broker's `x-acquired-count` or
+`x-delivery-count` headers and its own `x-rabbit-rs-attempts` header. A message
+republished for a delayed release carries an incremented application header.
+An immediate `release(0)` requeues the existing message without incrementing it.
+
+On a classic queue without a broker delivery counter, when no application
+attempt header is available either, `attempts()` returns 1
+on the first delivery and 2 on every redelivery; it cannot distinguish later
+redeliveries. A previously set application attempt header can raise that value,
+but repeated immediate requeues do not advance it. Consequently, Laravel retry
+limits and native `max_attempts` values above the reported count may never be
+reached. Do not rely on these limits to stop an immediate-requeue loop on a
+classic queue. For a broker-enforced delivery limit, use a quorum queue with
+`delivery_limit` and a configured dead-letter destination.
 
 ### Worker lifecycle
 
@@ -489,7 +506,7 @@ The minimal connection is therefore:
 | `flush_interval` | int (ms) | `1` | Age-flush deadline of the publish buffer: a lone publish is flushed to the broker this long after being buffered even if the process never publishes, pops, or flushes again. 0–3,600,000 |
 | `prefetch` | int | `1000` | QoS prefetch per consumer channel, 1–65535 |
 | `wait_timeout` | int (ms) | `30000` | Transport (broker connection) acquisition deadline, 1000–86400000 — **not** the `pop()` wait; use `block_for` to make `pop()` block for work |
-| `max_attempts` | int | `20` | Inclusive cap on resolved delivery attempts before terminal settlement |
+| `max_attempts` | int | `20` | Inclusive cap on resolved delivery attempts before terminal settlement; see [classic queue limitations](#attempt-counts-and-classic-queues) |
 | `best_effort` | bool | `false` | Gates `early_ack`/`no_ack` on this connection's subscriptions |
 | `topology_mode` | string | `declare` | `declare`, `verify`, `external` — see [Topology](#topology) |
 | `queue_type` | string | `quorum` | `quorum` or `classic` |
@@ -1014,7 +1031,7 @@ Classic queues are non-replicated and suitable for workloads where durability is
 ],
 ```
 
-> Classic queues do not support `x-delivery-limit` in all RabbitMQ versions. The `delivery_limit` setting is emitted as a queue argument regardless, but only quorum queues enforce it.
+> Rabbit RS only emits `x-delivery-limit` for quorum queues; it is not applied to classic queues. Classic queue redeliveries do not provide a reliable increasing attempt count; see [Attempt counts and classic queues](#attempt-counts-and-classic-queues).
 
 ### Exchange and queue declaration
 
@@ -1073,7 +1090,7 @@ The `routing_key` is optional. If set to `null`, the queue name is used as the r
 
 When a message exceeds `delivery_limit`, RabbitMQ dead-letters it to the configured exchange. The message arrives in the DLQ with `x-death` headers recording the original queue, reason, and count.
 
-> **Note:** The `delivery_limit` is enforced by quorum queues. Classic queues rely on application-level attempt tracking.
+> **Note:** `delivery_limit` is enforced by quorum queues. Classic queues cannot reliably count repeated immediate requeues; see [Attempt counts and classic queues](#attempt-counts-and-classic-queues).
 
 ### Delay routing
 

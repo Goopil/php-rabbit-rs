@@ -105,6 +105,11 @@ The ignored late-failure test only checks whether a timer is armed; it does not 
 
 ## Task 6: Classic retry counting and poison behavior
 
+**Documentation progress:** The references now explain that classic immediate
+requeues may not advance resolved attempts or reach retry limits. This is an
+operational warning, not a behavioral fix; the tests and correction below
+remain open.
+
 **Files:** `crates/rabbit-rs-core/src/consumer/attempts.rs`, `consumer/actor.rs`, related transport/delivery tests, and Laravel retry documentation.
 
 **Interfaces:** Document separately the guarantees for classic and quorum queues, immediate requeue, delayed republish, crashes and broker redelivery. Never claim a monotonically increasing attempt count when RabbitMQ supplies only a boolean redelivery flag. If preserving counts requires republish, confirm the replacement before acknowledging the original and preserve message identity; explain duplicate and crash windows.
