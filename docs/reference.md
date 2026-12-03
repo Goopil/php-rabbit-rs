@@ -162,7 +162,7 @@ Duplicates are expected and normal. They occur in these scenarios:
 #### Handling duplicates
 
 1. **Make jobs idempotent** — use `message_id` or business keys to detect duplicate work
-2. **Use `attempts()`** — the `RabbitMqJob::attempts()` method returns the delivery count from `x-acquired-count` or `x-delivery-count` headers
+2. **Inspect `attempts()`** — `RabbitMqJob::attempts()` resolves broker and application headers, but repeated immediate requeues on classic queues may not advance the count; see [Attempt counts and classic queues](../packages/laravel-queue/docs/reference.md#attempt-counts-and-classic-queues)
 3. **Set `delivery_limit`** — quorum queues dead-letter messages that exceed the limit; `dead_letter` must be configured when `delivery_limit` is set
 4. **Monitor duplicates** — see *Measuring duplicates* below; cross-process `messages_redelivered` is the observable duplicate signal
 
