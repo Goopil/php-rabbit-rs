@@ -60,8 +60,8 @@ flush-barrier logic):
 
 - explicit `flush()` — including `publishBatch`'s leading flush;
 - `size()` / `clear()` flush barriers;
-- the consumer-side `flush_nonempty()` before a pop (a publication accepted
-  before a pop must be delivered before the pop blocks — #96/#100 semantics);
+- the consumer-side `flush_nonempty()` before a pop, subject to the bounded
+  wait for already-running drains described below;
 - `flush_teardown()` (destructor, fixed budget).
 
 These four keep `block_on(publish_batch)` so their documented contracts are
@@ -69,25 +69,32 @@ byte-identical.
 
 ### Quiesce
 
-Outstanding spawned drains are tracked (bounded set of `JoinHandle`s).
-`flush()`, `close()`, and `__destruct` first **quiesce**: wait for every
-spawned drain to complete, bounded by the existing `TEARDOWN_FLUSH_BUDGET`
-(500 ms) as an overall deadline. After quiescing, the drain's re-buffered
-publications are visible to the sync flush that follows, so graceful shutdown
-does not strand buffered messages:
+Outstanding spawned drains are tracked using `JoinHandle`s.
+Explicit `flush()` and `close()` wait for spawned drains to finish before
+flushing the remaining buffer. Acquisition and recovery can make that wait
+longer than an individual publication's original deadline. A firing timer
+is joined before collecting its drains so its handoff cannot be missed.
+Consumer operations wait up to 500 ms for prior drains before flushing any
+buffered publications; a drain that has not finished remains tracked for a
+later explicit flush. A synchronous flush of buffered work can take longer
+than that wait.
 
-- `flush()`: quiesce (≤ 500 ms) → full-deadline sync drain.
-- `close()`: quiesce (≤ 500 ms) → `flush()` → `client.close()`.
-- `__destruct()`: quiesce (≤ 500 ms) → `flush_teardown()` (≤ 500 ms).
+A late failed drain can re-buffer work after the consumer has cancelled its
+timer. Re-arming safely and bounding timer-driven drains under saturation
+remain open; the ignored regression test records the former case.
 
-A drain that misses the quiesce budget keeps running detached on the
-process-local runtime (the runtime registry outlives the pool). It still
-finishes its outcome processing; on completion it re-buffers into the buffer
-or — if the buffer is past teardown (`close()`/`__destruct` already ran, the
-drain missed the budget and nobody will flush again) — counts the
-publications in `dropped_publications_total` instead of re-buffering them
-silently. The count may land after `stats()` was last observable; the
-accounting is still explicit, matching the F-18 teardown-drop semantics.
+The destructor shares a single 500 ms budget between quiescing and the final
+batch flush. A drain that outlives this budget continues on the process-local
+runtime and counts failed publications as dropped after teardown. That count
+may become visible after the pool's last observable `stats()` call; it is
+not durable across process exit.
+
+The opt-in `crates/rabbit-rs-php/tests/Experiments/flush-confirmation.php`
+reproduces the explicit flush barrier against the isolated RabbitMQ and
+Toxiproxy lab. The broker receives a message while a downstream toxic blocks
+its confirmation: the pre-fix extension returns success, while the fixed
+extension waits and reports the confirmation timeout. The experiment checks
+lab identity and deletes its uniquely named resources.
 
 ### Bounded intake and backpressure
 
@@ -100,19 +107,15 @@ accounting is still explicit, matching the F-18 teardown-drop semantics.
   `try_publish` with `Backpressure`, and the drain re-buffers the whole
   batch (conservative superset, #83 contract), pushing back on the producer.
 - Concurrent spawned drains are explicitly capped (semaphore, 8). When the
-  cap is hit the flushing `publish()` blocks until a drain completes —
-  backpressure returns to the producer instead of unbounded task pile-up.
-  Steady state at the measured ceiling holds ~1–3 concurrent drains, so the
-  cap never binds in normal operation. The `onBackpressure` callback and
-  `backpressure_total` metric keep working unchanged (they already observe
-  the actor-side counters).
+  cap is hit the flushing `publish()` waits briefly for a slot. Timer-driven
+  tasks may still wait for a slot while retaining a batch; their admission is
+  not strictly bounded and remains an open issue.
 
 ### Memory bound
 
-Total in-process publication memory stays bounded by
-buffer(≤ 4096 msgs) + spawned-drain batches (≤ 8 × one drained batch each,
-each ≤ 4096 msgs) + actor windows (semaphore 1024 + byte budget 64 MB).
-Every component is explicitly bounded; the byte budget is shared.
+The buffer, active-drain semaphore, and actor windows have individual
+limits. They do not establish a total memory bound while timer-driven tasks
+can retain batches waiting for a drain slot.
 
 ## 3. Outcome surfacing contract (what the prototype dropped)
 
