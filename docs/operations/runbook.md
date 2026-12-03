@@ -27,7 +27,7 @@ Signals referenced below, with their source of truth:
 | `reconnects_total` | `Pool::stats()` / `crates/rabbit-rs-core/src/metrics.rs` |
 | `backpressure_total` | `Pool::stats()` / `metrics.rs` |
 | `dropped_publications_total` | `Pool::stats()` (`crates/rabbit-rs-php/src/classes/pool.rs`) |
-| `dropped_error_records_total` | `Pool::stats()` |
+| `dropped_error_records_total` | `Pool::stats()` / `Pool::droppedErrorRecordsTotal()` (also after close) |
 | `publish_buffered` / `publish_buffered_bytes` | `Pool::stats()` |
 | `duplicates_total` | `Pool::stats()` / `metrics.rs` |
 | `publication_retries_total` | `Pool::stats()` / `metrics.rs` |

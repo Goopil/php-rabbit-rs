@@ -377,6 +377,16 @@ namespace Goopil\RabbitRs {
         public function drainErrors(): array {}
 
         /**
+         * Returns publish error records evicted before they could be read.
+         *
+         * The counter remains readable after explicit close without consuming
+         * pending publish errors. It belongs to this pool's publish buffer.
+         *
+         * @return int
+         */
+        public function droppedErrorRecordsTotal(): int {}
+
+        /**
          * Returns settlement error records evicted before they could be read.
          *
          * The counter remains readable after explicit close. It is shared by

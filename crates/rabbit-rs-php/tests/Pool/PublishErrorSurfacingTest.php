@@ -122,4 +122,25 @@ describe('publish error surfacing', function () {
         expect($pool->droppedSettlementErrorsTotal())->toBe(0)
             ->and(array_column($pool->drainErrors(), 'message_id'))->toBe(['stats-first', 'stats-second']);
     });
+
+    it('exposes publish error evictions before and after close without consuming errors', function () use ($noTimer) {
+        $pool = testingPool(defaultConfig(), $noTimer + [
+            'publication_outcomes' => ['returned', 'returned', 'returned'],
+        ]);
+        expect($pool->droppedErrorRecordsTotal())->toBe(0);
+        foreach (['first', 'second', 'third'] as $id) {
+            $pool->publish(pubMessage($id));
+        }
+        try {
+            $pool->flush();
+            expect(false)->toBeTrue('the first returned publication must throw');
+        } catch (\Goopil\RabbitRs\Exception $exception) {
+            expect($exception->getMessage())->toContain('first');
+        }
+        expect($pool->droppedErrorRecordsTotal())->toBe(0);
+        $pool->close();
+        expect($pool->droppedErrorRecordsTotal())->toBe(0)
+            ->and(array_column($pool->drainErrors(), 'message_id'))->toBe(['second', 'third'])
+            ->and($pool->droppedErrorRecordsTotal())->toBe(0);
+    });
 });

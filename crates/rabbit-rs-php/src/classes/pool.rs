@@ -392,6 +392,21 @@ impl Pool {
         Ok(stats)
     }
 
+    /// Returns publish error records evicted before they could be read.
+    ///
+    /// The counter remains readable after explicit close without consuming
+    /// pending publish errors. It belongs to this pool's publish buffer.
+    pub fn droppedErrorRecordsTotal(&self) -> PhpResult<i64> {
+        if self.pid != std::process::id() {
+            return rabbit_exception(
+                "Goopil\\RabbitRs\\Pool::droppedErrorRecordsTotal cannot use a pool inherited across fork",
+            );
+        }
+        Ok(i64_from_counter(
+            self.publish_buffer.dropped_error_records(),
+        ))
+    }
+
     /// Returns settlement error records evicted before they could be read.
     ///
     /// The counter remains readable after explicit close. It is shared by

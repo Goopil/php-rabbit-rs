@@ -1532,6 +1532,8 @@ an increase means error details were evicted and cannot be recovered. Native
 `Pool::droppedSettlementErrorsTotal()` also remains readable after explicit
 close, without consuming the publication errors retained for
 `Pool::drainErrors()`. This counter is shared by pools using the same client.
+`Pool::droppedErrorRecordsTotal()` similarly remains readable after close
+without consuming errors; its counter belongs to that pool's publish buffer.
 
 The snapshot also carries pool-handle state (`closed`, `pid`, `handle`) — see the `Pool::stats()` stub in `crates/rabbit-rs-php/stubs/rabbit_rs.stub.php` for the full shape.
 
