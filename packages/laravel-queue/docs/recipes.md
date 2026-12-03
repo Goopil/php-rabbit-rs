@@ -123,6 +123,10 @@ order they usually bite. Queue-type mechanics and declarations live in
 enforces `delivery_limit`; `classic` is a single-node durable queue — cheaper
 per message, but a node loss takes its queues with it.
 
+On a classic queue, repeated immediate releases can keep the reported attempt
+count unchanged, so Laravel and native retry limits may not stop the loop. See
+[Attempt counts and classic queues](reference.md#attempt-counts-and-classic-queues).
+
 Rule of thumb: quorum for anything a job pipeline depends on (the default
 exists so you have to *opt out*, not in); classic only for ephemeral,
 high-churn queues where replication cost dominates and loss is acceptable by
