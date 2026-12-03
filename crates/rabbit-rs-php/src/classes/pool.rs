@@ -199,9 +199,8 @@ impl Pool {
 
     /// Flushes the publish buffer, sending all buffered messages to the broker.
     ///
-    /// Outstanding pipelined drains are quiesced first (bounded by the fixed
-    /// teardown budget) so their re-buffered publications are visible to this
-    /// drain. The flush itself keeps full-deadline semantics: every buffered
+    /// Outstanding pipelined drains are quiesced first so their re-buffered
+    /// publications are visible to this drain. Every buffered
     /// publication is confirmed — or its failure raised — when `flush`
     /// returns.
     ///
@@ -807,6 +806,7 @@ mod close_tests {
         Destination, MessageProperties, PublishRequest, PublisherConfig,
     };
     use rabbit_rs_core::transport::mock::MockTransport;
+    use rabbit_rs_core::transport::{PublishConfirmation, ReturnedMessage};
     use zend_link_stubs as _;
 
     #[test]
@@ -876,5 +876,127 @@ mod close_tests {
             "close returned before blind handoff"
         );
         assert!(result.is_ok(), "close failed");
+    }
+
+    fn async_close_fixture() -> (Pool, Arc<MockTransport>) {
+        let config: Arc<rabbit_rs_core::config::ValidatedConfig> = Config {
+            brokers: vec![BrokerConfig {
+                name: "main".to_owned(),
+                hosts: vec![Endpoint::new("rabbit.local", 5672)],
+                vhost: "/async-close-test".to_owned(),
+                credentials: Credentials::new("guest", "secret"),
+                tls: TlsConfig::disabled(),
+                heartbeat: Duration::from_secs(30),
+            }],
+            workers: Vec::new(),
+            topology_mode: TopologyMode::External,
+            routes: std::collections::BTreeMap::new(),
+            delay: DelayConfig::default(),
+            dead_letter: None,
+            delivery_limit: None,
+            publisher: PublisherConfigSection::default(),
+            consumer: rabbit_rs_core::config::ConsumerConfigSection::default(),
+            queue_type: rabbit_rs_core::transport::QueueKind::Quorum,
+            queue_durable: true,
+        }
+        .validate()
+        .expect("valid config")
+        .into();
+        let handle = RuntimeRegistry::global()
+            .acquire(ConnectionKey::from_config(&config))
+            .expect("connection handle");
+        let transport = Arc::new(MockTransport::default());
+        let client = Arc::new(ClientPool::new(
+            Arc::clone(&config),
+            Arc::clone(&transport) as _,
+        ));
+        let pool = Pool::for_testing(
+            Arc::clone(&handle),
+            Arc::clone(&client),
+            DelayStrategy::compile(&config),
+            None,
+            None,
+        );
+        (pool, transport)
+    }
+
+    #[test]
+    fn close_retains_two_late_async_errors() {
+        let (pool, transport) = async_close_fixture();
+        let confirmations = [
+            transport.push_controlled_confirmation(),
+            transport.push_controlled_confirmation(),
+        ];
+        for id in ["first", "second"] {
+            pool.publish_buffer
+                .enqueue(crate::conversion::NativePublish {
+                    broker: "main".into(),
+                    request: PublishRequest::new(
+                        Destination::new("jobs", "orders"),
+                        Bytes::from_static(b"job"),
+                        MessageProperties::new(id),
+                        tokio::time::Instant::now() + Duration::from_secs(60),
+                    ),
+                });
+            pool.publish_buffer
+                .flush_triggered()
+                .expect("drain spawned");
+        }
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        while transport
+            .operations()
+            .iter()
+            .filter(|op| {
+                matches!(
+                    op,
+                    rabbit_rs_core::transport::mock::TransportOperation::Publish(_)
+                )
+            })
+            .count()
+            < 2
+            && std::time::Instant::now() < deadline
+        {
+            std::thread::yield_now();
+        }
+        assert_eq!(
+            transport
+                .operations()
+                .iter()
+                .filter(|op| matches!(
+                    op,
+                    rabbit_rs_core::transport::mock::TransportOperation::Publish(_)
+                ))
+                .count(),
+            2
+        );
+        let (closed_tx, closed_rx) = std::sync::mpsc::channel();
+        let controller = std::thread::spawn(move || {
+            let early = closed_rx.recv_timeout(Duration::from_secs(1)).is_ok();
+            for confirmation in confirmations {
+                confirmation.resolve(Ok(PublishConfirmation::Ack(Some(ReturnedMessage {
+                    reply_code: 312,
+                    reply_text: "NO_ROUTE".to_owned(),
+                    exchange: "jobs".to_owned(),
+                    routing_key: "orders".to_owned(),
+                    payload: Bytes::from_static(b"job"),
+                }))));
+            }
+            early
+        });
+        let result = pool.close();
+        let _ = closed_tx.send(());
+        assert!(
+            !controller.join().expect("confirmation controller"),
+            "close returned before async errors resolved"
+        );
+        assert!(result.is_ok());
+        let mut ids: Vec<_> = pool
+            .publish_buffer
+            .take_errors()
+            .into_iter()
+            .map(|error| error.message_id)
+            .collect();
+        ids.sort();
+        assert_eq!(ids, ["first", "second"]);
     }
 }
