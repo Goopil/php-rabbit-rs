@@ -74,6 +74,7 @@ describe('method signatures', function () {
                     ['name' => 'profile', 'type' => 'string', 'optional' => false],
                 ], \Goopil\RabbitRs\Consumer::class],
                 'stats' => [[], 'array'],
+                'droppedErrorRecordsTotal' => [[], 'int'],
                 'close' => [[], 'void'],
             ],
             \Goopil\RabbitRs\Consumer::class => [
