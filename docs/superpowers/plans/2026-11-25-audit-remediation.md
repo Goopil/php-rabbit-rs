@@ -60,6 +60,8 @@ The ignored late-failure test only checks whether a timer is armed; it does not 
 
 **Progress, 2026-11-29:** Opt-in experiments reproduced an ACK request without a `failed_jobs` row for `{}` with Laravel's UUID failure provider. The fake-delivery acceptance check fails. A real-broker experiment also observed no redelivery over three seconds after consumer closure and verified an unacknowledged control was redelivered. It uses `Worker::process` with an explicit listener, not the full `queue:work` command. Constructor-level validation was rejected because it can settle JSON consumed through the documented raw API. A `fire()`-level prototype preserves raw consumers but does not protect the real failed-job provider or Horizon and must not be published as a complete fix. Design and test failure persistence, provider outages for valid jobs, the no-DLQ path, Horizon and worker event ordering before terminal settlement.
 
+**Progress, 2026-12-03:** An opt-in acceptance test now also reproduces the premature ACK with a valid Laravel payload and a simulated failure-provider outage. A corresponding real-broker characterization observed no redelivery in a bounded three-second window, while an unacknowledged control was redelivered. Both use `Worker::process`, not the complete worker command. Another acceptance test shows that a listener returning `false` can prevent the provider listener from running while the message is ACKed. A successful event dispatch alone is therefore not evidence of durable persistence. Leaving messages unacknowledged can exhaust prefetch, while automatic requeue can meet native or broker poison limits; neither strategy is yet validated as a complete fix. Next, design a provider-compatible explicit persistence outcome and test Horizon, Laravel 12/13, provider failures, and worker recovery before modifying settlement behavior.
+
 **Files:** Modify `packages/laravel-queue/src/Jobs/RabbitMqJob.php` and, if needed, `RabbitMqQueue.php`; test `packages/laravel-queue/tests/Unit/` and `tests/Integration/PoisonDeliveryTest.php`.
 
 **Interfaces:** Preserve the documented raw-consumer API, including valid JSON that is not a Laravel job. Determine where Laravel job validation belongs without settling such payloads during `pop()`. Preserve valid Laravel 12/13 object and string job payloads, encrypted jobs, and custom handlers. Design failure handling for provider outages and exhausted retry policies; a requeue alone does not prove retention when a retry limit can lead to terminal settlement without a DLX.
@@ -127,6 +129,11 @@ remain open.
 - [ ] Run `rtk cargo deny check`, `rtk cargo test -p rabbit-rs-core --test transport_tuning`, and the full quality gate. Check compatibility with the pinned Rust toolchain and supported platforms; document any outstanding advisory rather than suppressing it.
 
 ## Task 8: Bulk and keep-alive performance
+
+**Progress:** `bulk()` accumulates chunk IDs without repeatedly copying the
+previous chunks. The fake-publisher measurements and their limitations are
+recorded in `docs/audit/2026-12-03-bulk-fake-performance.md`. Real-broker
+measurements and keep-alive costs remain open; no throughput gain is claimed.
 
 **Files:** `packages/laravel-queue/src/RabbitMqQueue.php`; existing `benchmarks/` harness or a focused new benchmark; relevant bulk tests. Modify keep-alive code only if the measurements justify it.
 
