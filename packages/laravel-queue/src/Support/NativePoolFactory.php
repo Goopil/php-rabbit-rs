@@ -7,6 +7,7 @@ namespace Goopil\RabbitRs\Laravel\Support;
 use Closure;
 use Goopil\RabbitRs\Laravel\Exceptions\PoolException;
 use Goopil\RabbitRs\Pool;
+use Illuminate\Support\Facades\Log;
 
 final class NativePoolFactory
 {
@@ -60,9 +61,12 @@ final class NativePoolFactory
      */
     public function flush(): void
     {
-        $this->closePools();
+        $processId = ($this->resolveProcessId)();
+        $inspectErrors = $processId === $this->processId;
+        $pools = $this->pools;
         $this->pools = [];
-        $this->processId = ($this->resolveProcessId)();
+        $this->processId = $processId;
+        $this->closePools($pools, $inspectErrors);
     }
 
     private function resetAfterFork(): void
@@ -72,18 +76,72 @@ final class NativePoolFactory
             return;
         }
 
-        $this->closePools();
+        $pools = $this->pools;
         $this->pools = [];
         $this->processId = $processId;
+        $this->closePools($pools, false);
     }
 
-    private function closePools(): void
+    /** @param array<string, Pool> $pools */
+    private function closePools(array $pools, bool $inspectErrors): void
     {
-        foreach ($this->pools as $pool) {
+        foreach ($pools as $pool) {
             try {
                 $pool->close();
+            } catch (\Throwable $exception) {
+                if ($inspectErrors) {
+                    $this->logCloseError('rabbit-rs: pool close failed', ['exception_type' => $exception::class]);
+                }
+            }
+
+            if (! $inspectErrors) {
+                continue;
+            }
+
+            try {
+                foreach (array_chunk($pool->drainErrors(), 16) as $errors) {
+                    $identities = [];
+                    foreach ($errors as $error) {
+                        $identities[] = [
+                            'kind' => in_array($error['kind'], ['Returned', 'Transport', 'Backpressure', 'Closed', 'Configuration', 'Publish'], true) ? $error['kind'] : 'Unknown',
+                            'message_id_sha256' => hash('sha256', $error['message_id']),
+                        ];
+                    }
+                    $this->logCloseError('rabbit-rs: publication outcomes retained at pool close', ['errors' => $identities]);
+                }
+            } catch (\Throwable $exception) {
+                $this->logCloseError('rabbit-rs: could not inspect publication outcomes after pool close', [
+                    'exception_type' => $exception::class,
+                ]);
+            }
+
+            try {
+                $publish = method_exists($pool, 'droppedErrorRecordsTotal') ? $pool->droppedErrorRecordsTotal() : null; // @phpstan-ignore function.alreadyNarrowedType
+                $settlement = method_exists($pool, 'droppedSettlementErrorsTotal') ? $pool->droppedSettlementErrorsTotal() : null; // @phpstan-ignore function.alreadyNarrowedType
+                if ($publish === null || $settlement === null || $publish > 0 || $settlement > 0) {
+                    $this->logCloseError('rabbit-rs: pool error record counters at close', [
+                        'dropped_error_records_total' => $publish,
+                        'dropped_settlement_errors_total' => $settlement,
+                    ]);
+                }
+            } catch (\Throwable $exception) {
+                $this->logCloseError('rabbit-rs: could not inspect error counters after pool close', [
+                    'exception_type' => $exception::class,
+                ]);
+            }
+        }
+    }
+
+    /** @param array<string, mixed> $context */
+    private function logCloseError(string $message, array $context): void
+    {
+        try {
+            Log::error($message, $context);
+        } catch (\Throwable) {
+            try {
+                error_log($message.' '.json_encode($context, JSON_INVALID_UTF8_SUBSTITUTE | JSON_PARTIAL_OUTPUT_ON_ERROR));
             } catch (\Throwable) {
-                // Best-effort close — the pool may already be disconnected.
+                // Both logging paths are best effort during teardown.
             }
         }
     }
