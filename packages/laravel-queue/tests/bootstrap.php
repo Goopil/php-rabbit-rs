@@ -411,6 +411,17 @@ namespace Goopil\RabbitRs {
             /** @var list<array{kind: string, message_id: string, message: string}> */
             private array $publishErrors = [];
 
+            /** @var list<array{kind: string, message_id: string, message: string}> */
+            public array $closePublishErrors = [];
+
+            public int $droppedPublishErrors = 0;
+
+            public int $droppedSettlementErrors = 0;
+
+            public int $closeDroppedPublishErrors = 0;
+
+            public int $closeDroppedSettlementErrors = 0;
+
             /**
              * @param  array<string, mixed>  $config
              */
@@ -468,6 +479,16 @@ namespace Goopil\RabbitRs {
                 $this->publishErrors = [];
 
                 return $errors;
+            }
+
+            public function droppedErrorRecordsTotal(): int
+            {
+                return $this->droppedPublishErrors;
+            }
+
+            public function droppedSettlementErrorsTotal(): int
+            {
+                return $this->droppedSettlementErrors;
             }
 
             /**
@@ -663,6 +684,10 @@ namespace Goopil\RabbitRs {
             {
                 $this->closeCalls++;
                 $this->closed = true;
+                array_push($this->publishErrors, ...$this->closePublishErrors);
+                $this->closePublishErrors = [];
+                $this->droppedPublishErrors += $this->closeDroppedPublishErrors;
+                $this->droppedSettlementErrors += $this->closeDroppedSettlementErrors;
 
                 if ($this->nextCloseException !== null) {
                     $exception = $this->nextCloseException;
