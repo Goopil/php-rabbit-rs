@@ -462,7 +462,9 @@ class RabbitMqQueue extends Queue implements ClearableQueue, QueueContract
     {
         $messageIds = [];
         foreach ($this->chunkBatchWithinNativeBounds($messages) as $chunk) {
-            $messageIds = [...$messageIds, ...$this->publishBatch($chunk, $queue)];
+            foreach ($this->publishBatch($chunk, $queue) as $messageId) {
+                $messageIds[] = $messageId;
+            }
             $this->drainSettlementErrors();
         }
 

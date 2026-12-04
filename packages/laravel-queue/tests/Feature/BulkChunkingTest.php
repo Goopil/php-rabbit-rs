@@ -64,15 +64,13 @@ function bulkChunkJobs(int $count): array
 it('chunks bulk publishes beyond the native batch message limit', function (): void {
     [$queue, $pool] = bulkChunkQueue();
 
-    $messageIds = $queue->bulk(bulkChunkJobs(300));
+    $messageIds = $queue->bulk(bulkChunkJobs(1025));
 
-    // 300 immediate jobs need two native calls: 256 + 44 (chunk 2 holds the
-    // remainder) — a single call would be rejected wholesale by the native
-    // message-count bound.
-    expect($pool->publishedBatches)->toHaveCount(2)
-        ->and(count($pool->publishedBatches[0]))->toBe(BULK_CHUNK_MAX_MESSAGES)
-        ->and(count($pool->publishedBatches[1]))->toBe(44)
-        ->and(count(array_merge(...$pool->publishedBatches)))->toBe(300) // nothing lost
+    // Four full batches and a one-message remainder exercise the ordering
+    // and identity contract across several boundaries.
+    expect(array_map(count(...), $pool->publishedBatches))->toBe([256, 256, 256, 256, 1])
+        ->and(count(array_merge(...$pool->publishedBatches)))->toBe(1025)
+        ->and(count(array_unique($messageIds)))->toBe(1025)
         ->and($messageIds)->toBe(array_map( // ids stay in job order across chunks
             static fn (array $message): string => $message['message_id'],
             array_merge(...$pool->publishedBatches),
@@ -118,8 +116,8 @@ it('surfaces the chunk failure after earlier chunks were published', function ()
     }
 
     // Chunk 1's publications remain — documented at-least-once partial
-    // success: the caller retry re-publishes every job and the stable
-    // message_id keeps the duplicates identifiable. The fake records a
+    // success: a fresh caller retry can re-publish earlier jobs with new
+    // message IDs. The fake records a
     // batch before throwing (it does not model native atomicity), so the
     // failed chunk 2 also appears at index 1; index 0 is what the broker
     // accepted.
