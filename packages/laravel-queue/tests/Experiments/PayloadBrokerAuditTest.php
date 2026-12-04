@@ -9,6 +9,14 @@ use Illuminate\Queue\WorkerOptions;
 
 require_once __DIR__.'/AuditLab.php';
 
+final class BrokerFailedJobPersistenceOutageHandler
+{
+    public function fire(): void
+    {
+        throw new RuntimeException('job failed');
+    }
+}
+
 function payloadAuditQueuePath(string $queue): string
 {
     return '/queues/'.rawurlencode(ORDERS_VHOST).'/'.rawurlencode($queue);
@@ -29,12 +37,12 @@ function payloadAuditGet(string $queue): array
     return $result;
 }
 
-function payloadAuditSeed(string $queue, string $id): void
+function payloadAuditSeed(string $queue, string $id, string $payload = '{}'): void
 {
     $result = payloadAuditRequest('POST', '/exchanges/'.rawurlencode(ORDERS_VHOST).'/amq.default/publish', [
         'properties' => ['message_id' => $id],
         'routing_key' => $queue,
-        'payload' => '{}',
+        'payload' => $payload,
         'payload_encoding' => 'string',
     ]);
     expect($result['routed'] ?? null)->toBeTrue();
@@ -200,6 +208,51 @@ it('characterizes Worker process and a failed provider listener for a raw payloa
     $this->payloadAuditPool = null;
     payloadAuditWaitForBrokerClose($this->payloadAuditQueue);
     // Absence is observed only over this bounded window after broker closure.
+    $deadline = microtime(true) + 3;
+    do {
+        expect(payloadAuditGet($this->payloadAuditQueue))->toBe([]);
+        usleep(100_000);
+    } while (microtime(true) < $deadline);
+});
+
+it('characterizes a valid failed job when its failure provider is unavailable', function (): void {
+    $providerFailure = new RuntimeException('failed-job provider unavailable');
+    $this->app['events']->listen(JobFailed::class, static function () use ($providerFailure): void {
+        throw $providerFailure;
+    });
+    $id = 'failure-valid-'.bin2hex(random_bytes(8));
+    $payload = json_encode([
+        'uuid' => 'a11ddf3e-bbe0-4f56-957b-d6f2d51b092c',
+        'job' => BrokerFailedJobPersistenceOutageHandler::class.'@fire',
+        'data' => [],
+    ], JSON_THROW_ON_ERROR);
+    payloadAuditSeed($this->payloadAuditQueue, $id, $payload);
+    $job = $this->payloadAuditDriver->pop($this->payloadAuditQueue);
+    expect($job)->toBeInstanceOf(RabbitMqJob::class)
+        ->and($job->getRawBody())->toBe($payload)
+        ->and($job->getJobId())->toBe($id)
+        ->and($job->attempts())->toBe(1);
+    $baseline = $this->payloadAuditPool->stats()['acks_total'];
+    try {
+        $this->app->make('queue.worker')->process($job->getConnectionName(), $job, new WorkerOptions(maxTries: 1));
+        self::fail('The failed-job provider exception was not propagated.');
+    } catch (RuntimeException $exception) {
+        self::assertSame($providerFailure, $exception);
+    }
+
+    $deadline = microtime(true) + 30;
+    do {
+        $acks = $this->payloadAuditPool->stats()['acks_total'];
+        if ($acks > $baseline) {
+            break;
+        }
+        usleep(100_000);
+    } while (microtime(true) < $deadline);
+    expect($acks)->toBe($baseline + 1)
+        ->and($job->isDeleted())->toBeTrue();
+    $this->payloadAuditPool->close();
+    $this->payloadAuditPool = null;
+    payloadAuditWaitForBrokerClose($this->payloadAuditQueue);
     $deadline = microtime(true) + 3;
     do {
         expect(payloadAuditGet($this->payloadAuditQueue))->toBe([]);

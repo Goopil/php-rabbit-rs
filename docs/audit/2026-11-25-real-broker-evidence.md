@@ -56,11 +56,19 @@ The separate opt-in `PayloadBrokerAuditTest.php` repeated the scenario against R
 
 Both experiments are excluded from the regular suite and characterize pre-fix behavior; update them when that behavior changes. A proposed constructor-level validation was rejected because `pop()` is also used by custom consumers of raw JSON; a later `fire()`-level prototype did not solve failure-provider persistence or Horizon events and remains unpublished. A safe fix needs to preserve raw-consumer compatibility and account for persistence failures before terminal settlement. Laravel's shared failure ordering also warrants a separate test for a valid job when its failure provider is unavailable.
 
+On 2026-12-03, an additional opt-in `PayloadWorkerFailureTest.php` acceptance test used Laravel's `Worker::process` with a valid Laravel payload and a `JobFailed` listener that throws to simulate an unavailable failed-job provider. The provider exception propagated, but the delivery fake recorded one ACK request, so the no-terminal-settlement assertion failed. This is a fake-delivery test: it does not establish broker-side settlement, full `queue:work` behavior, or recovery under repeated provider outages. Laravel's worker can continue after an exception, so merely leaving the message unacknowledged may stall the prefetch window; repeated requeueing can also encounter native poison or broker delivery limits. Test those paths before claiming an at-least-once fix.
+
+A second fake-delivery acceptance test registers a listener that returns `false` before a simulated failure-provider listener. Laravel stops event propagation, the provider listener is not called, and the delivery is nevertheless ACKed. The acceptance assertion fails. Laravel's dispatcher can also defer events, so a successful return from `dispatch(JobFailed)` alone does not prove that failure persistence ran; any proposed fix needs an explicit persistence outcome.
+
+The same day, `PayloadBrokerAuditTest.php` repeated the valid-payload provider-outage scenario against the isolated RabbitMQ 4.2.9 lab, using an extension built from `0996e3cc4f6dc3081232d08ea06d7bdea79f1ff6`. The opt-in run passed two characterization tests with 41 assertions: a control delivery was redelivered after its pool closed; the valid failed job propagated the provider exception, incremented the native ACK counter, and was not returned by broker management during the three-second observation after its consumer closed. This uses `Worker::process` with a simulated throwing listener, not the full `queue:work` command or a real unavailable database. It characterizes the pre-fix behavior and does not prove what happens after the observation window.
+
 Commands, from `packages/laravel-queue` without the native extension:
 
 ```bash
 php vendor/bin/pest tests/Experiments/PayloadWorkerFailureTest.php --filter='characterizes an ACK call'
 php vendor/bin/pest tests/Experiments/PayloadWorkerFailureTest.php --filter='requires a failed raw payload'
+php vendor/bin/pest tests/Experiments/PayloadWorkerFailureTest.php --filter='valid failed job'
+php vendor/bin/pest tests/Experiments/PayloadWorkerFailureTest.php --filter='listener stops failed-job event propagation'
 ```
 
 The second command is an intentionally failing acceptance check until remediation. The characterization asserts the observed pre-fix behavior and must be updated when that behavior changes; do not run the whole experiment as a permanent green CI gate.
@@ -70,6 +78,8 @@ The broker experiment is specific to the isolated audit lab. Build the extension
 ```bash
 PAYLOAD_AUDIT_CONTAINER=rabbitrs-audit-7f3e-rabbitmq-1-1 php -d extension=../../target/debug/librabbit_rs_php.dylib vendor/bin/pest tests/Experiments/PayloadBrokerAuditTest.php
 ```
+
+For the valid-payload outage and its unacknowledged control only, add `--filter='requeues an unacknowledged control|characterizes a valid failed job'`.
 
 This command assumes macOS, a local Docker daemon and no intermediary proxy on the broker ports. Use the platform-specific extension artifact where applicable. Before creating or deleting a uniquely named queue, the test verifies the container identity, Compose labels, host ports and management node. It does not alter vhost permissions. The tests invoke `rabbitmqctl` in the named lab container to obtain counters unavailable through this lab's management API.
 
