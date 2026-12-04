@@ -128,6 +128,11 @@ remain open.
 
 ## Task 8: Bulk and keep-alive performance
 
+**Progress:** `bulk()` accumulates chunk IDs without repeatedly copying the
+previous chunks. The fake-publisher measurements and their limitations are
+recorded in `docs/audit/2026-12-03-bulk-fake-performance.md`. Real-broker
+measurements and keep-alive costs remain open; no throughput gain is claimed.
+
 **Files:** `packages/laravel-queue/src/RabbitMqQueue.php`; existing `benchmarks/` harness or a focused new benchmark; relevant bulk tests. Modify keep-alive code only if the measurements justify it.
 
 - [ ] Capture the baseline defined in Investigation Task 6: same PHP version, batch sizes, payloads, broker setup and warmup for each run; report elapsed time, peak RSS, chunk count and broker operations. Preserve raw sanitized results.
