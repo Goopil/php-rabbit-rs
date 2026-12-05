@@ -79,7 +79,16 @@ jobs:
           extensions: curl
 
       - name: Install system dependencies
-        run: sudo apt-get update -qq && sudo apt-get install -y -qq jq unzip curl php8.4-dev
+        run: sudo apt-get update -qq && sudo apt-get install -y -qq jq unzip curl
+
+      - name: Inspect PHP test runner
+        run: |
+          php-config --version
+          php-config --prefix
+          php-config --extension-dir
+          for dir in "$(php-config --prefix)/lib/php/build" "$(php-config --extension-dir)/build"; do
+            if [[ -d "$dir" ]]; then find "$dir" -name run-tests.php -print; fi
+          done
 
       - name: Install cargo-deny
         uses: taiki-e/install-action@073e1fd0bc889c9aee68dbaaa927cde1b5653a83
