@@ -400,6 +400,9 @@ jobs:
       - name: Check docs coherence
         run: ./scripts/check-docs.sh
 
+      - name: Check release distribution metadata
+        run: python3 -m unittest discover -s scripts/tests
+
   octane-runtime:
     name: Octane runtime (RoadRunner)
     runs-on: ubuntu-latest
@@ -548,5 +551,11 @@ jobs:
           cd crates/rabbit-rs-php
           composer update --quiet --no-interaction
           composer audit
+
+      - name: Audit committed tool and runtime lockfiles
+        run: |
+          composer audit --locked --working-dir=benchmarks
+          composer audit --locked --working-dir=benchmarks/driver-bench
+          composer audit --locked --working-dir=packages/laravel-queue/tests/Runtime/app
 
 

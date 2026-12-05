@@ -14,6 +14,12 @@ Reference documentation for the Laravel queue driver: configuration, usage, topo
 
 For everyday tasks, see [Using Rabbit RS with Laravel](usage.md). This page is the reference for the driver's API and runtime behaviour: dispatching, consuming, events, the job class, and Horizon.
 
+**Known limitation:** A job may be acknowledged when Laravel's failed-job
+provider throws or its `JobFailed` event does not reach the provider. In those
+cases a failed-job record is not guaranteed. The provider-failure case has been
+reproduced with a real broker; see the [audit evidence](https://github.com/Goopil/php-rabbit-rs/blob/main/docs/audit/2026-11-25-real-broker-evidence.md)
+for the tested scope and remaining work.
+
 ### Dispatching jobs
 
 #### Dispatch a job

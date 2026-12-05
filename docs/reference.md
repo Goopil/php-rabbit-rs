@@ -14,6 +14,15 @@ Reference documentation for the native extension: the reliability contract, trou
 
 Rabbit RS provides at-least-once delivery. Once a message is accepted into the confirmed delivery path, silent loss is unacceptable; duplicates are permitted and must remain identifiable. The guarantee is scoped to the live process: the publisher replay buffer is process memory, and a PHP crash can drop publications the broker never received — see [What the replay buffer is not](#what-the-replay-buffer-is-not).
 
+**Known limitations:** A Laravel job can be acknowledged even when its failed-job
+provider fails or its failure event is not delivered to the provider. A late
+publication drain failure after a consumer wait can leave retriable messages in
+the buffer without rearming its timer; some failed batches also report only the
+first message ID. These issues are not fixed by the `safe` setting. Delayed
+routing and classic-queue retries have separate limits described below. See the
+[broker evidence](audit/2026-11-25-real-broker-evidence.md) for the tested
+scenarios and remaining investigations.
+
 This contract applies to `safety = safe`. Both `unsafe` (no confirms or mandatory routing) and `blind` (fire-and-forget) can lose publications silently. Select the mode per connection (`safety` key), package-wide (`RABBIT_RS_SAFETY`), or in the native extension configuration. Laravel derives publisher confirms and mandatory routing from the connection’s `safety` key; separate `confirms` and `mandatory` connection keys are not accepted. The native publisher configuration still accepts legacy fields for compatibility; prefer `publisher.safety` for new configurations. See [Safety modes](../packages/laravel-queue/docs/reference.md#safety-modes).
 
 ### At-least-once contract
@@ -259,7 +268,7 @@ TLS server name indication (SNI) and certificate hostname verification always us
 
 **Error:**
 ```
-The Rabbit RS Laravel driver requires ext-rabbit_rs ^0.3.14 to be loaded.
+The Rabbit RS Laravel driver requires ext-rabbit_rs ^0.3.15 to be loaded.
 ```
 
 **Solution:**
@@ -622,7 +631,9 @@ brew tap goopil/rabbit-rs
 brew install rabbit-rs
 ```
 
-Requires PHP 8.2, 8.3, 8.4, or 8.5 (Homebrew PHP for the tap).
+The tap installs `php@8.5` and configures that PHP version. Use PIE or the
+manual binary for PHP 8.2, 8.3, or 8.4; the unversioned Homebrew `php` formula
+may select a newer PHP version without a compatible Rabbit RS binary.
 
 **Manual binary install** — download the pre-compiled binary from [GitHub Releases](https://github.com/Goopil/php-rabbit-rs/releases) and load it by hand:
 
@@ -642,7 +653,7 @@ Intel Macs (x86_64) are not distributed as pre-compiled binaries — build from 
 composer require goopil/rabbit-rs-laravel
 ```
 
-Composer installs the PHP package. It does **not** install or modify system PHP binaries — that is PIE's job — and it does not verify the extension either: `ext-rabbit_rs` is a Composer *suggestion* (`^0.3.14`), so `composer install` succeeds without it, and a connection resolved without the extension (or with a version outside the constraint) fails at connection resolution with a typed error naming the install command (see [Why Composer doesn't modify system PHP](#why-composer-doesnt-modify-system-php)).
+Composer installs the PHP package. It does **not** install or modify system PHP binaries — that is PIE's job — and it does not verify the extension either: `ext-rabbit_rs` is a Composer *suggestion* (`^0.3.15`), so `composer install` succeeds without it, and a connection resolved without the extension (or with a version outside the constraint) fails at connection resolution with a typed error naming the install command (see [Why Composer doesn't modify system PHP](#why-composer-doesnt-modify-system-php)).
 
 The package auto-discovers the service provider in Laravel 12 and 13. If you disabled auto-discovery, register it manually:
 
@@ -710,7 +721,7 @@ The separation is:
 | PIE | Downloads and installs the correct pre-compiled `.so` binary |
 | Composer | Installs the Laravel queue driver (PHP source); `ext-rabbit_rs` stays a suggestion — connections fail at connection resolution until the extension is loaded |
 
-The Laravel driver's `composer.json` declares `ext-rabbit_rs` as a *suggestion* (`^0.3.14`), not a requirement: `composer install` succeeds without the extension. The constraint is enforced at connection resolution — the driver fails with a typed error when the extension is missing or its version falls outside the constraint. Composer never installs the binary — that is PIE's role.
+The Laravel driver's `composer.json` declares `ext-rabbit_rs` as a *suggestion* (`^0.3.15`), not a requirement: `composer install` succeeds without the extension. The constraint is enforced at connection resolution — the driver fails with a typed error when the extension is missing or its version falls outside the constraint. Composer never installs the binary — that is PIE's role.
 
 ### Multiple PHP versions
 
@@ -742,7 +753,7 @@ Check which version is active before and after:
 php --ri rabbit_rs
 ```
 
-Keep the Laravel queue driver in sync: `goopil/rabbit-rs-laravel` tracks a specific `ext-rabbit_rs` constraint (`^0.3.14`). When moving across a version boundary — in either direction — upgrade or roll back the extension and the driver together. Composer cannot check loaded extensions (the constraint lives in `suggest`), so the driver enforces the constraint itself with a typed error at connection resolution: a half-upgraded system (new driver with old extension, or the reverse) fails loudly on the first connection instead of going unnoticed.
+Keep the Laravel queue driver in sync: `goopil/rabbit-rs-laravel` tracks a specific `ext-rabbit_rs` constraint (`^0.3.15`). Upgrade the extension before the driver and roll back the driver before the extension, checking compatibility at each step. Composer cannot check the loaded extension because the constraint lives in `suggest`; the driver checks it at connection resolution. A new driver rejects an extension older than its minimum, but an older driver may accept a newer extension within its caret range, so a passing check is not proof that every mixed-version combination has been tested.
 
 Every release exercises these paths in CI before it is finalized: the release pipeline installs the previous published release, upgrades it to the new release, and rolls back again (see [End-to-end PIE validation](#end-to-end-pie-validation)).
 
@@ -753,7 +764,7 @@ Rabbit RS distributes two packages in synchronized releases:
 - **`goopil/rabbit-rs-native`** — the native PHP extension, installed via [PIE](https://github.com/php/pie)
 - **`goopil/rabbit-rs-laravel`** — the Laravel queue driver, installed via [Composer](https://getcomposer.org)
 
-Both packages share the same version number: a release `1.2.0` produces `goopil/rabbit-rs-native 1.2.0` and `goopil/rabbit-rs-laravel 1.2.0`. The Laravel package suggests `ext-rabbit_rs ^0.3.14` — the constraint tracks the extension version until 1.0 and is enforced by a typed error at connection resolution (see [Why Composer doesn't modify system PHP](#why-composer-doesnt-modify-system-php)).
+Both packages share the same version number: a release `1.2.0` produces `goopil/rabbit-rs-native 1.2.0` and `goopil/rabbit-rs-laravel 1.2.0`. The Laravel package suggests `ext-rabbit_rs ^0.3.15` — the constraint tracks the extension version until 1.0 and is enforced by a typed error at connection resolution (see [Why Composer doesn't modify system PHP](#why-composer-doesnt-modify-system-php)).
 
 #### PIE build matrix
 
@@ -798,7 +809,7 @@ php_rabbit_rs-v1.2.0_php8.4-x86_64-linux-glibc-zts.zip
 php_rabbit_rs-v1.2.0_php8.5-arm64-darwin-bsdlibc-nts.zip
 ```
 
-Every artifact carries an **explicit** thread-safety suffix (`-nts` or `-zts`). PIE (1.4.10+, the version the release pipeline validates) resolves NTS assets matched either with or without the `-nts` suffix (and requires `-zts` for ZTS builds); the explicit suffix is the repository convention so that asset names are unambiguous and self-describing. On macOS, PIE derives the `bsdlibc` libc token from its `LibcFlavour` detection (`otool`, shipped with Xcode Command Line Tools, resolves to `bsdlibc`). The authoritative matrix lives in `.github/workflows/release.yml` (`-${{ matrix.ts }}` appended to every asset name) via the `.github/actions/package-release-asset` composite action; `release/pie-matrix.json` and `scripts/validate-distribution.sh` predate the widened matrix (PHP 8.2/8.3, ZTS) and are pending the matching update.
+Every artifact carries an **explicit** thread-safety suffix (`-nts` or `-zts`). PIE (1.4.10+, the version the release pipeline validates) resolves NTS assets matched either with or without the `-nts` suffix (and requires `-zts` for ZTS builds); the explicit suffix is the repository convention so that asset names are unambiguous and self-describing. On macOS, PIE derives the `bsdlibc` libc token from its `LibcFlavour` detection (`otool`, shipped with Xcode Command Line Tools, resolves to `bsdlibc`). The authoritative build matrix lives in `.github/workflows/release.yml` (`-${{ matrix.ts }}` appended to every asset name) via the `.github/actions/package-release-asset` composite action; `release/pie-matrix.json` and `scripts/validate-distribution.sh` check that the distribution metadata matches it.
 
 macOS artifacts (`arm64-darwin-bsdlibc-nts`) are part of the PIE matrix — `composer.json` declares `os-families: ["linux", "darwin"]`; macOS ZTS is deliberately deferred (see [Thread safety](#thread-safety)). The release pipeline compiles and smoke-loads the macOS builds, and the Homebrew formula (alternative install channel) consumes the same assets, so there is a single name per binary; the formula is audited and install-tested on a macOS ARM64 runner by [`homebrew-formula-test.yml`](../.github/workflows/homebrew-formula-test.yml) (formula-affecting pull requests and manual dispatch). The release pipeline itself does not reinstall through Homebrew on macOS — if that install path regresses, the formula test workflow fails on its next run rather than blocking the release.
 

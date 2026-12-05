@@ -1,12 +1,156 @@
 {
   "$schema": "https://json-schema.org/draft-07/schema",
-  "description": "PIE build matrix for the rabbit_rs native extension. Every entry is a release artifact — no debug builds. V1 is NTS-only (plan Task 20, Option A): thread-safe builds are excluded until per-thread TSRM isolation lands in V2. macOS darwin entries carry the bsdlibc token that PIE computes on macOS (LibcFlavour detects otool, shipped with Xcode Command Line Tools).",
+  "description": "PIE release matrix: PHP 8.2-8.5 on Linux NTS/ZTS and macOS arm64 NTS.",
   "minimum_glibc": "2.31",
   "libre_ssl_required": false,
-  "rust_toolchain": "1.96.0",
+  "rust_toolchain": "1.98.1",
   "php_extension_name": "rabbit_rs",
   "artifact_name_template": "php_rabbit_rs-v{version}_php{php}-{arch}-{os}-{libc}{ts_suffix}.zip",
   "matrix": [
+    {
+      "php": "8.2",
+      "arch": "x86_64",
+      "os": "linux",
+      "libc": "glibc",
+      "thread_safety": "nts",
+      "ts_suffix": "-nts",
+      "artifact_suffix": "php8.2-x86_64-linux-glibc-nts"
+    },
+    {
+      "php": "8.2",
+      "arch": "x86_64",
+      "os": "linux",
+      "libc": "glibc",
+      "thread_safety": "zts",
+      "ts_suffix": "-zts",
+      "artifact_suffix": "php8.2-x86_64-linux-glibc-zts"
+    },
+    {
+      "php": "8.2",
+      "arch": "x86_64",
+      "os": "linux",
+      "libc": "musl",
+      "thread_safety": "nts",
+      "ts_suffix": "-nts",
+      "artifact_suffix": "php8.2-x86_64-linux-musl-nts"
+    },
+    {
+      "php": "8.2",
+      "arch": "x86_64",
+      "os": "linux",
+      "libc": "musl",
+      "thread_safety": "zts",
+      "ts_suffix": "-zts",
+      "artifact_suffix": "php8.2-x86_64-linux-musl-zts"
+    },
+    {
+      "php": "8.2",
+      "arch": "arm64",
+      "os": "linux",
+      "libc": "glibc",
+      "thread_safety": "nts",
+      "ts_suffix": "-nts",
+      "artifact_suffix": "php8.2-arm64-linux-glibc-nts"
+    },
+    {
+      "php": "8.2",
+      "arch": "arm64",
+      "os": "linux",
+      "libc": "glibc",
+      "thread_safety": "zts",
+      "ts_suffix": "-zts",
+      "artifact_suffix": "php8.2-arm64-linux-glibc-zts"
+    },
+    {
+      "php": "8.2",
+      "arch": "arm64",
+      "os": "linux",
+      "libc": "musl",
+      "thread_safety": "nts",
+      "ts_suffix": "-nts",
+      "artifact_suffix": "php8.2-arm64-linux-musl-nts"
+    },
+    {
+      "php": "8.2",
+      "arch": "arm64",
+      "os": "linux",
+      "libc": "musl",
+      "thread_safety": "zts",
+      "ts_suffix": "-zts",
+      "artifact_suffix": "php8.2-arm64-linux-musl-zts"
+    },
+    {
+      "php": "8.3",
+      "arch": "x86_64",
+      "os": "linux",
+      "libc": "glibc",
+      "thread_safety": "nts",
+      "ts_suffix": "-nts",
+      "artifact_suffix": "php8.3-x86_64-linux-glibc-nts"
+    },
+    {
+      "php": "8.3",
+      "arch": "x86_64",
+      "os": "linux",
+      "libc": "glibc",
+      "thread_safety": "zts",
+      "ts_suffix": "-zts",
+      "artifact_suffix": "php8.3-x86_64-linux-glibc-zts"
+    },
+    {
+      "php": "8.3",
+      "arch": "x86_64",
+      "os": "linux",
+      "libc": "musl",
+      "thread_safety": "nts",
+      "ts_suffix": "-nts",
+      "artifact_suffix": "php8.3-x86_64-linux-musl-nts"
+    },
+    {
+      "php": "8.3",
+      "arch": "x86_64",
+      "os": "linux",
+      "libc": "musl",
+      "thread_safety": "zts",
+      "ts_suffix": "-zts",
+      "artifact_suffix": "php8.3-x86_64-linux-musl-zts"
+    },
+    {
+      "php": "8.3",
+      "arch": "arm64",
+      "os": "linux",
+      "libc": "glibc",
+      "thread_safety": "nts",
+      "ts_suffix": "-nts",
+      "artifact_suffix": "php8.3-arm64-linux-glibc-nts"
+    },
+    {
+      "php": "8.3",
+      "arch": "arm64",
+      "os": "linux",
+      "libc": "glibc",
+      "thread_safety": "zts",
+      "ts_suffix": "-zts",
+      "artifact_suffix": "php8.3-arm64-linux-glibc-zts"
+    },
+    {
+      "php": "8.3",
+      "arch": "arm64",
+      "os": "linux",
+      "libc": "musl",
+      "thread_safety": "nts",
+      "ts_suffix": "-nts",
+      "artifact_suffix": "php8.3-arm64-linux-musl-nts"
+    },
+    {
+      "php": "8.3",
+      "arch": "arm64",
+      "os": "linux",
+      "libc": "musl",
+      "thread_safety": "zts",
+      "ts_suffix": "-zts",
+      "artifact_suffix": "php8.3-arm64-linux-musl-zts"
+    },
     {
       "php": "8.4",
       "arch": "x86_64",
@@ -20,10 +164,28 @@
       "php": "8.4",
       "arch": "x86_64",
       "os": "linux",
+      "libc": "glibc",
+      "thread_safety": "zts",
+      "ts_suffix": "-zts",
+      "artifact_suffix": "php8.4-x86_64-linux-glibc-zts"
+    },
+    {
+      "php": "8.4",
+      "arch": "x86_64",
+      "os": "linux",
       "libc": "musl",
       "thread_safety": "nts",
       "ts_suffix": "-nts",
       "artifact_suffix": "php8.4-x86_64-linux-musl-nts"
+    },
+    {
+      "php": "8.4",
+      "arch": "x86_64",
+      "os": "linux",
+      "libc": "musl",
+      "thread_safety": "zts",
+      "ts_suffix": "-zts",
+      "artifact_suffix": "php8.4-x86_64-linux-musl-zts"
     },
     {
       "php": "8.4",
@@ -38,6 +200,15 @@
       "php": "8.4",
       "arch": "arm64",
       "os": "linux",
+      "libc": "glibc",
+      "thread_safety": "zts",
+      "ts_suffix": "-zts",
+      "artifact_suffix": "php8.4-arm64-linux-glibc-zts"
+    },
+    {
+      "php": "8.4",
+      "arch": "arm64",
+      "os": "linux",
       "libc": "musl",
       "thread_safety": "nts",
       "ts_suffix": "-nts",
@@ -46,11 +217,11 @@
     {
       "php": "8.4",
       "arch": "arm64",
-      "os": "darwin",
-      "libc": "bsdlibc",
-      "thread_safety": "nts",
-      "ts_suffix": "-nts",
-      "artifact_suffix": "php8.4-arm64-darwin-bsdlibc-nts"
+      "os": "linux",
+      "libc": "musl",
+      "thread_safety": "zts",
+      "ts_suffix": "-zts",
+      "artifact_suffix": "php8.4-arm64-linux-musl-zts"
     },
     {
       "php": "8.5",
@@ -65,10 +236,28 @@
       "php": "8.5",
       "arch": "x86_64",
       "os": "linux",
+      "libc": "glibc",
+      "thread_safety": "zts",
+      "ts_suffix": "-zts",
+      "artifact_suffix": "php8.5-x86_64-linux-glibc-zts"
+    },
+    {
+      "php": "8.5",
+      "arch": "x86_64",
+      "os": "linux",
       "libc": "musl",
       "thread_safety": "nts",
       "ts_suffix": "-nts",
       "artifact_suffix": "php8.5-x86_64-linux-musl-nts"
+    },
+    {
+      "php": "8.5",
+      "arch": "x86_64",
+      "os": "linux",
+      "libc": "musl",
+      "thread_safety": "zts",
+      "ts_suffix": "-zts",
+      "artifact_suffix": "php8.5-x86_64-linux-musl-zts"
     },
     {
       "php": "8.5",
@@ -83,10 +272,55 @@
       "php": "8.5",
       "arch": "arm64",
       "os": "linux",
+      "libc": "glibc",
+      "thread_safety": "zts",
+      "ts_suffix": "-zts",
+      "artifact_suffix": "php8.5-arm64-linux-glibc-zts"
+    },
+    {
+      "php": "8.5",
+      "arch": "arm64",
+      "os": "linux",
       "libc": "musl",
       "thread_safety": "nts",
       "ts_suffix": "-nts",
       "artifact_suffix": "php8.5-arm64-linux-musl-nts"
+    },
+    {
+      "php": "8.5",
+      "arch": "arm64",
+      "os": "linux",
+      "libc": "musl",
+      "thread_safety": "zts",
+      "ts_suffix": "-zts",
+      "artifact_suffix": "php8.5-arm64-linux-musl-zts"
+    },
+    {
+      "php": "8.2",
+      "arch": "arm64",
+      "os": "darwin",
+      "libc": "bsdlibc",
+      "thread_safety": "nts",
+      "ts_suffix": "-nts",
+      "artifact_suffix": "php8.2-arm64-darwin-bsdlibc-nts"
+    },
+    {
+      "php": "8.3",
+      "arch": "arm64",
+      "os": "darwin",
+      "libc": "bsdlibc",
+      "thread_safety": "nts",
+      "ts_suffix": "-nts",
+      "artifact_suffix": "php8.3-arm64-darwin-bsdlibc-nts"
+    },
+    {
+      "php": "8.4",
+      "arch": "arm64",
+      "os": "darwin",
+      "libc": "bsdlibc",
+      "thread_safety": "nts",
+      "ts_suffix": "-nts",
+      "artifact_suffix": "php8.4-arm64-darwin-bsdlibc-nts"
     },
     {
       "php": "8.5",

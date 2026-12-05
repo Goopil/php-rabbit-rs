@@ -350,6 +350,13 @@ list — the same tiers `.github/workflows/release-candidate.yml` runs on
 `v*-*rc*` tags, with the tier output teed into an evidence directory
 (`target/rc-evidence/<timestamp>/`, uploaded as workflow artifacts in CI).
 
+To validate a pushed candidate branch without publishing a tag, dispatch the
+existing workflow with `gh workflow run release-candidate.yml --ref <branch>`.
+This run does not assemble release assets; the release workflow checks their
+checksums, SBOMs and attestations when they are built. An RC tag also triggers
+`release.yml`, which rejects prerelease tags before creating a release. Prefer
+the manual branch dispatch to avoid creating a tag for a dry run.
+
 ```bash
 ./scripts/verify-release-candidate.sh --dry-run     # prerequisites + tier plan, no tiers
 ./scripts/verify-release-candidate.sh               # full RC pass (~2-3 h)
@@ -359,6 +366,8 @@ list — the same tiers `.github/workflows/release-candidate.yml` runs on
 
 Run on a quiet machine: the orchestrator manages the RabbitMQ lab itself
 (started before tier 5, shared by tiers 5, 6, 8, 9, stopped at the end).
+The lab scripts remove their Compose volumes. Use an isolated disposable lab;
+do not run the local orchestrator against a shared lab or one with data to keep.
 
 - Docker (daemon running) and the usual shell tooling (`jq`, `curl`, `git`)
 - Rust 1.98 (pinned by `rust-toolchain.toml`)
