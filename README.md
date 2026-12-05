@@ -15,7 +15,7 @@ Rabbit RS is a RabbitMQ client for PHP backed by a native Rust extension, with a
 
 The product is built around one feature: the **long-running consumer** — a worker that multiplexes many queues per broker connection, survives broker restarts and network failures, and keeps settling deliveries through recovery without manual intervention. A supervised fan-out command runs one worker per connection to span vhosts and brokers.
 
-Delivery is **at-least-once**. Once a message is accepted into the confirmed delivery path, silent loss is unacceptable; duplicates are permitted and must remain identifiable.
+Delivery targets **at-least-once** in the confirmed path: silent loss is unacceptable, and duplicates must remain identifiable. [Known limitations](docs/reference.md#reliability) include failed-job persistence and late publication retries; those scenarios are not yet certified against the contract.
 
 ## Quick start: Laravel
 
@@ -125,7 +125,7 @@ Docker (Linux) — copy the pre-compiled extension into your PHP image, no build
 COPY --from=ghcr.io/goopil/php-rabbit-rs:latest-php8.5 /usr/local/ /usr/local/
 ```
 
-Tags: `latest-php8.2` through `latest-php8.5`, `-alpine` variants (`libgcc` bundled), and version-pinned tags (`v0.3.14-php8.5-alpine`), published on each release by [install-images.yml](.github/workflows/install-images.yml). The images carry the NTS binary only: they COPY over `php:N-cli` bases, which are NTS. For ZTS (e.g. the official FrankenPHP images), install via PIE or download the Linux ZTS release assets directly (see [Octane notes](packages/laravel-queue/docs/octane.md)).
+Tags: `latest-php8.2` through `latest-php8.5`, `-alpine` variants (`libgcc` bundled), and version-pinned tags (`v0.3.15-php8.5-alpine`), published on each release by [install-images.yml](.github/workflows/install-images.yml). The images carry the NTS binary only: they COPY over `php:N-cli` bases, which are NTS. For ZTS (e.g. the official FrankenPHP images), install via PIE or download the Linux ZTS release assets directly (see [Octane notes](packages/laravel-queue/docs/octane.md)).
 
 PECL, Debian/RPM/APK packages, Composer binary plugins, and full PHP images bundling the extension are explicitly out of scope for V1 — see [Installation](docs/reference.md#installation).
 

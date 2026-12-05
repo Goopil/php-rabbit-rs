@@ -9,8 +9,8 @@ set -euo pipefail
 #   2. PIE 1.5.x pre-packaged binary naming convention, kept consistent
 #      across the packaging script, the release workflow, and the docs.
 #   3. Release artifacts, when the release directory contains archives:
-#      exactly the 30 expected files (10 ZIP + 10 SHA-256 + 10 SBOM for the
-#      10-entry matrix: 8 Linux cells plus 2 macOS darwin cells), checksum
+#      exactly the 108 expected files (36 ZIP + 36 SHA-256 + 36 SBOM for the
+#      32 Linux and 4 macOS cells), checksum
 #      and SBOM validation, and version synchronization up to the git tag.
 #
 # Exits non-zero if any check fails. Run before tagging a release or
@@ -33,7 +33,7 @@ PIE_MATRIX="${ROOT_DIR}/release/pie-matrix.json"
 WORKFLOW="${ROOT_DIR}/.github/workflows/release.yml"
 DOCS="${ROOT_DIR}/docs/reference.md"
 SPLIT_SCRIPT="${ROOT_DIR}/scripts/split-laravel-package.sh"
-EXPECTED_MATRIX_ARCHIVE_COUNT=10
+EXPECTED_MATRIX_ARCHIVE_COUNT=36
 
 cargo_version() {
     grep -E '^version' "${CARGO_TOML}" | head -1 | sed 's/.*= *"//' | sed 's/"//'
@@ -65,6 +65,7 @@ echo "==> Checking required files and tools"
 need_file "${ROOT_COMPOSER}"
 need_file "${LARAVEL_COMPOSER}"
 need_file "${CARGO_TOML}"
+need_file "${ROOT_DIR}/rust-toolchain.toml"
 need_file "${PIE_MATRIX}"
 need_file "${WORKFLOW}"
 need_file "${DOCS}"
@@ -104,8 +105,8 @@ support_nts="$(jq -r '.["php-ext"]."support-nts"' "${ROOT_COMPOSER}")"
 support_zts="$(jq -r '.["php-ext"]."support-zts"' "${ROOT_COMPOSER}")"
 [[ "${support_nts}" == "true" ]] \
     || fail "support-nts is '${support_nts}', expected 'true'"
-[[ "${support_zts}" == "false" ]] \
-    || fail "support-zts is '${support_zts}', expected 'false' (ZTS is out of the V1 release matrix, plan Task 20)"
+[[ "${support_zts}" == "true" ]] \
+    || fail "support-zts is '${support_zts}', expected 'true' for Linux ZTS builds"
 ok "support-nts: ${support_nts}, support-zts: ${support_zts}"
 
 echo "==> Checking OS families"
@@ -202,7 +203,9 @@ os_values="$(jq -r '.matrix[].os' "${PIE_MATRIX}" | sort -u)"
 libc_values="$(jq -r '.matrix[].libc' "${PIE_MATRIX}" | sort -u)"
 ts_values="$(jq -r '.matrix[].thread_safety' "${PIE_MATRIX}" | sort -u)"
 
-expected_php="8.4
+expected_php="8.2
+8.3
+8.4
 8.5"
 expected_arch="arm64
 x86_64"
@@ -211,10 +214,11 @@ linux"
 expected_libc="bsdlibc
 glibc
 musl"
-expected_ts="nts"
+expected_ts="nts
+zts"
 
 [[ "${php_values}" == "${expected_php}" ]] \
-    || fail "PHP versions are ${php_values//$'\n'/, }, expected 8.4,8.5"
+    || fail "PHP versions are ${php_values//$'\n'/, }, expected 8.2,8.3,8.4,8.5"
 [[ "${arch_values}" == "${expected_arch}" ]] \
     || fail "architectures are ${arch_values//$'\n'/, }, expected arm64,x86_64"
 [[ "${os_values}" == "${expected_os}" ]] \
@@ -222,8 +226,25 @@ expected_ts="nts"
 [[ "${libc_values}" == "${expected_libc}" ]] \
     || fail "libc values are ${libc_values//$'\n'/, }, expected bsdlibc,glibc,musl"
 [[ "${ts_values}" == "${expected_ts}" ]] \
-    || fail "thread_safety values are ${ts_values//$'\n'/, }, expected nts (ZTS excluded in V1)"
+    || fail "thread_safety values are ${ts_values//$'\n'/, }, expected nts,zts"
 ok "PIE matrix values are correct"
+
+expected_platforms="$(
+    for php in 8.2 8.3 8.4 8.5; do
+        for arch in x86_64 arm64; do
+            for libc in glibc musl; do
+                for ts in nts zts; do
+                    printf '%s/%s/linux/%s/%s\n' "${php}" "${arch}" "${libc}" "${ts}"
+                done
+            done
+        done
+        printf '%s/arm64/darwin/bsdlibc/nts\n' "${php}"
+    done | sort
+)"
+actual_platforms="$(jq -r '.matrix[] | [.php, .arch, .os, .libc, .thread_safety] | join("/")' "${PIE_MATRIX}" | sort)"
+[[ "${actual_platforms}" == "${expected_platforms}" ]] \
+    || fail "PIE matrix does not cover the expected Linux and macOS combinations"
+ok "PIE matrix covers every expected platform"
 
 unique_suffixes="$(jq -r '.matrix[].artifact_suffix' "${PIE_MATRIX}" | sort -u | wc -l | tr -d ' ')"
 [[ "${unique_suffixes}" -eq "${EXPECTED_MATRIX_ARCHIVE_COUNT}" ]] \
@@ -236,21 +257,18 @@ min_glibc="$(jq -r '.minimum_glibc' "${PIE_MATRIX}")"
     || fail "minimum_glibc '${min_glibc}' is not a valid version"
 ok "minimum_glibc: ${min_glibc}"
 
+matrix_rust="$(jq -r '.rust_toolchain' "${PIE_MATRIX}")"
+toolchain_rust="$(sed -n 's/^channel = "\([^"]*\)"/\1/p' "${ROOT_DIR}/rust-toolchain.toml")"
+[[ "${matrix_rust}" == "${toolchain_rust}" ]] \
+    || fail "PIE matrix Rust ${matrix_rust} does not match rust-toolchain.toml ${toolchain_rust}"
+ok "Rust toolchain matches: ${matrix_rust}"
+
 # --- PIE naming convention (former verify-pie-naming.sh) ----------------------
 #
 # PIE accepts NTS asset names with or without an explicit -nts suffix, but
 # requires the -zts suffix for ZTS builds. The Rabbit RS convention is that
 # every Linux artifact carries an explicit thread-safety suffix (-nts) so
-# that asset names are unambiguous and self-describing. ZTS is planned for
-# V2 with TSRM isolation (plan Task 20, Option A).
-
-echo "==> Checking ZTS exclusion (V1 decision)"
-if [[ "${support_zts}" != "true" ]]; then
-    if grep -qi 'zts' "${PIE_MATRIX}"; then
-        fail "zts entries found in pie-matrix.json after ZTS removal (Task 20)"
-    fi
-fi
-ok "no zts entries in the PIE matrix (support-zts: ${support_zts})"
+# that asset names are unambiguous and self-describing.
 
 echo "==> Checking PIE asset naming"
 
@@ -319,6 +337,19 @@ ok "all ${matrix_count} asset names are unique"
 
 echo "==> Checking release workflow naming"
 
+linux_job="$(sed -n '/^  build-linux:/,/^    steps:/p' "${WORKFLOW}")"
+macos_job="$(sed -n '/^  build-macos:/,/^    steps:/p' "${WORKFLOW}")"
+for expected in \
+    'php: ["8.2", "8.3", "8.4", "8.5"]' \
+    'arch: ["x86_64", "arm64"]' \
+    'ts: ["nts", "zts"]' \
+    'libc: ["glibc", "musl"]'; do
+    grep -Fq -- "${expected}" <<<"${linux_job}" \
+        || fail "release.yml Linux matrix does not match the expected platforms: ${expected}"
+done
+grep -Fq -- 'php: ["8.2", "8.3", "8.4", "8.5"]' <<<"${macos_job}" \
+    || fail "release.yml macOS matrix does not match the expected PHP versions"
+
 # Every build job must append the explicit thread-safety suffix from the
 # matrix variable, never an implicit empty suffix for NTS.
 grep -q -- 'php_rabbit_rs-v${{ needs.create-release.outputs.version }}_php${{ matrix.php }}-${{ matrix.arch }}-linux-${{ matrix.libc }}-${{ matrix.ts }}' "${WORKFLOW}" \
@@ -328,7 +359,7 @@ grep -q -- 'php_rabbit_rs-v${{ needs.create-release.outputs.version }}_php${{ ma
     || fail "release.yml build-macos asset-base does not produce the unified naming pattern (bsdlibc token + explicit -nts suffix)"
 
 # The macOS cell in verify-pie-install must prove the PIE install path.
-grep -q 'runner: macos-14' "${WORKFLOW}" \
+grep -Eq 'runner: macos-[0-9]+' "${WORKFLOW}" \
     || fail "release.yml verify-pie-install matrix lost the macOS arm64 cell"
 ok "release workflow produces the unified naming pattern"
 
@@ -367,8 +398,8 @@ if [[ -n "${GITHUB_REF:-}" ]]; then
     fi
 fi
 
-# Expected inventory: all 10 matrix ZIPs (8 Linux + 2 macOS darwin), each
-# with .sha256 and .sbom.json sidecars — 30 files in total, matching the
+# Expected inventory: all 36 matrix ZIPs, each with .sha256 and .sbom.json
+# sidecars — 108 files in total, matching the
 # release workflow.
 declare -a expected_bases
 for i in $(seq 0 $((matrix_count - 1))); do
@@ -436,9 +467,9 @@ if [[ ${#unexpected_files[@]} -gt 0 ]]; then
     fail "unexpected file(s) in release dir: ${unexpected_files[*]}"
 fi
 if [[ "${found_files}" -ne "${expected_total}" ]]; then
-    fail "expected exactly ${expected_total} files (10 ZIP + 10 SHA256 + 10 SBOM), found ${found_files}"
+    fail "expected exactly ${expected_total} files (${matrix_count} ZIP + ${matrix_count} SHA256 + ${matrix_count} SBOM), found ${found_files}"
 fi
-ok "all ${expected_total} expected files present (10 ZIP + 10 SHA256 + 10 SBOM), no extras"
+ok "all ${expected_total} expected files present (${matrix_count} ZIP + ${matrix_count} SHA256 + ${matrix_count} SBOM), no extras"
 
 for base in "${expected_bases[@]}"; do
     archive_path="${RELEASE_DIR}/${base}.zip"

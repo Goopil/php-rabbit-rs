@@ -4,6 +4,40 @@ All notable changes to `goopil/rabbit-rs-laravel`, the Laravel queue driver for 
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html) — while the project is pre-1.0, breaking changes may occur in minor releases.
 
+## [Unreleased]
+
+### Fixed
+
+- Retain asynchronous publication and settlement errors for subsequent calls.
+- Report publication errors retained during pool-factory close using message-ID
+  fingerprints. Reporting remains best effort.
+
+### Changed
+
+- Require ext-rabbit_rs `^0.3.15` at connection resolution.
+- Avoid repeated copying of earlier message IDs across `bulk()` chunks.
+- Clarify classic-queue retry counts and fresh `bulk()` retry identities.
+
+### Known limitations
+
+- A job can be acknowledged even when Laravel's failed-job provider fails or
+  its event listener does not run. A durable failure record is not guaranteed.
+- Delayed delivery and classic immediate retries have additional reliability
+  limits; see the package reference and workspace audit.
+
+## [0.3.14] - 2026-10-25
+
+### Changed
+
+- Synchronize the extension constraint with native `^0.3.14` and document
+  the available Linux ZTS distribution.
+
+## [0.3.13] - 2026-10-25
+
+### Changed
+
+- Synchronize the extension constraint with native `^0.3.13`.
+
 ## [0.3.12] - 2026-10-25
 
 ### Changed
@@ -415,7 +449,11 @@ Packaging-only release: Laravel mirror split sequenced after native release publ
 - Pools are closed before clearing the cache in `flush` and `resetAfterFork`.
 - `delivery_limit` without `dead_letter` is rejected to prevent silent message loss.
 
-[Unreleased]: https://github.com/Goopil/php-rabbit-rs/compare/v0.3.10...HEAD
+[Unreleased]: https://github.com/Goopil/php-rabbit-rs/compare/v0.3.14...HEAD
+[0.3.14]: https://github.com/Goopil/php-rabbit-rs/compare/v0.3.13...v0.3.14
+[0.3.13]: https://github.com/Goopil/php-rabbit-rs/compare/v0.3.12...v0.3.13
+[0.3.12]: https://github.com/Goopil/php-rabbit-rs/compare/v0.3.11...v0.3.12
+[0.3.11]: https://github.com/Goopil/php-rabbit-rs/compare/v0.3.10...v0.3.11
 [0.3.6]: https://github.com/Goopil/php-rabbit-rs/compare/v0.3.5...v0.3.6
 [0.3.7]: https://github.com/Goopil/php-rabbit-rs/compare/v0.3.6...v0.3.7
 [0.3.8]: https://github.com/Goopil/php-rabbit-rs/compare/v0.3.7...v0.3.8

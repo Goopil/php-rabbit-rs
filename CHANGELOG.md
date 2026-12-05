@@ -8,12 +8,42 @@ Releases `v0.0.1` and `v0.0.2` predate this changelog; their tags remain availab
 
 ## [Unreleased]
 
+### Added
+
+- Expose `Pool::droppedErrorRecordsTotal()` and
+  `Pool::droppedSettlementErrorsTotal()` after close so applications can
+  observe evicted asynchronous error records.
+
 ### Fixed
 
+- Retain additional asynchronous publication and settlement errors for later
+  calls instead of discarding them when the first error is raised.
+- Wait for previously spawned publication drains during explicit flush and
+  close, and bound timer-driven drain admission under saturation.
+- Report publication errors retained during Laravel pool-factory close using
+  message-ID fingerprints. Reporting is best effort, not durable storage.
+- Update `url` to 2.5.9 for RUSTSEC-2026-0592.
 - The AMQP smoke harness reads toxiproxy response headers via the stream
   wrapper on PHP < 8.4 (`http_get_last_response_headers()` exists from
   8.4 only); the new 8.2/8.3 verify cells crashed on it after the
   extension had already passed the full AMQP scenario.
+
+### Changed
+
+- Accumulate `bulk()` chunk IDs without repeatedly copying prior IDs. A fake
+  publisher benchmark is recorded in `docs/audit/2026-12-03-bulk-fake-performance.md`;
+  no broker throughput improvement is claimed.
+- Clarify classic-queue retry counts, delayed-routing bindings and the need for
+  an application idempotency key when retrying a fresh `bulk()` call.
+
+### Known limitations
+
+- A Laravel job can be acknowledged even if failed-job persistence fails or
+  its event listener does not run. This remains under investigation.
+- A late failed publication drain can leave retriable messages buffered without
+  rearming its timer. Some batch-level errors retain only the first message ID.
+- Delayed routing and classic-queue retry guarantees have additional limits;
+  see `docs/reference.md` and `docs/audit/2026-11-25-real-broker-evidence.md`.
 
 ## [0.3.14] - 2026-10-25
 
@@ -758,7 +788,10 @@ pipeline end to end after fixing the issues below.
 - `delivery_limit` without `dead_letter` is rejected to prevent silent message loss.
 - Linux builds: version-script linker fixes; Pest v4 upgrade for Laravel 13 support.
 
-[Unreleased]: https://github.com/Goopil/php-rabbit-rs/compare/v0.3.11...HEAD
+[Unreleased]: https://github.com/Goopil/php-rabbit-rs/compare/v0.3.14...HEAD
+[0.3.14]: https://github.com/Goopil/php-rabbit-rs/compare/v0.3.13...v0.3.14
+[0.3.13]: https://github.com/Goopil/php-rabbit-rs/compare/v0.3.12...v0.3.13
+[0.3.12]: https://github.com/Goopil/php-rabbit-rs/compare/v0.3.11...v0.3.12
 [0.0.3]: https://github.com/Goopil/php-rabbit-rs/compare/v0.0.2...v0.0.3
 [0.0.4]: https://github.com/Goopil/php-rabbit-rs/compare/v0.0.3...v0.0.4
 [0.0.5]: https://github.com/Goopil/php-rabbit-rs/compare/v0.0.4...v0.0.5
