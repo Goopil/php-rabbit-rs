@@ -631,7 +631,9 @@ brew tap goopil/rabbit-rs
 brew install rabbit-rs
 ```
 
-Requires PHP 8.2, 8.3, 8.4, or 8.5 (Homebrew PHP for the tap).
+The tap installs `php@8.5` and configures that PHP version. Use PIE or the
+manual binary for PHP 8.2, 8.3, or 8.4; the unversioned Homebrew `php` formula
+may select a newer PHP version without a compatible Rabbit RS binary.
 
 **Manual binary install** — download the pre-compiled binary from [GitHub Releases](https://github.com/Goopil/php-rabbit-rs/releases) and load it by hand:
 
@@ -807,7 +809,7 @@ php_rabbit_rs-v1.2.0_php8.4-x86_64-linux-glibc-zts.zip
 php_rabbit_rs-v1.2.0_php8.5-arm64-darwin-bsdlibc-nts.zip
 ```
 
-Every artifact carries an **explicit** thread-safety suffix (`-nts` or `-zts`). PIE (1.4.10+, the version the release pipeline validates) resolves NTS assets matched either with or without the `-nts` suffix (and requires `-zts` for ZTS builds); the explicit suffix is the repository convention so that asset names are unambiguous and self-describing. On macOS, PIE derives the `bsdlibc` libc token from its `LibcFlavour` detection (`otool`, shipped with Xcode Command Line Tools, resolves to `bsdlibc`). The authoritative matrix lives in `.github/workflows/release.yml` (`-${{ matrix.ts }}` appended to every asset name) via the `.github/actions/package-release-asset` composite action; `release/pie-matrix.json` and `scripts/validate-distribution.sh` predate the widened matrix (PHP 8.2/8.3, ZTS) and are pending the matching update.
+Every artifact carries an **explicit** thread-safety suffix (`-nts` or `-zts`). PIE (1.4.10+, the version the release pipeline validates) resolves NTS assets matched either with or without the `-nts` suffix (and requires `-zts` for ZTS builds); the explicit suffix is the repository convention so that asset names are unambiguous and self-describing. On macOS, PIE derives the `bsdlibc` libc token from its `LibcFlavour` detection (`otool`, shipped with Xcode Command Line Tools, resolves to `bsdlibc`). The authoritative build matrix lives in `.github/workflows/release.yml` (`-${{ matrix.ts }}` appended to every asset name) via the `.github/actions/package-release-asset` composite action; `release/pie-matrix.json` and `scripts/validate-distribution.sh` check that the distribution metadata matches it.
 
 macOS artifacts (`arm64-darwin-bsdlibc-nts`) are part of the PIE matrix — `composer.json` declares `os-families: ["linux", "darwin"]`; macOS ZTS is deliberately deferred (see [Thread safety](#thread-safety)). The release pipeline compiles and smoke-loads the macOS builds, and the Homebrew formula (alternative install channel) consumes the same assets, so there is a single name per binary; the formula is audited and install-tested on a macOS ARM64 runner by [`homebrew-formula-test.yml`](../.github/workflows/homebrew-formula-test.yml) (formula-affecting pull requests and manual dispatch). The release pipeline itself does not reinstall through Homebrew on macOS — if that install path regresses, the formula test workflow fails on its next run rather than blocking the release.
 
