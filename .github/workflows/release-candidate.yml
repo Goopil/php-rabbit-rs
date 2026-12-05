@@ -11,9 +11,8 @@ name: Release Candidate
 #      tiers 1-9, evidence teed into target/rc-evidence/ and uploaded as
 #      workflow artifacts.
 #
-# Note: .github/workflows/release.yml also triggers on `v*` tags, so an RC
-# tag additionally builds, attests, and publishes the release assets; the
-# go/no-go checklist (docs/release-checklist.md) verifies those assets.
+# An RC tag also triggers release.yml, which rejects prerelease tags before
+# creating a release. Manual branch dispatch avoids creating an RC tag.
 #
 # Tier 9 (budget check) self-baselines on a macOS RC run because the
 # committed baseline is single-machine; on this ubuntu runner the
