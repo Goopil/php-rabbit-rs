@@ -31,6 +31,7 @@ tokio = { version = "1.53", features = ["time"] }
 rabbit-rs-core = { path = "../rabbit-rs-core", features = ["test-support"] }
 proptest = "1.11"
 proptest-state-machine = "0.9"
+tokio = { version = "1.53", features = ["macros", "test-util"] }
 zend-link-stubs = { path = "zend-link-stubs" }
 divan = { version = "5.0.1", package = "codspeed-divan-compat" }
 

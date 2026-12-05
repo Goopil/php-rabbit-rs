@@ -60,6 +60,13 @@ impl ConnectionHandle {
         }
     }
 
+    /// Builds a handle for tests that provide their own runtime.
+    #[cfg(feature = "test-support")]
+    #[must_use]
+    pub fn for_test_runtime(runtime: Handle) -> Self {
+        Self::new(runtime)
+    }
+
     /// Registers one claim on this handle. The registry calls this on every
     /// acquire; the claim lives exactly as long as the acquiring pool object.
     pub(crate) fn add_claim(&self) {
