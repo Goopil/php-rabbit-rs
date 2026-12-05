@@ -52,15 +52,15 @@ if [[ "${PHP_MAJOR_MINOR}" != "${PHP_CONFIG_MAJOR_MINOR}" ]]; then
     exit 1
 fi
 
-PHP_BUILD_DIR="$("${PHP_CONFIG_PATH}" --prefix)/lib/php/build"
-if [[ ! -d "${PHP_BUILD_DIR}" ]]; then
-    echo "PHP build directory not found: ${PHP_BUILD_DIR}" >&2
-    exit 1
-fi
-
-RUN_TESTS_SOURCE="$(find "${PHP_BUILD_DIR}" -type f -name run-tests.php -print -quit)"
+RUN_TESTS_SOURCE=""
+for PHP_BUILD_DIR in "$("${PHP_CONFIG_PATH}" --prefix)/lib/php/build" "$("${PHP_CONFIG_PATH}" --extension-dir)/build"; do
+    if [[ -d "${PHP_BUILD_DIR}" ]]; then
+        RUN_TESTS_SOURCE="$(find "${PHP_BUILD_DIR}" -type f -name run-tests.php -print -quit)"
+        [[ -z "${RUN_TESTS_SOURCE}" ]] || break
+    fi
+done
 if [[ -z "${RUN_TESTS_SOURCE}" ]]; then
-    echo "run-tests.php not found below ${PHP_BUILD_DIR}" >&2
+    echo "run-tests.php not found in the PHP prefix or extension build directories" >&2
     exit 1
 fi
 

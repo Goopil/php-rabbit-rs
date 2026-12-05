@@ -401,7 +401,7 @@ jobs:
         run: ./scripts/check-docs.sh
 
       - name: Check release distribution metadata
-        run: python3 -m unittest discover -s scripts/tests -p test_validate_distribution.py
+        run: python3 -m unittest discover -s scripts/tests
 
   octane-runtime:
     name: Octane runtime (RoadRunner)

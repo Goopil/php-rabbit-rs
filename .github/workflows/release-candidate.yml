@@ -79,7 +79,15 @@ jobs:
           extensions: curl
 
       - name: Install system dependencies
-        run: sudo apt-get update -qq && sudo apt-get install -y -qq jq unzip curl
+        run: sudo apt-get update -qq && sudo apt-get install -y -qq jq unzip curl php8.4-dev
+
+      - name: Install cargo-deny
+        uses: taiki-e/install-action@073e1fd0bc889c9aee68dbaaa927cde1b5653a83
+        with:
+          tool: cargo-deny
+
+      - name: Install Laravel analysis dependencies
+        run: composer install --working-dir=packages/laravel-queue --quiet --ignore-platform-reqs
 
       - name: Ensure php-fpm binary (tier 5)
         run: |
