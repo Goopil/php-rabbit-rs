@@ -80,7 +80,9 @@ jobs:
       - name: Create GitHub Release
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-        run: gh release create "$GITHUB_REF_NAME" --draft --title "Rabbit RS $GITHUB_REF_NAME" --generate-notes --repo "${GITHUB_REPOSITORY}"
+        run: |
+          bash ./scripts/release-notes.sh "${GITHUB_REF_NAME#v}" CHANGELOG.md > "${RUNNER_TEMP}/release-notes.md"
+          gh release create "$GITHUB_REF_NAME" --draft --title "Rabbit RS $GITHUB_REF_NAME" --notes-file "${RUNNER_TEMP}/release-notes.md" --generate-notes --repo "${GITHUB_REPOSITORY}"
 
   build-linux:
     needs: create-release

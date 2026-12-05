@@ -6,6 +6,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+## [0.3.15] - 2026-12-05
+
 ### Fixed
 
 - Retain asynchronous publication and settlement errors for subsequent calls.
@@ -449,7 +451,8 @@ Packaging-only release: Laravel mirror split sequenced after native release publ
 - Pools are closed before clearing the cache in `flush` and `resetAfterFork`.
 - `delivery_limit` without `dead_letter` is rejected to prevent silent message loss.
 
-[Unreleased]: https://github.com/Goopil/php-rabbit-rs/compare/v0.3.14...HEAD
+[Unreleased]: https://github.com/Goopil/php-rabbit-rs/compare/v0.3.15...HEAD
+[0.3.15]: https://github.com/Goopil/php-rabbit-rs/compare/v0.3.14...v0.3.15
 [0.3.14]: https://github.com/Goopil/php-rabbit-rs/compare/v0.3.13...v0.3.14
 [0.3.13]: https://github.com/Goopil/php-rabbit-rs/compare/v0.3.12...v0.3.13
 [0.3.12]: https://github.com/Goopil/php-rabbit-rs/compare/v0.3.11...v0.3.12
