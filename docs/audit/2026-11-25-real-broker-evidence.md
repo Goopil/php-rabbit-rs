@@ -1,5 +1,19 @@
 # Real-Broker Reliability Evidence
 
+## Run 2026-12-13: quorum queue expiry despite redeclarations
+
+After verifying the local audit lab identity, the opt-in `delay_expiry_experiment` compared three uniquely named, empty queues on RabbitMQ 4.2.9. All had `x-expires=4000` ms. Once a second it passively verified one quorum queue, passively verified and actively redeclared another quorum queue, and did the same active redeclaration for a classic queue. The test verified existence before every active declaration so a recreated queue could not masquerade as a survivor.
+
+Both quorum queues disappeared after approximately 5.06 seconds; the classic queue survived the full 12-second observation. The acceptance assertion that active redeclaration renewed the quorum lease failed. This result was repeated with automatic lab identity verification; an earlier two-quorum-queue run also lost the active control. Broker logs reported deletion of both empty queues. This establishes a keep-alive failure under the tested configuration, not that an occupied queue was deleted. The automatic expiration of these empty test queues provides cleanup; no existing resources were removed.
+
+Command: `rtk proxy env PAYLOAD_AUDIT_CONTAINER=rabbitrs-audit-7f3e-rabbitmq-1-1 cargo test -p rabbit-rs-core --test delay_expiry_experiment -- --ignored --nocapture`. The test verifies Docker context, container identity, ports and management node before connecting. A safe correction must address inactive processes and configuration rotation, not just the live coordinator; removing expiry also changes queue lifecycle and needs an explicit bounded-resource design. At-least-once dead lettering must additionally be effective before publishing; these tests did not alter that default.
+
+## Run 2026-12-13: pending dead letter immediately before source expiry
+
+The verified-binding-removal experiment was repeated with the effective at-least-once policy on RabbitMQ 4.2.9 and unique test-owned resources. The confirmed experiment message ID was `ac06a286-d92f-49b5-9024-eb885ce97164`; the control had already been consumed. The source was `rabbit-rs.delay.6250d8e8b03efef1.c3bebec9.30000`, with `x-message-ttl=30000`, `x-expires=90000`, `dead-letter-strategy=at-least-once`, and `overflow=reject-publish`. The destination was `rabbit-rs-it-delay-accept-f024e23297887b3573498955`.
+
+RabbitMQ logged that it could not forward dead letters from the source at 17:54:30 UTC. At 17:55:34, `rabbitmqctl list_queues` reported source `messages=1`, `messages_ready=0`, `messages_unacknowledged=0`, and destination `messages=0`. At 17:55:35 the broker logged deletion of the source quorum queue; samples from 17:55:39 through 17:55:52 showed no source queue and an empty destination. The experiment also observed the bucket disappear while the pool remained open and failed its eventual-delivery assertion after a 90-second observation (one failed test, 96 assertions). This tightly bounds a pending-message loss around source expiration, but is not an atomic observation at the exact deletion instant; the broker counters alone do not expose the pending message ID. Resources were retained, including the test-scoped policy; do not delete them without confirming ownership and state.
+
 ## Run 2026-12-12: verified pre-expiry binding removal
 
 - Revision: `dc72b2c3378747e75849b829323129b53cd6e1ec`; debug extension freshly built from that worktree with `extension-tests`; PHP 8.5.6; RabbitMQ 4.2.9. The locally identified `rabbitrs-audit-7f3e` lab was used without stopping it or resetting shared resources.

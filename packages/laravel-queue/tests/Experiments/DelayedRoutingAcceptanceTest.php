@@ -144,14 +144,26 @@ it('retains a confirmed delayed publication while its binding is temporarily abs
         $deadline = $observationStarted + ($mode === 'ttl_at_least_once' ? 90 : 10);
         $received = null;
         $bucketDisappearanceReported = false;
+        $lastBucketState = null;
+        $nextBucketReport = $observationStarted;
         do {
             $received = $queue->pop();
-            if ($mode === 'ttl_at_least_once' && ! $bucketDisappearanceReported
-                && DelayExperimentManagement::buckets($exchange) === []) {
-                $bucketDisappearanceReported = true;
-                fwrite(STDERR, 'TTL bucket disappeared '
-                    .round(microtime(true) - $observationStarted, 3)
-                    .' seconds after binding restoration'.PHP_EOL);
+            if ($mode === 'ttl_at_least_once' && ! $bucketDisappearanceReported) {
+                $buckets = DelayExperimentManagement::buckets($exchange);
+                if ($buckets === []) {
+                    $bucketDisappearanceReported = true;
+                    fwrite(STDERR, 'TTL bucket disappeared '
+                        .round(microtime(true) - $observationStarted, 3)
+                        .' seconds after binding restoration; last state: '
+                        .json_encode($lastBucketState, JSON_THROW_ON_ERROR).PHP_EOL);
+                } else {
+                    $lastBucketState = $buckets[0];
+                    if (microtime(true) >= $nextBucketReport) {
+                        fwrite(STDERR, 'TTL bucket observation: '
+                            .json_encode($lastBucketState, JSON_THROW_ON_ERROR).PHP_EOL);
+                        $nextBucketReport = microtime(true) + 10;
+                    }
+                }
             }
         } while ($received === null && microtime(true) < $deadline);
         expect($received)->toBeInstanceOf(RabbitMqJob::class)
