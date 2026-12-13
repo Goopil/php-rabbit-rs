@@ -245,6 +245,32 @@ it('retains a failed job when the configured provider does not store failures', 
         ->and($this->app['queue.failer'])->toBe($provider);
 });
 
+it('keeps a plain job unacknowledged when a failure listener calls fail again', function (): void {
+    $this->app->instance('queue.failer', new NullFailedJobProvider);
+    $failures = 0;
+    $this->app['events']->listen(JobFailed::class, static function (JobFailed $event) use (&$failures): void {
+        $failures++;
+        if ($failures === 1) {
+            $event->job->fail(new RuntimeException('nested failure'));
+        }
+    });
+    $delivery = new Delivery(json_encode([
+        'uuid' => 'a11ddf3e-bbe0-4f56-957b-d6f2d51b092c',
+        'job' => FailedJobPersistenceOutageHandler::class.'@fire',
+        'data' => [],
+    ], JSON_THROW_ON_ERROR), [
+        'message_id' => 'plain-reentrant-failure', 'subscription' => 'orders_high',
+        'attempts' => 1, 'state' => 'pending', 'headers' => [],
+    ]);
+    $job = new RabbitMqJob($this->app, $delivery, 'rabbit-main', 'orders.high');
+
+    expect(fn () => $job->fail(new RuntimeException('outer failure')))
+        ->toThrow(RuntimeException::class, 'persistence was not confirmed')
+        ->and($failures)->toBe(1)
+        ->and($delivery->ackCalls)->toBe(0)
+        ->and($delivery->releaseDelays)->toBe([]);
+});
+
 it('retains a failed job while its failure event is deferred', function (): void {
     $delivery = new Delivery(json_encode([
         'uuid' => 'a11ddf3e-bbe0-4f56-957b-d6f2d51b092c',
