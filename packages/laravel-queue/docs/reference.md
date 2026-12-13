@@ -1257,7 +1257,7 @@ TTL mode uses a set of bounded delay queues with `x-message-ttl` and dead-letter
 - Delays are rounded **up** to the nearest bucket to ensure a job is never delivered before its deadline
 - Each bucket has a TTL queue with `x-dead-letter-exchange` pointing back to the original destination
 - TTL queues are declared lazily on first use and have a queue expiry (`x-expires`) to avoid unbounded topology growth
-- The queue expiry is set to `max_bucket_delay + queue_expiry_margin` seconds
+- Each queue expiry is set to that bucket's delay plus `queue_expiry_margin` seconds
 
 For example, with buckets `[1, 5, 30, 120]`:
 - A 3-second delay → bucket `5` (5-second TTL queue)
@@ -1287,12 +1287,13 @@ What this means for timing:
   TTL until the queue turns again, so the release delay can exceed the bucket
   by an unbounded amount. Plugin mode requests the individual message delay,
   but delivery timing also depends on the broker and destination.
-- **Bucket expiry remains a reliability risk.** The connection periodically
-  re-declares its live bucket queues, but a stopped client, changed bucket
-  configuration or failed keep-alive can leave an old bucket unmaintained.
-  In a broker experiment a bucket disappeared after `x-expires`; the test did
-  not establish whether it still held a message. Do not assume the keep-alive
-  proves retained delivery across these cases.
+- **Bucket expiry remains a reliability risk.** On RabbitMQ 4.2.9, a quorum
+  queue expired despite repeated passive or active redeclarations. In a separate
+  delayed-transfer experiment, one message was still counted in the source a
+  second before its deletion, with an empty destination afterwards. The sample
+  was not atomic at deletion. Do not rely on the connection's periodic
+  redeclaration to protect delayed messages, including when clients are stopped
+  or bucket configuration changes. See the [broker evidence](../../../docs/audit/2026-11-25-real-broker-evidence.md).
 - **Bucket granularity is the tuning knob** (`delay.buckets`): add
   intermediate buckets to tighten quantization, at the cost of one more
   declared queue per bucket.
