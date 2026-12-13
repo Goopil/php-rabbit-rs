@@ -96,12 +96,17 @@ it('chunks bulk by cumulative payload below 1 MiB per chunk', function (): void 
 
 it('surfaces the chunk failure after earlier chunks were published', function (): void {
     [$queue, $pool] = bulkChunkQueue();
+    $jobs = bulkChunkJobs(300);
+    // Two equal logical inputs must nevertheless have distinct identities.
+    $jobs[0] = $jobs[1] = 'App\\Jobs\\IdenticalBulkJob';
+    $failureInjected = false;
 
     // Arm the native failure as the second chunk's first message is queued:
     // JobQueueing fires per message before the chunk's native call, so
     // chunk 1 (jobs 0..255) is already published at that point.
-    Event::listen(JobQueueing::class, function (JobQueueing $event) use ($pool): void {
-        if ($event->job === 'App\\Jobs\\BulkChunked256') {
+    Event::listen(JobQueueing::class, function (JobQueueing $event) use ($pool, &$failureInjected): void {
+        if (! $failureInjected && $event->job === 'App\\Jobs\\BulkChunked256') {
+            $failureInjected = true;
             $pool->throwOnNextPublish(new NativeException(
                 'publisher transport failed during the batch publication',
             ));
@@ -109,7 +114,7 @@ it('surfaces the chunk failure after earlier chunks were published', function ()
     });
 
     try {
-        $queue->bulk(bulkChunkJobs(300));
+        $queue->bulk($jobs);
         self::fail('The second-chunk failure was not surfaced.');
     } catch (QueueException $exception) {
         expect($exception->getMessage())->toContain('transport failed');
@@ -133,5 +138,38 @@ it('surfaces the chunk failure after earlier chunks were published', function ()
         $payload = json_decode((string) $message['payload'], true, flags: JSON_THROW_ON_ERROR);
         expect($payload['uuid'])->toBe($message['message_id'])
             ->and('bulk.jobs')->toBe($message['exchange']);
+    }
+
+    // This is a new dispatch, not replay of the prepared publication. Even
+    // the first, already accepted chunk receives new UUIDs on a fresh call.
+    $retryIds = $queue->bulk($jobs);
+    $retryChunkOne = $pool->publishedBatches[2];
+    $retryChunkOneIds = array_column($retryChunkOne, 'message_id');
+    expect($retryIds)->toHaveCount(300)
+        ->and($retryChunkOne)->toHaveCount(BULK_CHUNK_MAX_MESSAGES)
+        ->and(array_intersect($chunkOneIds, $retryChunkOneIds))->toBeEmpty()
+        ->and($chunkOneIds[0])->not->toBe($chunkOneIds[1])
+        ->and($retryChunkOneIds[0])->not->toBe($retryChunkOneIds[1]);
+    foreach ($retryChunkOne as $message) {
+        $payload = json_decode((string) $message['payload'], true, flags: JSON_THROW_ON_ERROR);
+        expect($payload['uuid'])->toBe($message['message_id']);
+    }
+});
+
+it('exposes the published uuid to payload creation hooks', function (): void {
+    [$queue, $pool] = bulkChunkQueue();
+    $hookUuids = [];
+    RabbitMqQueue::createPayloadUsing(function (mixed $connection, mixed $queueName, array $payload) use (&$hookUuids): array {
+        $hookUuids[] = $payload['uuid'];
+
+        return [];
+    });
+
+    try {
+        $ids = $queue->bulk(['App\\Jobs\\First', 'App\\Jobs\\Second']);
+        expect($hookUuids)->toBe($ids)
+            ->and(array_column($pool->publishedBatches[0], 'message_id'))->toBe($ids);
+    } finally {
+        RabbitMqQueue::createPayloadUsing(null);
     }
 });

@@ -584,6 +584,45 @@ async fn release_zero_uses_basic_reject_with_requeue() {
 }
 
 #[tokio::test(start_paused = true)]
+async fn classic_style_immediate_redeliveries_keep_the_same_reported_attempt() {
+    let transport = MockTransport::default();
+    for tag in 1..=5 {
+        let mut item = delivery(tag, b"same message");
+        item.redelivered = tag > 1;
+        item.message_id = Some("stable-id".to_owned());
+        transport.push_delivery(Ok(item));
+    }
+    let consumer = ConsumerSet::spawn_with_metrics(
+        vec![subscription(&transport, "jobs", connection_key("jobs", "/"), 4).await],
+        Metrics::default(),
+    )
+    .await
+    .expect("consumer set");
+
+    for tag in 1..=5 {
+        let item = consumer.next().await.expect("scripted delivery");
+        assert_eq!(item.id.as_str(), "stable-id");
+        assert_eq!(item.attempts, if tag == 1 { 1 } else { 2 });
+        item.release(Duration::ZERO)
+            .await
+            .expect("release enqueued");
+    }
+    for _ in 0..10 {
+        tokio::task::yield_now().await;
+    }
+    for tag in 1..=5 {
+        assert!(
+            transport
+                .operations()
+                .contains(&TransportOperation::Reject {
+                    delivery_tag: tag,
+                    requeue: true,
+                })
+        );
+    }
+}
+
+#[tokio::test(start_paused = true)]
 async fn delayed_release_publishes_confirms_then_acks_original() {
     let transport = MockTransport::default();
     transport.push_delivery(Ok(delivery_with_properties(

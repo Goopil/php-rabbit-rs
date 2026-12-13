@@ -8,6 +8,14 @@
 
 **Tech Stack:** Rust 1.98.1, Tokio, Lapin behind `Transport`, ext-php-rs, PHP 8.2+, Laravel 12/13, Pest, RabbitMQ lab, Toxiproxy, `rtk`.
 
+## Progress update, 2026-12-13
+
+Dependency advisories and failed-job persistence have separate proposed fixes. The failed-job candidate retains deliveries until synchronous persistence is confirmed; its tests cover Laravel 12/13 and focused broker cases. Delivery-limit exhaustion and dead-letter transfer remain open.
+
+The broker evidence now records verified pre-expiry binding removal: plugin, default TTL and TTL with an effective at-least-once policy failed the delivery acceptance window, while the healthy control passed. A bucket disappeared, but its contents at deletion were not established. Separate retry tests demonstrate classic attempt-count stagnation and masked quorum redeliveries after a real TTL transfer. No universal counter merge or durable delayed-transfer correction is established. Bulk tests also show that retrying a partially successful call generates new identifiers; stable identity and per-publication success reporting remain open.
+
+Publisher retries remain under investigation in draft PR #416. One retry timer path was improved locally, but a threshold-triggered flush can still bypass the intended backoff; this is not a completed correction. See the evidence reports and the individual tasks below for remaining tests and decision gates.
+
 ## Global Constraints
 
 - Treat `docs/plans/2026-07-30-rabbitmq-native-design.md`, `docs/plans/2026-07-30-rabbitmq-native-implementation.md` and the root `AGENTS.md` as sources of truth. Reconcile changed contracts and milestones in those documents when a task completes; all repository artifacts are English.

@@ -47,6 +47,9 @@ impl AttemptsResolver {
     /// `x-delivery-count` counts failed deliveries and therefore needs one added
     /// for the delivery currently being acquired. Classic queues without either
     /// counter can only distinguish a first delivery from a redelivery.
+    /// The resolver uses the larger broker or application count, not their sum:
+    /// after a delayed republish, subsequent broker redeliveries may therefore
+    /// remain hidden until the broker's count exceeds the application count.
     ///
     /// # Errors
     ///

@@ -200,7 +200,19 @@ Bulk publishing sends the immediate jobs through `publishBatch` in chunks that r
 
 Bulk publication can have **partial success**: if a chunk fails after earlier chunks were published, those publications are not rolled back and may already have been delivered. A new `bulk()` call normally creates new Laravel payload UUIDs and can publish those jobs again with different `message_id` values. Give each business operation a durable identifier that is reused for retries and differs for separate operations. Recovery replay of the same prepared publication retains its original `message_id`.
 
-Jobs marked `dispatchAfterCommit` are deferred to the transaction commit callback (chunked the same way at commit time).
+An exception does not provide a per-job success list. A failed chunk may have
+an ambiguous outcome: some publications may have reached RabbitMQ even though
+the call did not return successfully. Retrying that chunk, as well as earlier
+chunks, can therefore produce duplicates. Persist the business identifier
+with the work before dispatch and make the consumer's side effects idempotent;
+do not use payload equality as an identity because separate jobs can contain
+identical data.
+
+Jobs marked `dispatchAfterCommit` are deferred to the transaction commit callback
+(chunked the same way at commit time). The immediate return value does not
+report their message IDs, and a callback failure after the database commit does
+not roll the transaction back. Use a durable outbox when recovery of the intent
+to dispatch must survive a process crash or a failed post-commit callback.
 
 #### pop
 
@@ -345,6 +357,14 @@ limits and native `max_attempts` values above the reported count may never be
 reached. Do not rely on these limits to stop an immediate-requeue loop on a
 classic queue. For a broker-enforced delivery limit, use a quorum queue with
 `delivery_limit` and a configured dead-letter destination.
+
+The resolver takes the larger of the application and broker counts; it does
+not add them. After a delayed republication, an application count can therefore
+mask subsequent broker redeliveries, including on quorum queues. For example,
+an application count of 5 and a broker failed-delivery count of 1 resolve to 5,
+not 6. A configured quorum `delivery_limit` applies to the broker's count for
+that queue; do not assume it represents a total across every delayed
+republication. This limitation also affects Laravel and native attempt limits.
 
 ### Worker lifecycle
 
@@ -1129,6 +1149,15 @@ When a message exceeds `delivery_limit`, RabbitMQ dead-letters it to the configu
 
 Rabbit RS supports delayed message delivery via two strategies, selected by the `delay.mode` setting.
 
+**Reliability limitation:** A publisher confirmation accepts the delayed
+publication; it does not confirm its eventual delivery to the destination.
+Experiments with a temporarily missing binding did not meet the delivery
+acceptance test for plugin or TTL mode, including TTL with an at-least-once
+dead-letter policy. Applications requiring durable delayed delivery need a
+separate durable mechanism that verifies delivery to the destination. An outbox
+alone does not confirm the later routing or dead-letter transfer.
+See the [broker evidence](../../../docs/audit/2026-11-25-real-broker-evidence.md).
+
 #### Auto (default)
 
 ```php
@@ -1218,14 +1247,14 @@ What this means for timing:
 - **The bucket is a floor, not a ceiling.** Quorum queues expire TTL messages
   lazily: on an idle broker the message can sit in the bucket queue past its
   TTL until the queue turns again, so the release delay can exceed the bucket
-  by an unbounded amount. Only `delay.mode=plugin` — which requires the
-  `rabbitmq_delayed_message_exchange` broker plugin — routes each message
-  through the `x-delayed-message` exchange at the exact requested delay.
-- **In-flight delayed jobs are protected from bucket-queue deletion.** The
-  connection periodically re-declares its live bucket queues (`DelayKeepAlive`,
-  issue #211), so the `x-expires` idleness window cannot delete a queue that
-  still holds messages. The unbounded wait above stays broker lazy-TTL
-  semantics — a late release, never a silent loss.
+  by an unbounded amount. Plugin mode requests the individual message delay,
+  but delivery timing also depends on the broker and destination.
+- **Bucket expiry remains a reliability risk.** The connection periodically
+  re-declares its live bucket queues, but a stopped client, changed bucket
+  configuration or failed keep-alive can leave an old bucket unmaintained.
+  In a broker experiment a bucket disappeared after `x-expires`; the test did
+  not establish whether it still held a message. Do not assume the keep-alive
+  proves retained delivery across these cases.
 - **Bucket granularity is the tuning knob** (`delay.buckets`): add
   intermediate buckets to tighten quantization, at the cost of one more
   declared queue per bucket.
