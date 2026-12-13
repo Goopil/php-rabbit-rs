@@ -147,8 +147,8 @@ impl TtlBucketPlan {
     /// broker-visible argument (`x-message-ttl`, `x-expires`,
     /// `x-dead-letter-*`): two configurations with different arguments
     /// therefore declare two distinct queues instead of fighting over one
-    /// name, which makes rolling deploys with changed margins or bucket
-    /// lists safe (`PRECONDITION_FAILED` storms cannot happen).
+    /// name. This avoids that argument mismatch during rolling deploys; it
+    /// does not protect work in retired queues from `x-expires`.
     ///
     /// # Errors
     ///
@@ -178,8 +178,8 @@ impl TtlBucketPlan {
 
     /// Names the live delay queues the plan produces for a destination.
     ///
-    /// Any name matching [`DELAY_QUEUE_PREFIX`] that is absent from this set
-    /// for a known destination is an orphan the GC may delete.
+    /// A matching name absent from this set is a candidate for investigation,
+    /// not proof that deleting it is safe.
     #[must_use]
     pub fn expected_queue_names(&self, destination: &Destination) -> Vec<String> {
         self.buckets
@@ -288,9 +288,10 @@ pub enum SweepKeptReason {
     UnknownDestination,
     /// The current plan still produces this queue name.
     InCurrentPlan,
-    /// The queue still holds messages that must drain through their DLX.
+    /// The queue has ready messages, or may have other pending work.
     HasMessages,
-    /// The broker refused the deletion (raced traffic or transport failure).
+    /// A prior sweep version attempted deletion and the broker refused it.
+    /// Retained for API compatibility; current sweeps do not delete queues.
     DeleteRefused,
 }
 
@@ -307,7 +308,8 @@ pub struct KeptDelayQueue {
 /// sweep inputs (destinations × buckets plus the explicit extras).
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub struct DelayQueueSweep {
-    /// Queues the broker actually deleted (empty, unconsumed, orphaned).
+    /// Queues deleted by the sweep. Currently always empty: a ready count
+    /// cannot establish whether other pending work remains.
     pub deleted: Vec<String>,
     /// Queues that no longer exist or whose probe failed; nothing was done.
     pub absent: Vec<String>,
@@ -315,7 +317,7 @@ pub struct DelayQueueSweep {
     pub kept: Vec<KeptDelayQueue>,
 }
 
-/// Deletes orphaned synthesized delay queues through an admin channel.
+/// Inspects orphaned synthesized delay queues through an admin channel.
 ///
 /// Orphans appear when a configuration change retires buckets or shifts the
 /// declaring arguments: the identity scheme gives them new names and the
@@ -325,7 +327,7 @@ pub struct DelayQueueSweep {
 /// fill the legacy names, so deleting those queues mid-deploy would make
 /// their in-flight delayed publishes fail (returned as unroutable).
 ///
-/// Conservatism, in order:
+/// Candidates are classified conservatively:
 ///
 /// 1. only [`DELAY_QUEUE_PREFIX`] names are considered; anything else is
 ///    kept as [`SweepKeptReason::NotSynthesized`];
@@ -333,19 +335,14 @@ pub struct DelayQueueSweep {
 ///    touched — queues of unknown destinations are never deleted;
 /// 3. a name the current plan still produces (for a known destination) is
 ///    kept as [`SweepKeptReason::InCurrentPlan`];
-/// 4. a queue that still holds messages is kept as
-///    [`SweepKeptReason::HasMessages`] so in-flight delayed jobs can drain
-///    through their DLX;
-/// 5. the emptiness probe runs immediately before each delete and the
-///    maintenance policy (run after the rolling deploy completes, when no
-///    writer produces these names anymore) closes the remaining
-///    probe/delete race; the broker cannot enforce emptiness because
-///    quorum queues reject `if-unused`/`if-empty` deletes.
+/// 4. a queue with ready messages or other unverified work is kept
+///    as [`SweepKeptReason::HasMessages`]. A zero ready count does not rule
+///    out unacknowledged deliveries or pending dead-letter transfers, and
+///    quorum queues cannot enforce the `if-empty` delete condition.
 ///
-/// Queues the sweep never reaches (because their identity is unknowable
-/// from the current configuration) are not stranded: their own `x-expires`
-/// eventually deletes them from the broker. The sweep only accelerates the
-/// cleanup it can prove safe.
+/// The sweep does not delete candidates. A passive probe may renew queue
+/// expiry. Broker `x-expires` can itself delete a queue containing delayed
+/// work, so retaining a queue here does not guarantee eventual delivery.
 pub async fn sweep_delay_queues(
     channel: &dyn TopologyChannel,
     plan: &TtlBucketPlan,
@@ -384,16 +381,6 @@ pub async fn sweep_delay_queues(
             continue;
         }
         match channel.queue_size(&name).await {
-            // Emptiness is re-checked immediately before the delete; the
-            // remaining probe/delete race is closed by the maintenance
-            // policy documented above (no writers after the deploy).
-            Ok(0) => match channel.delete_queue(&name).await {
-                Ok(()) => sweep.deleted.push(name),
-                Err(_) => sweep.kept.push(KeptDelayQueue {
-                    name,
-                    reason: SweepKeptReason::DeleteRefused,
-                }),
-            },
             Ok(_) => sweep.kept.push(KeptDelayQueue {
                 name,
                 reason: SweepKeptReason::HasMessages,

@@ -96,6 +96,11 @@ The ignored late-failure test only checks whether a timer is armed; it does not 
 
 **Interfaces:** A confirmed TTL-delayed message is either retained until a confirmed transfer to a usable destination or the API/documentation explicitly rejects that guarantee before acceptance. Configuration changes and process shutdown must not delete a bucket while it still contains confirmed work. All storage limits and failure behavior must be explicit.
 
+**Sweep mitigation:** Orphan inspection no longer deletes queues based on the
+ready-message count, which excludes pending dead-letter transfers. This
+does not resolve automatic `x-expires` deletion, safe garbage collection, or
+durable delayed transfer; this task remains open.
+
 - [ ] Read Investigation Tasks 2 and 4 and the exact broker-version/policy evidence. Add focused Rust tests for generated queue specs, stable queue identity, policy/argument selection, recovery and old-bucket lifecycle; first show the current unsafe or unverified behavior. Add a broker acceptance test for a destination unavailable through expiry and restored afterwards.
 - [ ] Choose a compatible design based on those results: enable RabbitMQ quorum at-least-once dead-lettering and `reject-publish` through supported queue arguments or a verified operator policy; or use another explicitly designed confirmed transfer. Verify feature/version prerequisites and queue-limit/backpressure behavior. Do not call a configured policy effective unless the broker reports it.
 - [ ] Eliminate dependence on a live application keep-alive for survival of confirmed delayed work. If removing `x-expires`, provide bounded, explicit GC that verifies emptiness and handles races; if using another lifecycle, prove it survives publisher exit, configuration rotation and recovery. Address already-created queues and rolling-upgrade compatibility: broker queue arguments may be immutable.

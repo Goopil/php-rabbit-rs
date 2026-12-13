@@ -606,14 +606,14 @@ async fn shutdown_coordinator(
 /// does not count as use — only consumers, redeclares, and `basic.get` do. A
 /// bucket queue whose lazy quorum TTL expiry outlasts
 /// `bucket + queue_expiry_margin` of idleness would be deleted **with the
-/// delayed job inside**. The keep-alive redeclares every live bucket queue
-/// every `queue_expiry_margin / 2` — a redeclare counts as use, so live
-/// buckets never idle past the margin while the plan runs. Orphaned queues
+/// delayed job inside**. The keep-alive attempts to redeclare every live
+/// bucket queue every `queue_expiry_margin / 2`. RabbitMQ 4.2.9 experiments
+/// observed quorum queue expiry despite redeclarations, so this is not a
+/// guarantee that live buckets survive. Orphaned queues
 /// (rotated configuration, older fingerprint) are not part of the plan and
-/// are therefore not redeclared by anyone: they keep self-cleaning through
-/// their own `x-expires`, preserving the sweep semantics
-/// ([`crate::topology::delay::sweep_delay_queues`] keeps `HasMessages`
-/// queues).
+/// are therefore not redeclared by this keep-alive. Their `x-expires` can
+/// delete them even while delayed work remains; the maintenance sweep does
+/// not make expiry safe.
 struct DelayKeepAlive {
     plan: TtlBucketPlan,
     /// `queue_expiry_margin / 2`: even a tick missed while the coordinator

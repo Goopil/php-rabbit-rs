@@ -12,6 +12,8 @@
 
 RabbitMQ 4.2.9 experiments verified binding removal before expiry and did not meet eventual-delivery acceptance for plugin, default TTL, or TTL with an effective at-least-once policy. The control passed; bucket-deletion causality is unproven. The retry investigation observed classic attempt-count stagnation and quorum redeliveries masked after a real TTL transfer. See `docs/audit/2026-11-25-real-broker-evidence.md` and `docs/audit/2026-12-12-retry-attempts-evidence.md` for commands, scope and retained test resources.
 
+Subsequent 4.2.9 experiments found that two empty quorum queues expired despite passive or active redeclarations, while a classic control survived. In a separate run with effective at-least-once dead-lettering, a source had `messages=1` and `messages_ready=0` one second before the broker logged its deletion; the destination remained empty. The observation is not atomic and the pending message ID was not exposed in the counters. A maintenance sweep using only the ready count could also delete such a source. The conservative sweep change retains candidates even when their ready count is zero; it does not prevent `x-expires` or establish durable transfer. The lifecycle and bounded safe cleanup remain open.
+
 The failed-job retention candidate passed four broker tests with a freshly built extension. Repeated outages, delivery-limit exhaustion and durable DLQ transfer remain open. Do not delete retained TTL resources without verifying ownership and that they contain no pending work.
 
 ## Global Constraints

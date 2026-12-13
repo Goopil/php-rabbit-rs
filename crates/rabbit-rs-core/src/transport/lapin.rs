@@ -623,8 +623,7 @@ fn duration_millis(duration: std::time::Duration) -> u32 {
 /// deletion). `RabbitMQ` quorum queues — which the synthesized delay queues
 /// are — do not support the `if-unused`/`if-empty` flags (hard
 /// `NOT_IMPLEMENTED` that also closes the channel), so emptiness must be
-/// ensured by the caller immediately before deleting, as
-/// [`crate::topology::delay::sweep_delay_queues`] does.
+/// ensured by the caller; a passive queue size probe cannot establish it.
 async fn delete_queue(channel: &Channel, queue: &str) -> TransportResult<()> {
     channel
         .queue_delete(queue.to_owned().into(), QueueDeleteOptions::default())
