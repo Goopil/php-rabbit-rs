@@ -129,7 +129,7 @@ Queue workers are long-running processes and do not automatically load changed a
 
 For a worked idempotency example and side-by-side `safe`, `unsafe`, and fire-and-forget connections, see [Choosing a delivery mode](delivery-modes.md).
 
-Laravel's worker handles jobs using its normal attempts and failure lifecycle. Configure your job's retry policy and your application's failed-job storage as you would for Laravel queues; see Laravel's [dealing with failed jobs](https://laravel.com/docs/12.x/queues#dealing-with-failed-jobs).
+Laravel's worker handles jobs using its normal attempts and failure lifecycle. Configure a persistent failed-job provider and see [failed-job persistence](reference.md#failed-job-persistence) for acknowledgement and recovery behavior. See also Laravel's [dealing with failed jobs](https://laravel.com/docs/12.x/queues#dealing-with-failed-jobs).
 
 RabbitMQ can redeliver a job after a worker or connection fails, and a publish retried after an ambiguous outcome can also produce another copy. Make the job's effects **idempotent**: use a stable business identifier or message ID and record completed work in durable storage. A redelivery counter is a useful signal, but it cannot detect every duplicate.
 

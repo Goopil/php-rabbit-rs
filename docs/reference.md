@@ -14,9 +14,11 @@ Reference documentation for the native extension: the reliability contract, trou
 
 Rabbit RS provides at-least-once delivery. Once a message is accepted into the confirmed delivery path, silent loss is unacceptable; duplicates are permitted and must remain identifiable. The guarantee is scoped to the live process: the publisher replay buffer is process memory, and a PHP crash can drop publications the broker never received — see [What the replay buffer is not](#what-the-replay-buffer-is-not).
 
-**Known limitations:** A Laravel job can be acknowledged even when its failed-job
-provider fails or its failure event is not delivered to the provider. A late
-publication drain failure after a consumer wait can leave retriable messages in
+**Known limitations:** Failed Laravel jobs can remain unacknowledged when
+failed-job storage cannot be confirmed; broker redelivery limits and
+dead-letter configuration still determine their ultimate retention. See the
+[Laravel failed-job guidance](../packages/laravel-queue/docs/reference.md#failed-job-persistence).
+A late publication drain failure after a consumer wait can leave retriable messages in
 the buffer without rearming its timer; some failed batches also report only the
 first message ID. These issues are not fixed by the `safe` setting. Delayed
 routing and classic-queue retries have separate limits described below. See the
