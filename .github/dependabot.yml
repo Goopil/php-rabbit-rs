@@ -9,6 +9,10 @@ updates:
     labels:
       - dependencies
       - rust
+    # ext-php-rs 0.17 made ZendClassObject.obj private, which breaks the
+    # extension build (E0616). Re-enable bumps after migrating to 0.17.
+    ignore:
+      - dependency-name: "ext-php-rs"
     groups:
       rust:
         patterns:
