@@ -1040,7 +1040,29 @@ mod tests {
                 Arc::new(FixedPid),
                 Arc::new(BackgroundRuntimeFactory(workers)),
             );
-            let config: Arc<rabbit_rs_core::config::ValidatedConfig> = Config {
+            let config = Self::config();
+            let handle = registry
+                .acquire(rabbit_rs_core::pool::ConnectionKey::from_config(&config))
+                .expect("connection handle");
+            let client = Arc::new(ClientPool::new(
+                Arc::clone(&config),
+                Arc::clone(&transport) as _,
+            ));
+            let buffer = Arc::new(PublishBuffer::new(
+                client,
+                Arc::clone(&handle),
+                flush_interval,
+            ));
+            Fixture {
+                transport,
+                handle,
+                buffer,
+                _registry: registry,
+            }
+        }
+
+        fn config() -> Arc<rabbit_rs_core::config::ValidatedConfig> {
+            Config {
                 brokers: vec![BrokerConfig {
                     name: BROKER.to_owned(),
                     hosts: vec![Endpoint::new("rabbit.local", 5672)],
@@ -1062,25 +1084,7 @@ mod tests {
             }
             .validate()
             .expect("valid config")
-            .into();
-            let handle = registry
-                .acquire(rabbit_rs_core::pool::ConnectionKey::from_config(&config))
-                .expect("connection handle");
-            let client = Arc::new(ClientPool::new(
-                Arc::clone(&config),
-                Arc::clone(&transport) as _,
-            ));
-            let buffer = Arc::new(PublishBuffer::new(
-                client,
-                Arc::clone(&handle),
-                flush_interval,
-            ));
-            Fixture {
-                transport,
-                handle,
-                buffer,
-                _registry: registry,
-            }
+            .into()
         }
 
         /// One healthy publication carrying the given message id.
@@ -1129,6 +1133,53 @@ mod tests {
 
         fn timer_pending(&self) -> bool {
             self.buffer.timer_handles.lock().unwrap().owner.is_some()
+        }
+    }
+
+    struct PausedFixture {
+        transport: Arc<MockTransport>,
+        buffer: Arc<PublishBuffer>,
+    }
+
+    impl PausedFixture {
+        fn new(flush_interval: Duration) -> Self {
+            let transport = Arc::new(MockTransport::default());
+            let client = Arc::new(ClientPool::new(
+                Fixture::config(),
+                Arc::clone(&transport) as _,
+            ));
+            let handle = Arc::new(ConnectionHandle::for_test_runtime(
+                tokio::runtime::Handle::current(),
+            ));
+            let buffer = Arc::new(PublishBuffer::new(client, handle, flush_interval));
+            Self { transport, buffer }
+        }
+
+        fn spawn_drain(&self) -> JoinHandle<()> {
+            let publishes = self.buffer.take();
+            let requests = PublishBuffer::drain_requests(&publishes);
+            let permit = self
+                .buffer
+                .drain_permits
+                .clone()
+                .try_acquire_owned()
+                .expect("drain permit");
+            let buffer = Arc::clone(&self.buffer);
+            tokio::spawn(async move {
+                let _permit = permit;
+                buffer.run_drain(publishes, requests).await;
+            })
+        }
+
+        fn wire_count(&self, id: &str) -> usize {
+            self.transport
+                .operations()
+                .iter()
+                .filter(|operation| {
+                    matches!(operation, TransportOperation::Publish(request)
+                    if request.properties.message_id.as_deref() == Some(id))
+                })
+                .count()
         }
     }
 
@@ -1912,6 +1963,149 @@ mod tests {
             "rebuffered publication needs a timer"
         );
         assert_eq!(fixture.buffer.buffered_len(), 1);
+    }
+
+    #[tokio::test(start_paused = true)]
+    #[ignore = "Known issue: late rebuffering does not schedule an autonomous retry"]
+    async fn late_failed_drain_retries_the_same_message_without_another_php_call() {
+        let fixture = PausedFixture::new(Duration::ZERO);
+        let first_gate = fixture.transport.push_publish_gate();
+        let first_confirmation = fixture.transport.push_controlled_confirmation();
+        let publish = Fixture::publish(0);
+        let deadline = publish.request.deadline;
+        fixture.buffer.enqueue(publish);
+        let mut drain = fixture.spawn_drain();
+
+        tokio::time::timeout_at(deadline, first_gate.wait_entered())
+            .await
+            .expect("first send before deadline");
+        assert!(first_gate.release());
+
+        // Simulate the consumer's timeout; the actual sync facade is not called here.
+        assert!(
+            tokio::time::timeout_at(tokio::time::Instant::now(), &mut drain)
+                .await
+                .is_err()
+        );
+        let retry_gate = fixture.transport.push_publish_gate();
+        let retry_confirmation = fixture.transport.push_controlled_confirmation();
+        assert!(first_confirmation.resolve(Err(TransportError::protocol("test failure"))));
+        tokio::time::timeout_at(deadline, &mut drain)
+            .await
+            .expect("failed drain completes")
+            .expect("drain task succeeds");
+        tokio::time::timeout_at(deadline, retry_gate.wait_entered())
+            .await
+            .expect("a live rebuffered message must be retried before its original deadline");
+        assert!(retry_gate.release());
+        assert!(retry_confirmation.resolve(Ok(PublishConfirmation::Ack(None))));
+        tokio::time::timeout_at(deadline, async {
+            while fixture.buffer.client.metrics_snapshot().confirmations_total == 0 {
+                tokio::time::sleep(Duration::from_millis(1)).await;
+            }
+        })
+        .await
+        .expect("the retry is confirmed before its original deadline");
+        assert_eq!(
+            fixture.wire_count("0"),
+            2,
+            "the retry must retain the original ID"
+        );
+        assert_eq!(fixture.buffer.buffered_len(), 0);
+        assert_eq!(fixture.buffer.dropped_publications(), 0);
+    }
+
+    #[tokio::test(start_paused = true)]
+    #[ignore = "Known issue: batch-level errors retain only the first message ID"]
+    async fn failed_batch_reports_each_rebuffered_message_identity() {
+        let fixture = PausedFixture::new(NO_TIMER);
+        let first_confirmation = fixture.transport.push_controlled_confirmation();
+        fixture
+            .transport
+            .push_confirmation(Ok(PublishConfirmation::Ack(None)));
+        let first = Fixture::publish(0);
+        let second = Fixture::publish(1);
+        let deadlines = [first.request.deadline, second.request.deadline];
+        fixture.buffer.enqueue(first);
+        fixture.buffer.enqueue(second);
+        let mut drain = fixture.spawn_drain();
+        assert!(first_confirmation.resolve(Err(TransportError::protocol("test failure"))));
+        tokio::time::timeout(Duration::from_secs(5), &mut drain)
+            .await
+            .expect("failed drain completes")
+            .expect("drain task succeeds");
+
+        assert_eq!(
+            fixture.buffer.client.metrics_snapshot().confirmations_total,
+            1,
+            "the second publication was already confirmed before the batch failed"
+        );
+        let buffered = fixture.buffer.buffer.lock().unwrap();
+        assert!(
+            buffered
+                .publishes
+                .iter()
+                .any(|publish| { publish.request.properties.message_id.as_ref() == "0" })
+        );
+        let errors = fixture.buffer.take_errors();
+        for publish in &buffered.publishes {
+            let id = publish.request.properties.message_id.as_ref();
+            let index = id.parse::<usize>().expect("test message ID");
+            assert_eq!(publish.request.deadline, deadlines[index]);
+            assert!(
+                errors.iter().any(|error| error.message_id == id),
+                "rebuffered message {id} must remain identifiable"
+            );
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn repeated_drain_failures_keep_the_message_identifiable() {
+        let fixture = PausedFixture::new(NO_TIMER);
+        let publish = Fixture::publish(0);
+        let deadline = publish.request.deadline;
+        fixture.buffer.enqueue(publish);
+
+        for _ in 0..2 {
+            let confirmation = fixture.transport.push_controlled_confirmation();
+            let mut drain = fixture.spawn_drain();
+            assert!(confirmation.resolve(Err(TransportError::protocol("test failure"))));
+            tokio::time::timeout(Duration::from_secs(5), &mut drain)
+                .await
+                .expect("failed drain completes")
+                .expect("drain task succeeds");
+            let buffered = fixture.buffer.buffer.lock().unwrap();
+            assert_eq!(buffered.publishes.len(), 1);
+            assert_eq!(buffered.publishes[0].request.deadline, deadline);
+        }
+
+        let errors = fixture.buffer.take_errors();
+        let ids: Vec<_> = errors
+            .iter()
+            .map(|error| error.message_id.as_str())
+            .collect();
+        assert!(!ids.is_empty());
+        assert!(ids.iter().all(|id| *id == "0"));
+        assert_eq!(fixture.wire_count("0"), 2);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn rebuffer_drops_only_expired_publications_and_retains_live_deadlines() {
+        let fixture = PausedFixture::new(NO_TIMER);
+        let mut expired = Fixture::publish(0);
+        expired.request.deadline = tokio::time::Instant::now() - Duration::from_secs(1);
+        let live = Fixture::publish(1);
+        let deadline = live.request.deadline;
+        fixture.buffer.rebuffer_or_drop(vec![expired, live]);
+
+        let buffered = fixture.buffer.buffer.lock().unwrap();
+        assert_eq!(buffered.publishes.len(), 1);
+        assert_eq!(
+            buffered.publishes[0].request.properties.message_id.as_ref(),
+            "1"
+        );
+        assert_eq!(buffered.publishes[0].request.deadline, deadline);
+        assert_eq!(fixture.buffer.dropped_publications(), 1);
     }
 
     /// The teardown flush's `Ok` batch must not treat `Returned` outcomes as
