@@ -8,7 +8,7 @@ use Goopil\RabbitRs\Laravel\RabbitMqQueue;
 use Goopil\RabbitRs\Laravel\Support\NativePoolFactory;
 use Goopil\RabbitRs\Pool;
 use Illuminate\Queue\Events\JobFailed;
-use Illuminate\Queue\Failed\NullFailedJobProvider;
+use Illuminate\Queue\Failed\DatabaseUuidFailedJobProvider;
 use Illuminate\Queue\WorkerOptions;
 use Illuminate\Support\Facades\Log;
 
@@ -188,7 +188,22 @@ it('fails a job that always throws when the maximum number of tries is reached',
     $this->queue->setContainer($this->app);
     $this->queue->setConnectionName('rabbit-rs-poison');
 
-    $this->app->instance('queue.failer', new NullFailedJobProvider);
+    $this->app['config']->set('database.connections.poison_failed_jobs', [
+        'driver' => 'sqlite', 'database' => ':memory:', 'prefix' => '',
+    ]);
+    $db = $this->app['db']->connection('poison_failed_jobs');
+    $db->getSchemaBuilder()->create('failed_jobs', static function ($table): void {
+        $table->id();
+        $table->string('uuid')->unique();
+        $table->text('connection');
+        $table->text('queue');
+        $table->longText('payload');
+        $table->longText('exception');
+        $table->timestamp('failed_at');
+    });
+    $this->app->instance('queue.failer', new DatabaseUuidFailedJobProvider(
+        $this->app['db'], 'poison_failed_jobs', 'failed_jobs',
+    ));
     // The worker resolves this connection through the app; registering the
     // exact connect config under the pool's connection name keeps the
     // reverse-lookup name (and thus the compiled worker profile) aligned
@@ -203,6 +218,9 @@ it('fails a job that always throws when the maximum number of tries is reached',
     $failures = [];
     $this->app['events']->listen(JobFailed::class, function (JobFailed $event) use (&$failures): void {
         $failures[] = $event;
+        $this->app['queue.failer']->log(
+            $event->connectionName, $event->job->getQueue(), $event->job->getRawBody(), $event->exception,
+        );
     });
 
     $this->queue->push(IntegrationPoisonFailingJob::class, ['test' => 'tries']);
@@ -215,6 +233,8 @@ it('fails a job that always throws when the maximum number of tries is reached',
 
     expect($failures)->toHaveCount(1)
         ->and($failures[0]->job->attempts())->toBe(2)
+        ->and($failures[0]->job->isDeleted())->toBeTrue()
+        ->and($db->table('failed_jobs')->count())->toBe(1)
         ->and($this->queue->size($source))->toBe(0)
         ->and($this->queue->pop())->toBeNull();
 });

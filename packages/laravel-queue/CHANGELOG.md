@@ -6,6 +6,12 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+### Changed
+
+- A failed job stays unacknowledged until synchronous failed-job persistence
+  succeeds without an open Laravel database transaction. Null and file providers
+  and interrupted or deferred failure events therefore require operator action.
+
 ## [0.3.15] - 2026-12-06
 
 ### Fixed

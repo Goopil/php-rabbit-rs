@@ -31,6 +31,10 @@ class RabbitMqJob extends BaseRabbitMqJob
 
         parent::delete();
 
+        if (! $this->isDeleted()) {
+            return;
+        }
+
         $this->rabbitmq->deleteReserved($this->queue, $this);
     }
 
@@ -42,6 +46,10 @@ class RabbitMqJob extends BaseRabbitMqJob
      */
     public function fail($e = null): void
     {
+        if ($this->deferringFailedDelete) {
+            return;
+        }
+
         parent::fail($e);
 
         if (! $this->container->bound(Dispatcher::class)) {

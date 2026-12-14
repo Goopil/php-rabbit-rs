@@ -14,6 +14,12 @@ Releases `v0.0.1` and `v0.0.2` predate this changelog; their tags remain availab
   reported Rust security advisories and yanked crate versions.
 - Update vulnerable dependencies in the benchmark and runtime-test lockfiles.
 
+### Changed
+
+- Keep failed Laravel jobs unacknowledged when failure persistence cannot be
+  confirmed, including null providers and open Laravel database transactions.
+  See the Laravel reference for worker recovery and broker delivery limits.
+
 ## [0.3.15] - 2026-12-06
 
 ### Added

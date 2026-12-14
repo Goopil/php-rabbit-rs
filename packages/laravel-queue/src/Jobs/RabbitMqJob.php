@@ -5,10 +5,12 @@ declare(strict_types=1);
 namespace Goopil\RabbitRs\Laravel\Jobs;
 
 use Goopil\RabbitRs\Delivery;
+use Goopil\RabbitRs\Laravel\Support\ObservedFailedJobProvider;
 use Illuminate\Container\Container;
 use Illuminate\Contracts\Queue\Job as JobContract;
 use Illuminate\Queue\Jobs\Job;
 use InvalidArgumentException;
+use RuntimeException;
 
 class RabbitMqJob extends Job implements JobContract
 {
@@ -19,6 +21,10 @@ class RabbitMqJob extends Job implements JobContract
     private readonly string $jobId;
 
     private readonly int $deliveryAttempts;
+
+    protected bool $deferringFailedDelete = false;
+
+    private bool $failedPersistenceUnconfirmed = false;
 
     public function __construct(
         Container $container,
@@ -73,8 +79,12 @@ class RabbitMqJob extends Job implements JobContract
 
     public function delete(): void
     {
-        if ($this->isDeletedOrReleased() || $this->delivery === null) {
+        if ($this->deferringFailedDelete || $this->isDeletedOrReleased() || $this->delivery === null) {
             return;
+        }
+
+        if ($this->failedPersistenceUnconfirmed) {
+            throw new RuntimeException('Failed job persistence was not confirmed; the RabbitMQ delivery remains unacknowledged');
         }
 
         $this->delivery->ack();
@@ -82,10 +92,72 @@ class RabbitMqJob extends Job implements JobContract
         parent::delete();
     }
 
+    public function fail($e = null): void
+    {
+        if ($this->deferringFailedDelete) {
+            return;
+        }
+
+        if ($this->isDeletedOrReleased() || $this->delivery === null) {
+            parent::fail($e);
+
+            return;
+        }
+
+        // Mark failure before resolving the provider so a resolution error cannot cause a requeue loop.
+        $this->failedPersistenceUnconfirmed = true;
+        $this->markAsFailed();
+        $provider = $this->container->make('queue.failer');
+        $observed = new ObservedFailedJobProvider(
+            $provider, $this->connectionName, $this->queue, $this->rawBody,
+            fn (): bool => $this->hasOpenDatabaseTransaction(),
+        );
+        $this->container->instance('queue.failer', $observed);
+        $this->deferringFailedDelete = true;
+        $recorded = false;
+
+        try {
+            parent::fail($e);
+        } finally {
+            $this->deferringFailedDelete = false;
+            if ($this->container->make('queue.failer') === $observed) {
+                $this->container->instance('queue.failer', $provider);
+            }
+            $recorded = $observed->recorded() && ! $this->hasOpenDatabaseTransaction();
+            if ($recorded) {
+                $this->failedPersistenceUnconfirmed = false;
+                $this->delete();
+            }
+        }
+
+        if (! $recorded) {
+            throw new RuntimeException('Failed job persistence was not confirmed; the RabbitMQ delivery remains unacknowledged');
+        }
+    }
+
+    private function hasOpenDatabaseTransaction(): bool
+    {
+        if (! $this->container->resolved('db')) {
+            return false;
+        }
+
+        foreach ($this->container->make('db')->getConnections() as $connection) {
+            if ($connection->transactionLevel() > 0) {
+                return true;
+            }
+        }
+
+        return false;
+    }
+
     public function release($delay = 0): void
     {
-        if ($this->isDeletedOrReleased() || $this->delivery === null) {
+        if ($this->deferringFailedDelete || $this->isDeletedOrReleased() || $this->delivery === null) {
             return;
+        }
+
+        if ($this->failedPersistenceUnconfirmed) {
+            throw new RuntimeException('Failed job persistence was not confirmed; the RabbitMQ delivery remains unacknowledged');
         }
 
         $seconds = max(0, $this->secondsUntil($delay));

@@ -7,6 +7,8 @@ use Goopil\RabbitRs\Laravel\Horizon\RabbitMqJob as HorizonRabbitMqJob;
 use Goopil\RabbitRs\Laravel\Horizon\RabbitMqQueue as HorizonRabbitMqQueue;
 use Goopil\RabbitRs\Pool;
 use Illuminate\Contracts\Events\Dispatcher;
+use Illuminate\Queue\Events\JobFailed as LaravelJobFailed;
+use Illuminate\Queue\Failed\FailedJobProviderInterface;
 use Laravel\Horizon\Events\JobDeleted;
 use Laravel\Horizon\Events\JobFailed;
 
@@ -139,11 +141,17 @@ it('dispatches the Horizon JobFailed event when the job fails', function (): voi
     // The framework's Job::failed() resolves the payload job class from the
     // container; in production the class exists, mirror that here.
     $this->app->bind('TestJob', static fn (): object => new stdClass);
+    $provider = Mockery::mock(FailedJobProviderInterface::class);
+    $provider->shouldReceive('log')->once()->andReturn(HORIZON_RABBIT_MQ_JOB_TEST_MESSAGE_ID);
+    $this->app->instance('queue.failer', $provider);
 
     $events = [];
     $recorder = $this->createStub(Dispatcher::class);
     $recorder->method('dispatch')->willReturnCallback(
         static function (object $event) use (&$events): void {
+            if ($event instanceof LaravelJobFailed) {
+                app('queue.failer')->log($event->connectionName, $event->job->getQueue(), $event->job->getRawBody(), $event->exception);
+            }
             if (str_starts_with($event::class, 'Laravel\Horizon\Events\\')) {
                 $events[] = $event;
             }
@@ -162,4 +170,73 @@ it('dispatches the Horizon JobFailed event when the job fails', function (): voi
         ->toBe(HORIZON_RABBIT_MQ_JOB_TEST_MESSAGE_ID)
         ->and($events[1]->queue)->toBe('orders.high')
         ->and($events[1]->connectionName)->toBe('rabbit-rs');
+});
+
+it('does not recursively fail a job from its failure event', function (): void {
+    $delivery = horizonDelivery();
+    $job = horizonJob($delivery, horizonQueueForJob());
+    $this->app->bind('TestJob', static fn (): object => new stdClass);
+    $provider = Mockery::mock(FailedJobProviderInterface::class);
+    $provider->shouldReceive('log')->andReturn(HORIZON_RABBIT_MQ_JOB_TEST_MESSAGE_ID);
+    $this->app->instance('queue.failer', $provider);
+    $frameworkFailures = 0;
+    $horizonFailures = 0;
+    $events = $this->createStub(Dispatcher::class);
+    $events->method('dispatch')->willReturnCallback(
+        static function (object $event) use (&$frameworkFailures, &$horizonFailures, $delivery): void {
+            if ($event instanceof LaravelJobFailed) {
+                $frameworkFailures++;
+                if ($frameworkFailures === 1) {
+                    $event->job->fail(new RuntimeException('nested failure'));
+                }
+                expect($delivery->ackCalls)->toBe(0);
+                app('queue.failer')->log($event->connectionName, $event->job->getQueue(), $event->job->getRawBody(), $event->exception);
+            }
+            if ($event instanceof JobFailed) {
+                $horizonFailures++;
+            }
+        }
+    );
+    $this->app->instance(Dispatcher::class, $events);
+
+    $job->fail(new RuntimeException('outer failure'));
+
+    expect($frameworkFailures)->toBe(1)
+        ->and($horizonFailures)->toBe(1)
+        ->and($delivery->ackCalls)->toBe(1);
+});
+
+it('records a Horizon failure when its callback attempts to release', function (): void {
+    $delivery = horizonDelivery();
+    $job = horizonJob($delivery, horizonQueueForJob());
+    $this->app->bind('TestJob', static fn (): object => new class
+    {
+        public function failed(array $data, ?Throwable $exception, string $uuid, HorizonRabbitMqJob $job): void
+        {
+            $job->release(60);
+        }
+    });
+    $provider = Mockery::mock(FailedJobProviderInterface::class);
+    $provider->shouldReceive('log')->once()->andReturn(HORIZON_RABBIT_MQ_JOB_TEST_MESSAGE_ID);
+    $this->app->instance('queue.failer', $provider);
+    $horizonEvents = [];
+    $events = $this->createStub(Dispatcher::class);
+    $events->method('dispatch')->willReturnCallback(
+        static function (object $event) use (&$horizonEvents, $delivery): void {
+            if ($event instanceof LaravelJobFailed) {
+                expect($delivery->ackCalls)->toBe(0);
+                app('queue.failer')->log($event->connectionName, $event->job->getQueue(), $event->job->getRawBody(), $event->exception);
+            }
+            if ($event instanceof JobDeleted || $event instanceof JobFailed) {
+                $horizonEvents[] = $event::class;
+            }
+        }
+    );
+    $this->app->instance(Dispatcher::class, $events);
+
+    $job->fail(new RuntimeException('failure'));
+
+    expect($delivery->releaseDelays)->toBe([])
+        ->and($delivery->ackCalls)->toBe(1)
+        ->and($horizonEvents)->toBe([JobDeleted::class, JobFailed::class]);
 });

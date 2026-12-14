@@ -14,11 +14,38 @@ Reference documentation for the Laravel queue driver: configuration, usage, topo
 
 For everyday tasks, see [Using Rabbit RS with Laravel](usage.md). This page is the reference for the driver's API and runtime behaviour: dispatching, consuming, events, the job class, and Horizon.
 
-**Known limitation:** A job may be acknowledged when Laravel's failed-job
-provider throws or its `JobFailed` event does not reach the provider. In those
-cases a failed-job record is not guaranteed. The provider-failure case has been
-reproduced with a real broker; see the [audit evidence](https://github.com/Goopil/php-rabbit-rs/blob/main/docs/audit/2026-11-25-real-broker-evidence.md)
-for the tested scope and remaining work.
+### Failed-job persistence
+
+When a job exhausts its attempts, Rabbit RS waits until Laravel's synchronous
+`JobFailed` listener records it through `queue.failer` before acknowledging the
+delivery. The provider must implement Laravel's `FailedJobProviderInterface`
+and return a nonempty identifier from `log()` only after it has stored the record.
+A null provider, deferred or
+stopped failure event, provider exception, or any open Laravel database
+transaction prevents acknowledgement. The transaction check is conservative:
+even an unrelated open connection prevents acknowledgement. Custom consumers
+that call `fail()` must arrange synchronous failed-job logging as well.
+Laravel's bounded file failed-job provider is not supported for terminal
+settlement: another worker can evict a record before acknowledgement. Use a
+database or another provider with suitable persistence guarantees. The file
+provider may still write the record, but the delivery stays unacknowledged.
+
+The failed delivery remains unacknowledged on its consumer channel. The worker
+reports an exception and may stop receiving jobs when its prefetch window fills;
+it does not retry failed-job storage on that channel. Restore storage, then
+restart the affected worker to return the delivery to RabbitMQ. A redelivery
+whose UUID is already in `failed_jobs` can cause a duplicate-key error and stay
+unacknowledged; reconcile the existing record and the delivery before retrying.
+The driver does not treat a potentially stale replica read as proof of identity.
+
+Unacknowledged does not mean permanently retained. Consumer timeouts and worker
+or connection restarts can redeliver the message, and broker delivery limits
+can eventually dead-letter or discard it. Configure and monitor a dead-letter
+destination and its own durability guarantees; RabbitMQ quorum queues have a
+default delivery limit even when this driver's `delivery_limit` is `null`.
+Failures in custom providers or stores outside Laravel's database manager have
+their own durability and transaction semantics. See the [broker evidence](https://github.com/Goopil/php-rabbit-rs/blob/main/docs/audit/2026-11-25-real-broker-evidence.md)
+for the tested scenarios.
 
 ### Dispatching jobs
 

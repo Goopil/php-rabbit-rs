@@ -9,6 +9,7 @@ use Goopil\RabbitRs\Laravel\RabbitMqQueue;
 use Goopil\RabbitRs\Pool;
 use Illuminate\Contracts\Events\Dispatcher;
 use Illuminate\Queue\Events\JobFailed;
+use Illuminate\Queue\Failed\FailedJobProviderInterface;
 
 const RABBIT_MQ_JOB_TEST_MESSAGE_ID = '018f8f1a-5f47-7bc1-9d3b-4ea5a9ce9137';
 
@@ -145,7 +146,7 @@ it('propagates an ACK connection failure without marking the job deleted', funct
         ->and($job->isDeleted())->toBeFalse();
 });
 
-it('uses the Laravel ack callback and event sequence on fail', function (): void {
+it('acknowledges after the Laravel failure callback and failed-job record', function (): void {
     $order = [];
     $delivery = delivery();
     $delivery->onAck(static function () use (&$order): void {
@@ -160,7 +161,7 @@ it('uses the Laravel ack callback and event sequence on fail', function (): void
             $failure,
             $job,
         ): void {
-            self::assertSame(1, $delivery->ackCalls);
+            self::assertSame(0, $delivery->ackCalls);
             self::assertSame(['report' => 42], $data);
             self::assertSame($failure, $exception);
             self::assertSame(RABBIT_MQ_JOB_TEST_MESSAGE_ID, $uuid);
@@ -169,6 +170,9 @@ it('uses the Laravel ack callback and event sequence on fail', function (): void
         },
     );
     $this->app->instance(RabbitMqFailedJobHandler::class, $handler);
+    $provider = Mockery::mock(FailedJobProviderInterface::class);
+    $provider->shouldReceive('log')->once()->andReturn(RABBIT_MQ_JOB_TEST_MESSAGE_ID);
+    $this->app->instance('queue.failer', $provider);
     $events = $this->createMock(Dispatcher::class);
     $events->expects(self::once())
         ->method('dispatch')
@@ -178,6 +182,7 @@ it('uses the Laravel ack callback and event sequence on fail', function (): void
             self::assertSame($job, $event->job);
             self::assertSame($failure, $event->exception);
             $order[] = 'event';
+            app('queue.failer')->log($event->connectionName, $event->job->getQueue(), $event->job->getRawBody(), $event->exception);
 
             return true;
         }));
@@ -185,7 +190,7 @@ it('uses the Laravel ack callback and event sequence on fail', function (): void
 
     $job->fail($failure);
 
-    expect(['ack', 'failed', 'event'])->toBe($order)
+    expect(['failed', 'event', 'ack'])->toBe($order)
         ->and($job->hasFailed())->toBeTrue()
         ->and($job->isDeleted())->toBeTrue();
 });

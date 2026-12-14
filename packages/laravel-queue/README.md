@@ -6,10 +6,10 @@ A RabbitMQ queue driver for Laravel, built for **high-throughput, long-running w
 
 The standard Laravel RabbitMQ drivers run in userspace PHP. Rabbit RS moves the connection pool, publisher confirms, consumer scheduling, and connection recovery into a native Rust extension with bounded buffers and a confirmed delivery path designed for at-least-once delivery. The replay buffer is process-local; see [Reliability](https://github.com/Goopil/php-rabbit-rs/blob/main/docs/reference.md#reliability) for the crash and duplicate-handling limits.
 
-**Known limitation:** A job can be acknowledged even when Laravel's failed-job
-provider fails or its failure event does not reach that provider. See the
-[broker evidence](https://github.com/Goopil/php-rabbit-rs/blob/main/docs/audit/2026-11-25-real-broker-evidence.md)
-before relying on failed-job persistence as a recovery mechanism.
+Failed jobs remain unacknowledged when the worker cannot confirm failed-job
+storage. This can stop consumption when prefetch fills; configure persistent
+failed-job storage and a monitored dead-letter destination. See the
+[failure recovery guidance](docs/reference.md#failed-job-persistence).
 
 ## Features
 

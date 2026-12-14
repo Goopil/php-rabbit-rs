@@ -151,7 +151,7 @@ it('requeues an unacknowledged control when the native pool closes', function ()
         ->and($messages[0]['properties']['message_id'])->toBe($id);
 });
 
-it('characterizes Worker process and a failed provider listener for a raw payload without uuid', function (): void {
+it('retains a raw payload when its failed-job provider cannot record it', function (): void {
     $this->app['config']->set('database.connections.payload_audit', [
         'driver' => 'sqlite', 'database' => ':memory:', 'prefix' => '',
     ]);
@@ -191,31 +191,25 @@ it('characterizes Worker process and a failed provider listener for a raw payloa
         ->and($originalFailure)->toBeInstanceOf(ErrorException::class)
         ->and($originalFailure->getMessage())->toContain('job')
         ->and($db->connection('payload_audit')->table('failed_jobs')->count())->toBe(0)
-        ->and($job->isDeleted())->toBeTrue();
-
+        ->and($job->isDeleted())->toBeFalse()
+        ->and($this->payloadAuditPool->stats()['acks_total'])->toBe($baseline);
+    $this->payloadAuditPool->close();
+    $this->payloadAuditPool = null;
+    payloadAuditWaitForBrokerClose($this->payloadAuditQueue);
     $deadline = microtime(true) + 30;
     do {
-        $acks = $this->payloadAuditPool->stats()['acks_total'];
-        if ($acks > $baseline) {
+        $messages = payloadAuditGet($this->payloadAuditQueue);
+        if ($messages !== []) {
             break;
         }
         usleep(100_000);
     } while (microtime(true) < $deadline);
-    // This metric records a successful native transport operation. AMQP ACKs
-    // do not receive broker confirmations; inspect the broker separately.
-    expect($acks)->toBe($baseline + 1);
-    $this->payloadAuditPool->close();
-    $this->payloadAuditPool = null;
-    payloadAuditWaitForBrokerClose($this->payloadAuditQueue);
-    // Absence is observed only over this bounded window after broker closure.
-    $deadline = microtime(true) + 3;
-    do {
-        expect(payloadAuditGet($this->payloadAuditQueue))->toBe([]);
-        usleep(100_000);
-    } while (microtime(true) < $deadline);
+    expect($messages)->toHaveCount(1)
+        ->and($messages[0]['properties']['message_id'])->toBe($id)
+        ->and($messages[0]['payload'])->toBe('{}');
 });
 
-it('characterizes a valid failed job when its failure provider is unavailable', function (): void {
+it('retains a valid failed job when its failure provider is unavailable', function (): void {
     $providerFailure = new RuntimeException('failed-job provider unavailable');
     $this->app['events']->listen(JobFailed::class, static function () use ($providerFailure): void {
         throw $providerFailure;
@@ -240,22 +234,20 @@ it('characterizes a valid failed job when its failure provider is unavailable', 
         self::assertSame($providerFailure, $exception);
     }
 
+    expect($this->payloadAuditPool->stats()['acks_total'])->toBe($baseline)
+        ->and($job->isDeleted())->toBeFalse();
+    $this->payloadAuditPool->close();
+    $this->payloadAuditPool = null;
+    payloadAuditWaitForBrokerClose($this->payloadAuditQueue);
     $deadline = microtime(true) + 30;
     do {
-        $acks = $this->payloadAuditPool->stats()['acks_total'];
-        if ($acks > $baseline) {
+        $messages = payloadAuditGet($this->payloadAuditQueue);
+        if ($messages !== []) {
             break;
         }
         usleep(100_000);
     } while (microtime(true) < $deadline);
-    expect($acks)->toBe($baseline + 1)
-        ->and($job->isDeleted())->toBeTrue();
-    $this->payloadAuditPool->close();
-    $this->payloadAuditPool = null;
-    payloadAuditWaitForBrokerClose($this->payloadAuditQueue);
-    $deadline = microtime(true) + 3;
-    do {
-        expect(payloadAuditGet($this->payloadAuditQueue))->toBe([]);
-        usleep(100_000);
-    } while (microtime(true) < $deadline);
+    expect($messages)->toHaveCount(1)
+        ->and($messages[0]['properties']['message_id'])->toBe($id)
+        ->and($messages[0]['payload'])->toBe($payload);
 });

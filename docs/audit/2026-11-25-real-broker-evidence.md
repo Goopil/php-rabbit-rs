@@ -1,5 +1,9 @@
 # Real-Broker Reliability Evidence
 
+## Run 2026-12-13: failed-job retention candidate
+
+The local failed-job persistence branch, based on `514fb69` with uncommitted Laravel changes, was tested against the identified RabbitMQ 4.2.9 audit lab. The extension was rebuilt from this worktree with `extension-tests`. Running `PAYLOAD_AUDIT_CONTAINER=rabbitrs-audit-7f3e-rabbitmq-1-1 ./scripts/test-laravel.sh --with-extension tests/Experiments/PayloadBrokerAuditTest.php tests/Experiments/WorkCommandFailedJobBrokerTest.php` passed four cases with 48 assertions, including the full worker's failed-insert and subsequent redelivery scenario. These runs do not establish retention after repeated outages, exhaustion of broker delivery limits, or dead-letter transfer. The isolated Laravel 12.77.0 focused suite passed 47 tests with 181 assertions after the failure-callback and Horizon reentrancy fixes.
+
 ## Run 2026-11-26: initial plugin and TTL binding experiments
 
 - Tested revision: `778ec9d043b93110f1f6cbfee4ff3f8cfcbba51b` (`origin/main` as locally fetched); branch `test/broker-reliability`. The test files were uncommitted additions at the time of this run.
@@ -54,7 +58,7 @@ On 2026-11-29, against revision `8e3d1110fe7877671e44ec1b27dde2346eaba809`, the 
 
 The separate opt-in `PayloadBrokerAuditTest.php` repeated the scenario against RabbitMQ 4.2.9 using the extension built from revision `85754a0d52f45720a388f4231899218f1259d8e1` (2 tests passed). It called `Worker::process` with an explicit failed-job provider listener; it did not exercise the complete `queue:work` command. The job arrived on its first attempt, failed on missing `job`, and failed-job persistence then failed on missing `uuid`. The native ACK counter increased and no `failed_jobs` row existed. After the consumer closed, broker-side `rabbitmqctl` reported zero consumers and unacknowledged messages, and no redelivery was observed over three seconds. An unacknowledged control was redelivered after closure. The native counter records successful transport settlement, not an AMQP confirmation of the ACK; the broker observations and control support loss in this tested scenario, within the observation window.
 
-Both experiments are excluded from the regular suite and characterize pre-fix behavior; update them when that behavior changes. A proposed constructor-level validation was rejected because `pop()` is also used by custom consumers of raw JSON; a later `fire()`-level prototype did not solve failure-provider persistence or Horizon events and remains unpublished. A safe fix needs to preserve raw-consumer compatibility and account for persistence failures before terminal settlement. Laravel's shared failure ordering also warrants a separate test for a valid job when its failure provider is unavailable.
+At that time both experiments were excluded from the regular suite and characterized pre-fix behavior. A proposed constructor-level validation was rejected because `pop()` is also used by custom consumers of raw JSON; a later `fire()`-level prototype did not solve failure-provider persistence or Horizon events and remains unpublished.
 
 On 2026-12-03, an additional opt-in `PayloadWorkerFailureTest.php` acceptance test used Laravel's `Worker::process` with a valid Laravel payload and a `JobFailed` listener that throws to simulate an unavailable failed-job provider. The provider exception propagated, but the delivery fake recorded one ACK request, so the no-terminal-settlement assertion failed. This is a fake-delivery test: it does not establish broker-side settlement, full `queue:work` behavior, or recovery under repeated provider outages. Laravel's worker can continue after an exception, so merely leaving the message unacknowledged may stall the prefetch window; repeated requeueing can also encounter native poison or broker delivery limits. Test those paths before claiming an at-least-once fix.
 
@@ -62,24 +66,24 @@ A second fake-delivery acceptance test registers a listener that returns `false`
 
 The same day, `PayloadBrokerAuditTest.php` repeated the valid-payload provider-outage scenario against the isolated RabbitMQ 4.2.9 lab, using an extension built from `0996e3cc4f6dc3081232d08ea06d7bdea79f1ff6`. The opt-in run passed two characterization tests with 41 assertions: a control delivery was redelivered after its pool closed; the valid failed job propagated the provider exception, incremented the native ACK counter, and was not returned by broker management during the three-second observation after its consumer closed. This uses `Worker::process` with a simulated throwing listener, not the full `queue:work` command or a real unavailable database. It characterizes the pre-fix behavior and does not prove what happens after the observation window.
 
+On 2026-12-06, two opt-in acceptance tests extended this evidence to the full `queue:work --once --tries=1` command and Laravel's actual SQLite UUID failed-job provider. `WorkCommandFailedJobPersistenceTest.php` first confirms a failed job is recorded and ACKed when the table exists; after the table is dropped, the worker reports the actual `QueryException` but the fake delivery still records an ACK. Its no-ACK acceptance assertion fails (8 assertions reached). `WorkCommandFailedJobBrokerTest.php` runs the same failing insert with a real quorum queue on the isolated audit broker: an unacknowledged control is redelivered after pool closure, but the failed job is not returned by the management API within three seconds after closure, so its retention assertion fails (8 assertions reached). The test used the existing debug extension from the main checkout, not a freshly built release artifact; it exercised the current PHP worktree. Dropping the table simulates a failed insert, not a network outage of the database. The broker test deletes only its uniquely named test queue after verifying the broker identity. Neither test is part of the default suite until the failure is fixed.
+
+After the PHP driver change, the real-broker acceptance test passed: the worker left the delivery unacknowledged after the failed INSERT, the same message ID and payload were redelivered after pool closure, and a subsequent worker recorded and ACKed the failure after the SQLite table was restored. The existing debug extension from the main checkout was reused. The control and the raw-payload and simulated-provider-outage broker tests also passed. These tests do not establish behavior across repeated connection failures, delivery-limit exhaustion, dead-letter transfer, or a database network outage. The fake-delivery retention cases now run in `tests/Feature/FailedJobRetentionTest.php`.
+
 Commands, from `packages/laravel-queue` without the native extension:
 
 ```bash
-php vendor/bin/pest tests/Experiments/PayloadWorkerFailureTest.php --filter='characterizes an ACK call'
-php vendor/bin/pest tests/Experiments/PayloadWorkerFailureTest.php --filter='requires a failed raw payload'
-php vendor/bin/pest tests/Experiments/PayloadWorkerFailureTest.php --filter='valid failed job'
-php vendor/bin/pest tests/Experiments/PayloadWorkerFailureTest.php --filter='listener stops failed-job event propagation'
+php vendor/bin/pest tests/Feature/FailedJobRetentionTest.php tests/Feature/FailedJobTransactionTest.php
+php vendor/bin/pest tests/Experiments/WorkCommandFailedJobPersistenceTest.php
 ```
 
-The second command is an intentionally failing acceptance check until remediation. The characterization asserts the observed pre-fix behavior and must be updated when that behavior changes; do not run the whole experiment as a permanent green CI gate.
+The feature tests are part of the regular suite. The full `queue:work` acceptance test remains opt-in.
 
 The broker experiment is specific to the isolated audit lab. Build the extension first, then from `packages/laravel-queue` run:
 
 ```bash
-PAYLOAD_AUDIT_CONTAINER=rabbitrs-audit-7f3e-rabbitmq-1-1 php -d extension=../../target/debug/librabbit_rs_php.dylib vendor/bin/pest tests/Experiments/PayloadBrokerAuditTest.php
+PAYLOAD_AUDIT_CONTAINER=rabbitrs-audit-7f3e-rabbitmq-1-1 php -d extension=../../target/debug/librabbit_rs_php.dylib vendor/bin/pest tests/Experiments/PayloadBrokerAuditTest.php tests/Experiments/WorkCommandFailedJobBrokerTest.php
 ```
-
-For the valid-payload outage and its unacknowledged control only, add `--filter='requeues an unacknowledged control|characterizes a valid failed job'`.
 
 This command assumes macOS, a local Docker daemon and no intermediary proxy on the broker ports. Use the platform-specific extension artifact where applicable. Before creating or deleting a uniquely named queue, the test verifies the container identity, Compose labels, host ports and management node. It does not alter vhost permissions. The tests invoke `rabbitmqctl` in the named lab container to obtain counters unavailable through this lab's management API.
 
