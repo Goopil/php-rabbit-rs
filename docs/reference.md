@@ -12,7 +12,7 @@ Reference documentation for the native extension: the reliability contract, trou
 
 ## Reliability
 
-Rabbit RS provides at-least-once delivery. Once a message is accepted into the confirmed delivery path, silent loss is unacceptable; duplicates are permitted and must remain identifiable. The guarantee is scoped to the live process: the publisher replay buffer is process memory, and a PHP crash can drop publications the broker never received — see [What the replay buffer is not](#what-the-replay-buffer-is-not).
+Rabbit RS targets at-least-once delivery for the confirmed delivery path: silent loss is unacceptable, and duplicates must remain identifiable. The limitations below include cases where that target is not established. The publisher replay buffer is process memory, and a PHP crash can drop publications the broker never received — see [What the replay buffer is not](#what-the-replay-buffer-is-not).
 
 **Known limitations:** Failed Laravel jobs can remain unacknowledged when
 failed-job storage cannot be confirmed; broker redelivery limits and
@@ -21,7 +21,9 @@ dead-letter configuration still determine their ultimate retention. See the
 A late publication drain failure after a consumer wait can leave retriable messages in
 the buffer without rearming its timer; some failed batches also report only the
 first message ID. These issues are not fixed by the `safe` setting. Delayed
-routing and classic-queue retries have separate limits described below. See the
+publications have no established end-to-end at-least-once guarantee: a confirm
+does not prove later routing or dead-letter transfer. Classic-queue retries
+have separate limits described below. See the
 [broker evidence](audit/2026-11-25-real-broker-evidence.md) for the tested
 scenarios and remaining investigations.
 
@@ -29,7 +31,7 @@ This contract applies to `safety = safe`. Both `unsafe` (no confirms or mandator
 
 ### At-least-once contract
 
-The delivery contract is:
+The target delivery contract, subject to the known limitations above, is:
 
 - **No silent loss** — every publish on the confirmed delivery path (`safe` mode) is either confirmed or the caller is notified of failure
 - **Duplicates permitted** — in failure windows, the same message may be delivered more than once
@@ -67,7 +69,7 @@ In the Laravel connection configuration, `mandatory` is derived from `safety` an
 
 #### Delayed publishes
 
-Publications carrying the `x-delay` header (delay plugin mode) are **never mandatory** on the wire, even in safe mode: the `rabbitmq_delayed_message_exchange` plugin returns every mandatory delayed publish as unroutable (`basic.return`), so mandatory routing is suppressed for plugin-routed delayed messages. In safe mode the broker still confirms acceptance, but that confirmation does **not** establish that a destination binding will exist when the delay expires. A missing or removed binding can therefore cause the delayed message not to reach its destination. Provision and maintain the bindings described in [Topology — Delay routing](https://github.com/Goopil/php-rabbit-rs/blob/main/packages/laravel-queue/docs/reference.md#delay-routing), including the bindings for custom route exchanges. TTL bucket publications carry no `x-delay` header and their initial enqueue remains mandatory in safe mode; subsequent dead-letter transfer has separate broker-side reliability requirements.
+Publications carrying the `x-delay` header (delay plugin mode) are **never mandatory** on the wire, even in safe mode: the `rabbitmq_delayed_message_exchange` plugin returns every mandatory delayed publish as unroutable (`basic.return`), so mandatory routing is suppressed for plugin-routed delayed messages. In safe mode the broker still confirms acceptance, but that confirmation does **not** establish that a destination binding will exist when the delay expires. A missing or removed binding can therefore cause the delayed message not to reach its destination. Provision and maintain the bindings described in [Topology — Delay routing](../packages/laravel-queue/docs/reference.md#delay-routing), including the bindings for custom route exchanges. TTL bucket publications carry no `x-delay` header and their initial enqueue remains mandatory in safe mode; the later dead-letter transfer and bucket lifecycle are not covered by that confirmation. Experiments have not established eventual delivery when the destination binding is temporarily absent, even with an at-least-once dead-letter policy. See the [broker evidence](audit/2026-11-25-real-broker-evidence.md).
 
 ### Connection recovery
 
@@ -173,7 +175,7 @@ Duplicates are expected and normal. They occur in these scenarios:
 #### Handling duplicates
 
 1. **Make jobs idempotent** — use `message_id` or business keys to detect duplicate work
-2. **Inspect `attempts()`** — `RabbitMqJob::attempts()` resolves broker and application headers, but repeated immediate requeues on classic queues may not advance the count; see [Attempt counts and classic queues](../packages/laravel-queue/docs/reference.md#attempt-counts-and-classic-queues)
+2. **Inspect `attempts()`** — `RabbitMqJob::attempts()` resolves broker and application headers, but repeated immediate requeues on classic queues may not advance the count. An application count from a delayed retry can also mask later broker redeliveries, including on quorum queues; see [Attempt counts and classic queues](../packages/laravel-queue/docs/reference.md#attempt-counts-and-classic-queues)
 3. **Set `delivery_limit`** — quorum queues dead-letter messages that exceed the limit; `dead_letter` must be configured when `delivery_limit` is set
 4. **Monitor duplicates** — see *Measuring duplicates* below; cross-process `messages_redelivered` is the observable duplicate signal
 

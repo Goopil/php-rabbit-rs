@@ -8,6 +8,12 @@
 
 **Tech Stack:** Rust 1.98.1, PHP/Pest, Laravel 12/13, RabbitMQ lab Docker Compose profiles, RabbitMQ Management API, Toxiproxy, `rtk`.
 
+## Progress update, 2026-12-13
+
+RabbitMQ 4.2.9 experiments verified binding removal before expiry and did not meet eventual-delivery acceptance for plugin, default TTL, or TTL with an effective at-least-once policy. The control passed; bucket-deletion causality is unproven. The retry investigation observed classic attempt-count stagnation and quorum redeliveries masked after a real TTL transfer. See `docs/audit/2026-11-25-real-broker-evidence.md` and `docs/audit/2026-12-12-retry-attempts-evidence.md` for commands, scope and retained test resources.
+
+The failed-job retention candidate passed four broker tests with a freshly built extension. Repeated outages, delivery-limit exhaustion and durable DLQ transfer remain open. Do not delete retained TTL resources without verifying ownership and that they contain no pending work.
+
 ## Global Constraints
 
 - All repository artifacts are in English. Preserve unrelated changes and do not reset, clean, pull, or change branches without a deliberate workspace decision.
