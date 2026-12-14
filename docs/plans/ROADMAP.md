@@ -111,7 +111,8 @@ with the feature, never in a later docs pass.
   - #79 (P2): delay queue identity — synthesized delay queues embed an
     8-hex args digest (SHA-256 over bucket ms, expiry margin, DLX, DLRK) so
     rolling config changes open fresh queues instead of 406-storming;
-    `sweep_delay_queues()` GC with conservative gates (quorum queues reject
+    `sweep_delay_queues()` inspection (deletion disabled because a ready
+    count excludes other pending work and quorum queues reject
     `if-unused`/`if-empty` on RabbitMQ 4.2).
   - #76 (P2): extension boundary correctness — key validation no longer
     debug-only (release builds reject typo'd options), `ackBatch` > 256

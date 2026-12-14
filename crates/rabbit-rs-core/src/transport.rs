@@ -413,7 +413,8 @@ pub trait TopologyChannel: Send + Sync {
     /// Returns an error when the queue binding cannot be declared.
     async fn bind_queue(&self, spec: &BindingSpec) -> TransportResult<()>;
 
-    /// Returns the number of pending messages in the queue.
+    /// Returns the number of ready messages in the queue; unacknowledged
+    /// deliveries and pending dead-letter transfers are excluded.
     ///
     /// Uses a passive `queue.declare` so the queue is not created if absent.
     ///
@@ -434,9 +435,8 @@ pub trait TopologyChannel: Send + Sync {
     ///
     /// Emptiness is NOT enforced by the broker: quorum queues reject
     /// `if-unused`/`if-empty` deletes. Callers must ensure the queue is safe
-    /// to delete immediately before calling, the way
-    /// [`crate::topology::delay::sweep_delay_queues`] probes with
-    /// [`Self::queue_size`] first.
+    /// to delete immediately before calling. [`Self::queue_size`] alone
+    /// cannot establish emptiness because it excludes other pending work.
     ///
     /// # Errors
     ///

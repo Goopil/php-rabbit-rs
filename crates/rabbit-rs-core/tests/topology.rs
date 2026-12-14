@@ -1477,7 +1477,51 @@ use rabbit_rs_core::topology::delay::{
 };
 
 #[tokio::test]
-async fn delay_queue_sweep_deletes_orphans_and_keeps_live_queues() {
+async fn delay_queue_sweep_never_deletes_when_ready_count_is_zero() {
+    let transport = MockTransport::default();
+    let connection = transport
+        .connect(&broker_default())
+        .await
+        .expect("connection");
+    let channel = connection
+        .open_publisher()
+        .await
+        .expect("publisher channel");
+    let plan = rabbit_rs_core::topology::delay::TtlBucketPlan::compile(&DelayConfig {
+        mode: rabbit_rs_core::config::DelayMode::Ttl,
+        buckets: vec![Duration::from_secs(1)],
+        max_buckets: 8,
+        queue_expiry_margin: Duration::from_mins(1),
+    })
+    .expect("valid TTL plan");
+    let destination = Destination::new("jobs", "high");
+    let orphan = legacy_delay_queue_name(&destination, Duration::from_secs(1));
+
+    // A zero ready count can still hide a pending dead-letter transfer.
+    transport.push_queue_size(Ok(0));
+    let sweep = sweep_delay_queues(channel.as_ref(), &plan, &[destination], &[]).await;
+
+    assert!(
+        sweep.deleted.is_empty(),
+        "zero ready does not prove emptiness"
+    );
+    assert!(
+        sweep
+            .kept
+            .iter()
+            .any(|kept| kept.name == orphan && kept.reason == SweepKeptReason::HasMessages)
+    );
+    assert!(
+        !transport
+            .operations()
+            .iter()
+            .any(|operation| matches!(operation, TransportOperation::DeleteQueue { .. })),
+        "an orphan with an unverified total count must not be deleted"
+    );
+}
+
+#[tokio::test]
+async fn delay_queue_sweep_keeps_orphans_and_live_queues() {
     let transport = MockTransport::default();
     let connection = transport
         .connect(&broker_default())
@@ -1498,14 +1542,11 @@ async fn delay_queue_sweep_deletes_orphans_and_keeps_live_queues() {
     let orphan_30s = legacy_delay_queue_name(&destination, Duration::from_secs(30));
 
     // Scripted broker (candidates probed in sorted order: 1 s, 30 s, 5 s):
-    // the 1 s and 5 s legacy orphans are empty and deletable, the 30 s
-    // legacy orphan still drains in-flight messages. The live queue must be
-    // recognized without touching the broker.
+    // the 1 s and 5 s legacy orphans have no ready messages; the 30 s
+    // orphan has ready messages. The live queue is not probed.
     transport.push_queue_size(Ok(0));
     transport.push_queue_size(Ok(3));
     transport.push_queue_size(Ok(0));
-    transport.push_operation_result(Ok(()));
-    transport.push_operation_result(Ok(()));
 
     let sweep = sweep_delay_queues(
         channel.as_ref(),
@@ -1515,11 +1556,7 @@ async fn delay_queue_sweep_deletes_orphans_and_keeps_live_queues() {
     )
     .await;
 
-    assert_eq!(
-        sweep.deleted,
-        vec![orphan_1s.clone(), orphan_5s.clone()],
-        "every empty legacy orphan of a known destination must be deleted"
-    );
+    assert!(sweep.deleted.is_empty());
     assert_eq!(sweep.absent, Vec::<String>::new());
     assert!(
         sweep
@@ -1539,10 +1576,18 @@ async fn delay_queue_sweep_deletes_orphans_and_keeps_live_queues() {
     );
 
     let operations = transport.operations();
+    for orphan in [orphan_1s, orphan_5s] {
+        assert!(
+            sweep
+                .kept
+                .iter()
+                .any(|kept| kept.name == orphan && kept.reason == SweepKeptReason::HasMessages)
+        );
+    }
     assert!(
-        operations.contains(&TransportOperation::DeleteQueue { queue: orphan_1s })
-            && operations.contains(&TransportOperation::DeleteQueue { queue: orphan_5s }),
-        "the empty orphans must be deleted: {operations:?}",
+        !operations
+            .iter()
+            .any(|operation| matches!(operation, TransportOperation::DeleteQueue { .. }))
     );
     assert!(
         !operations
@@ -1647,44 +1692,6 @@ async fn delay_queue_sweep_reports_absent_queues_without_deleting() {
 
     assert!(sweep.deleted.is_empty());
     assert_eq!(sweep.absent, vec![orphan]);
-}
-
-#[tokio::test]
-async fn delay_queue_sweep_keeps_queues_when_the_delete_is_refused() {
-    let transport = MockTransport::default();
-    let connection = transport
-        .connect(&broker_default())
-        .await
-        .expect("connection");
-    let channel = connection
-        .open_publisher()
-        .await
-        .expect("publisher channel");
-
-    let plan = rabbit_rs_core::topology::delay::TtlBucketPlan::compile(&DelayConfig {
-        mode: rabbit_rs_core::config::DelayMode::Ttl,
-        buckets: vec![Duration::from_secs(1)],
-        max_buckets: 8,
-        queue_expiry_margin: Duration::from_mins(1),
-    })
-    .expect("valid TTL plan");
-    let destination = Destination::new("jobs", "high");
-    let orphan = legacy_delay_queue_name(&destination, Duration::from_secs(1));
-
-    transport.push_queue_size(Ok(0));
-    transport.push_operation_result(Err(TransportError::connection("broker refused the delete")));
-
-    let sweep = sweep_delay_queues(channel.as_ref(), &plan, &[destination], &[]).await;
-
-    assert!(sweep.deleted.is_empty());
-    assert!(
-        sweep
-            .kept
-            .iter()
-            .any(|kept| kept.name == orphan && kept.reason == SweepKeptReason::DeleteRefused),
-        "a refused delete must be reported as kept: {:?}",
-        sweep.kept
-    );
 }
 
 // ---------------------------------------------------------------------------
@@ -1833,7 +1840,7 @@ mod delay_gc_lab {
     }
 
     #[tokio::test]
-    async fn sweep_deletes_legacy_delay_orphans_on_the_real_broker() {
+    async fn sweep_retains_legacy_delay_orphans_on_the_real_broker() {
         let transport = LapinTransport;
         let connection = transport
             .connect(&lab_broker())
@@ -1865,10 +1872,11 @@ mod delay_gc_lab {
         )
         .await;
 
-        assert_eq!(
-            sweep.deleted,
-            vec![empty_orphan.clone()],
-            "the empty legacy orphan must be deleted: {sweep:?}",
+        assert!(sweep.deleted.is_empty());
+        assert!(
+            sweep.kept.iter().any(
+                |kept| kept.name == empty_orphan && kept.reason == SweepKeptReason::HasMessages
+            )
         );
         assert_eq!(sweep.absent, Vec::<String>::new());
         assert!(
@@ -1897,30 +1905,15 @@ mod delay_gc_lab {
             sweep.kept
         );
 
-        // Broker state: the survivors first — a passive declare of a
-        // missing queue is a hard NOT_FOUND that closes the channel, so the
-        // absence check runs last.
-        for survivor in [&draining_orphan, &live.name, &foreign] {
+        for survivor in [&empty_orphan, &draining_orphan, &live.name, &foreign] {
             channel
                 .verify_queue(&legacy_spec(survivor.clone(), &destination, Duration::ZERO))
                 .await
                 .unwrap_or_else(|error| panic!("queue '{survivor}' must survive: {error}"));
         }
-        assert!(
-            channel
-                .verify_queue(&legacy_spec(
-                    empty_orphan.clone(),
-                    &destination,
-                    Duration::ZERO
-                ))
-                .await
-                .is_err(),
-            "the empty orphan must be gone from the broker"
-        );
-
         cleanup_lab_queues(
             connection.as_ref(),
-            vec![draining_orphan, live.name.clone(), foreign],
+            vec![empty_orphan, draining_orphan, live.name.clone(), foreign],
         )
         .await;
         connection.close().await.expect("close lab connection");

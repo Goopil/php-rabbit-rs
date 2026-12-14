@@ -13,6 +13,8 @@ Releases `v0.0.1` and `v0.0.2` predate this changelog; their tags remain availab
 - Update `serde_json` and retired dependencies to resolve the currently
   reported Rust security advisories and yanked crate versions.
 - Update vulnerable dependencies in the benchmark and runtime-test lockfiles.
+- Keep orphaned delay queues during maintenance sweeps: a zero ready-message
+  count does not rule out pending dead-letter transfers.
 
 ### Changed
 
