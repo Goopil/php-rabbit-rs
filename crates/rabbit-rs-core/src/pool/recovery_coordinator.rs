@@ -607,7 +607,7 @@ async fn shutdown_coordinator(
 /// bucket queue whose lazy quorum TTL expiry outlasts
 /// `bucket + queue_expiry_margin` of idleness would be deleted **with the
 /// delayed job inside**. The keep-alive attempts to redeclare every live
-/// bucket queue every `queue_expiry_margin / 2`. RabbitMQ 4.2.9 experiments
+/// bucket queue every `queue_expiry_margin / 2`. `RabbitMQ` 4.2.9 experiments
 /// observed quorum queue expiry despite redeclarations, so this is not a
 /// guarantee that live buckets survive. Orphaned queues
 /// (rotated configuration, older fingerprint) are not part of the plan and
