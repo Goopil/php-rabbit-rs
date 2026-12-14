@@ -208,6 +208,44 @@ with the work before dispatch and make the consumer's side effects idempotent;
 do not use payload equality as an identity because separate jobs can contain
 identical data.
 
+For object jobs, Laravel's payload hook can also reuse a persisted UUID as
+the message ID on each new dispatch. For example, store a different UUID for
+each logical job before dispatch, restore it when rebuilding the job after a
+failure, and install this hook before any other payload hook that reads or
+changes `uuid`:
+
+```php
+use Illuminate\Queue\Queue as LaravelQueue;
+use Illuminate\Support\Str;
+
+LaravelQueue::createPayloadUsing(static function ($connection, $queue, array $payload): array {
+    $job = $payload['data']['command'] ?? null;
+    // Use the name of your queue connection, including a Horizon connection if applicable.
+    if ($connection !== 'rabbit-rs' || ! $job instanceof ProcessOrder) {
+        return [];
+    }
+
+    if (! Str::isUuid($job->messageId)) {
+        throw new InvalidArgumentException('A valid persisted message UUID is required.');
+    }
+
+    return ['uuid' => $job->messageId];
+});
+```
+
+`ProcessOrder::$messageId` here is the UUID stored with that particular job,
+not a value generated in its constructor on every retry. Its original UUID
+is visible to later hooks, Horizon, and Rabbit RS. Do not let a later payload
+hook replace `uuid`: doing so changes the published ID and can make earlier
+observers disagree with it. Invalid UUIDs must be rejected before publishing:
+otherwise the driver generates a different message ID. This hook is global to
+Laravel's queues; replace `rabbit-rs` in the example with your actual connection
+name (for example, your Horizon connection), and scope it to the intended job
+classes. It does not deduplicate deliveries or make a partial batch atomic;
+consumers still need durable idempotency, and the application must persist the
+UUID and work together before dispatch. String jobs do not expose a per-job
+object to this hook.
+
 Jobs marked `dispatchAfterCommit` are deferred to the transaction commit callback
 (chunked the same way at commit time). The immediate return value does not
 report their message IDs, and a callback failure after the database commit does

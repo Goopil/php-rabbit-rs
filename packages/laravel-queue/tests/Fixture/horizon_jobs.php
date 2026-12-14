@@ -27,3 +27,15 @@ class BulkJob implements ShouldQueue
 {
     use Queueable;
 }
+
+class StableIdentityJob implements ShouldQueue
+{
+    use Queueable;
+
+    public function __construct(public string $messageId, bool $afterCommit = false)
+    {
+        if ($afterCommit) {
+            $this->afterCommit();
+        }
+    }
+}
