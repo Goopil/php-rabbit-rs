@@ -18,7 +18,7 @@ use ext_php_rs::{
     boxed::ZBox,
     flags::ClassFlags,
     prelude::{PhpException, PhpResult, php_class, php_impl},
-    types::{ZendClassObject, ZendHashTable, Zval},
+    types::{ClassRef, ZendClassObject, ZendHashTable, Zval},
     zend::ce,
 };
 use rabbit_rs_core::consumer::{ConsumerHandle, Delivery as NativeDelivery};
@@ -375,20 +375,20 @@ impl Consumer {
     }
 }
 
-/// Extracts a [`Delivery`] reference from a value in a delivery array.
+/// Extracts a borrowed [`Delivery`] from a value in a delivery array.
 ///
 /// # Errors
 ///
 /// Returns a PHP exception when the value is not a constructed `Delivery`
-/// object.
-fn delivery_from_zval(value: &Zval) -> PhpResult<&Delivery> {
+/// object, or when its Rust value is not initialized.
+fn delivery_from_zval(value: &Zval) -> PhpResult<ClassRef<'_, Delivery>> {
     let object = value.dereference().object().ok_or_else(|| {
         rabbit_exception_message("ackBatch expects an array of Delivery objects".to_owned())
     })?;
     let class_obj: &ZendClassObject<Delivery> = object.extract().map_err(|_| {
         rabbit_exception_message("ackBatch expects an array of Delivery objects".to_owned())
     })?;
-    class_obj.obj.as_ref().ok_or_else(|| {
+    class_obj.try_borrow().map_err(|_| {
         rabbit_exception_message("ackBatch encountered an uninitialized Delivery object".to_owned())
     })
 }

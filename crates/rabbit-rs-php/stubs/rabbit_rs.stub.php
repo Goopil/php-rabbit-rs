@@ -399,9 +399,8 @@ namespace Goopil\RabbitRs {
         /**
          * Flushes the publish buffer, sending all buffered messages to the broker.
          *
-         * Outstanding pipelined drains are quiesced first (bounded by the fixed
-         * teardown budget) so their re-buffered publications are visible to this
-         * drain. The flush itself keeps full-deadline semantics: every buffered
+         * Outstanding pipelined drains are quiesced first so their re-buffered
+         * publications are visible to this drain. Every buffered
          * publication is confirmed — or its failure raised — when `flush`
          * returns.
          *

@@ -38,6 +38,16 @@ stub!(__zend_malloc);
 stub!(_emalloc);
 stub!(_efree);
 stub!(_femalloc);
+// ext-php-rs 0.17 borrow-checked payload and exception paths (#824, #863).
+stub!(gc_trace);
+stub!(zend_add_attribute);
+stub!(zend_declare_typed_property);
+stub!(zend_fetch_debug_backtrace);
+stub!(zend_get_executed_filename);
+stub!(zend_get_executed_lineno);
+stub!(zend_get_gc_buffer_create);
+stub!(zend_get_gc_buffer_grow);
+stub!(zend_hash_internal_pointer_end_ex);
 stub!(zend_is_callable);
 stub!(_call_user_function_impl);
 stub!(zend_throw_exception_ex);
