@@ -18,10 +18,9 @@ Rabbit RS targets at-least-once delivery for the confirmed delivery path: silent
 failed-job storage cannot be confirmed; broker redelivery limits and
 dead-letter configuration still determine their ultimate retention. See the
 [Laravel failed-job guidance](../packages/laravel-queue/docs/reference.md#failed-job-persistence).
-A late publication drain failure after a consumer wait can leave retriable messages in
-the buffer without rearming its timer; some failed batches also report only the
-first message ID. These issues are not fixed by the `safe` setting. Delayed
-publications have no established end-to-end at-least-once guarantee: a confirm
+Asynchronous publication errors are stored in a bounded queue, and errors
+at native pool destruction may not be observable after the object is gone.
+Delayed publications have no established end-to-end at-least-once guarantee: a confirm
 does not prove later routing or dead-letter transfer. Classic-queue retries
 have separate limits described below. See the
 [broker evidence](audit/2026-11-25-real-broker-evidence.md) for the tested
@@ -512,14 +511,16 @@ rabbitmq-plugins list | grep delay
 # Should show: rabbitmq_delayed_message_exchange
 ```
 
-The driver guards this for you. With a `management_url` configured, the
+The Laravel driver checks this. With a `management_url` configured, the
 guard probes the management API; without one it probes the broker natively
 through the `rabbit_rs` extension (a throwaway delayed-exchange declare that
 only succeeds with the plugin installed). Either way, `plugin`
-mode throws `DelayPluginMissingException` on the first delayed publish when
-the probe proves the plugin absent, and `auto` mode degrades to the
-`ttl` bucket queues at connection compile time — deferred jobs are never
-published into the main queue or silently lost. See the Laravel package's
+mode throws `DelayPluginMissingException` on a delayed publish when the probe
+proves the plugin absent. Laravel's `auto` mode selects `ttl` buckets at
+connection compile time if the probe is negative or inconclusive. Neither
+strategy guarantees eventual delayed delivery after a successful publisher
+confirmation. The raw native extension resolves `auto` directly to plugin
+mode and does not perform Laravel's fallback. See the Laravel package's
 [Management API usage](../packages/laravel-queue/docs/management-api.md) for
 the per-feature path matrix.
 

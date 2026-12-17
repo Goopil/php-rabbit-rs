@@ -68,10 +68,12 @@ ProcessOrder::dispatch($order)->onQueue('orders.high');
 ProcessOrder::dispatch($order)->delay(now()->addMinutes(5));
 ```
 
-Delayed jobs use the configured delay mode: `auto` is an alias for `plugin`,
-which uses the `rabbitmq_delayed_message_exchange` plugin and does not fall
-back to TTL queues. A configured probe can report that the plugin is absent;
-`ttl` explicitly selects bucketed TTL queues. See [Topology — Delay routing](#delay-routing).
+Delayed jobs use the configured delay mode. In Laravel, `auto` probes for the
+`rabbitmq_delayed_message_exchange` plugin and uses TTL buckets if the plugin
+is absent or cannot be verified. Explicit `ttl` selects those buckets directly.
+The raw native extension resolves `auto` to the plugin without this Laravel
+probe. A publisher confirmation does not guarantee eventual delayed delivery;
+see [Topology — Delay routing](#delay-routing).
 
 #### Dispatch in bulk
 
