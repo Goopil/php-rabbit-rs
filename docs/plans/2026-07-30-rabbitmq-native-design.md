@@ -148,7 +148,7 @@ After an outage, an ACK carrying an old generation is rejected by the extension.
 
 ## Delays
 
-The delay driver is `auto` by default, a documented alias for `plugin`: delayed publications route through the rabbitmq_delayed_message_exchange. There is no automatic TTL fallback — a delayed publication the configured strategy cannot route fails terminally. The explicit `ttl` mode remains available: it uses bounded, configurable buckets.
+The native delay driver is `auto` by default, an alias for `plugin`: it does not automatically fall back to TTL buckets. Laravel resolves its own `auto` mode at connection compilation: it uses the plugin when a broker probe confirms availability and otherwise selects TTL buckets. Explicit `ttl` mode uses configurable buckets. A publisher confirmation does not guarantee eventual delayed delivery through either strategy; see the [broker evidence](../audit/2026-11-25-real-broker-evidence.md).
 
 Delay queues are declared lazily, durable when needed, and given a queue expiry to avoid unbounded topology growth. Delays are rounded up to the bucket so a job is never delivered before its due time.
 

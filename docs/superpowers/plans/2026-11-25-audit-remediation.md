@@ -117,6 +117,13 @@ durable delayed transfer; this task remains open.
 
 ## Task 5: Plugin routing and effective delay contract
 
+**Documentation progress, 2026-12-17:** The native `auto` mode selects the
+plugin directly, while Laravel resolves `auto` during connection compilation
+using its broker probe and selects TTL buckets when the plugin is absent or
+unverifiable. The reference and design documentation now distinguish those
+paths and no longer claim that fallback prevents silent loss. This correction
+does not change runtime behavior or close the delayed-delivery investigation.
+
 **Files:** Inspect `crates/rabbit-rs-core/src/publisher/delay.rs`, `src/topology/plan.rs`, Laravel connection compiler and delay guard; modify the necessary paths; update `docs/reference.md`, `packages/laravel-queue/docs/reference.md`, and `packages/laravel-queue/docs/recipes.md`.
 
 **Interfaces:** Never represent a publisher confirm with `mandatory=false` as proof of future routing. If future delivery cannot be assured for plugin mode, fail closed where required or expose and prominently document the reduced guarantee and operational prerequisites. A one-time binding probe cannot prove a binding will remain present until expiry.
