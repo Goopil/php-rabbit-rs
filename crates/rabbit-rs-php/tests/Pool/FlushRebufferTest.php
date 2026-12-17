@@ -8,22 +8,26 @@ describe('flush re-buffering', function () {
     // disabled for the scenario, like the backpressure ceiling test).
     $noTimer = ['buffer_flush_interval_ms' => 3_600_000];
 
-    it('re-buffers and retries a publication whose batch flush failed', function () use ($noTimer) {
+    it('re-buffers and retries a publication rejected by admission backpressure', function () use ($noTimer) {
         $pool = testingPool(defaultConfig(), $noTimer + [
-            'publication_outcomes' => ['transport_error', 'ack'],
+            'publisher_capacity' => 1,
+            'publication_outcomes' => ['pending', 'ack'],
         ]);
 
         try {
+            $pool->publish(pubMessage('occupier', timeoutMs: 1000));
             $pool->publish(pubMessage('flush-retry'));
             $pool->flush();
             expect(false)->toBeTrue('failed flush must throw');
-        } catch (\Goopil\RabbitRs\ConnectionException $e) {
-            expect($e->getMessage())->toContain('transport failed');
+        } catch (\Goopil\RabbitRs\BackpressureException $e) {
+            expect($e->getMessage())->toContain('capacity');
+            expect($e->getMessage())->toContain('flush-retry');
         }
 
-        // The unconfirmed message must be re-buffered: the next flush
-        // republishes it. The duplicate is permitted and identifiable
-        // through its message_id (at-least-once contract).
+        $errors = array_column($pool->drainErrors(), 'message_id');
+        expect($errors)->toContain('occupier')
+            ->and($errors)->not->toContain('flush-retry');
+        // The unadmitted message is retained and sent by the next flush.
         $pool->flush();
         expect($pool->stats()['publishes_total'])->toBe(2);
 
@@ -54,30 +58,34 @@ describe('flush re-buffering', function () {
 
     it('retries re-buffered messages before newer buffered messages', function () use ($noTimer) {
         $pool = testingPool(defaultConfig(), $noTimer + [
-            'publication_outcomes' => ['transport_error', 'returned', 'ack'],
+            'publisher_capacity' => 1,
+            'publication_outcomes' => ['pending', 'returned', 'ack'],
         ]);
 
         try {
+            $pool->publish(pubMessage('occupier', timeoutMs: 1000));
             $pool->publish(pubMessage('older'));
             $pool->flush();
             expect(false)->toBeTrue('failed flush must throw');
-        } catch (\Goopil\RabbitRs\ConnectionException) {
-            // Expected: flush must throw while the transport error persists.
+        } catch (\Goopil\RabbitRs\BackpressureException) {
+            // Expected: the older publication was not admitted.
         }
+        $pool->drainErrors();
 
         try {
             $pool->publish(pubMessage('newer'));
             $pool->flush();
-            expect(false)->toBeTrue('retried older message must fail again');
-        } catch (\Goopil\RabbitRs\Exception $e) {
-            // The re-buffered message is retried first, so it consumes the
-            // 'returned' confirmation before the newer message is published.
-            expect($e->getMessage())->toContain('older');
+            expect(false)->toBeTrue('newer message must encounter backpressure');
+        } catch (\Goopil\RabbitRs\BackpressureException) {
+            $errors = $pool->drainErrors();
+            expect($errors)->toContainEqual([
+                'kind' => 'Returned',
+                'message_id' => 'older',
+                'message' => 'message older was returned as unroutable (AMQP 312)',
+            ]);
         }
 
-        expect($pool->stats()['publishes_total'])->toBe(3);
-
-        // The returned message is not re-buffered again: no infinite loop.
+        // The returned message is terminal; the newer one remains eligible.
         $pool->flush();
         expect($pool->stats()['publishes_total'])->toBe(3);
 

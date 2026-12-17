@@ -109,6 +109,52 @@ enum PoolLifecycle {
 
 type Initializers = StdMutex<HashMap<String, Arc<AsyncMutex<()>>>>;
 
+/// Per-input outcomes retained for the native publish buffer.
+///
+/// A missing entry was not accepted; in blind mode a confirmed outcome means
+/// hand-off to the pump, not a broker confirmation. `first_error` preserves
+/// the public batch API's existing error selection.
+#[doc(hidden)]
+pub struct BatchPublishReport {
+    /// Outcomes in input order, with `None` for unaccepted publications.
+    pub outcomes: Vec<Option<Result<PublishOutcome, ClientError>>>,
+    /// Whether the corresponding request was not admitted and may be retried.
+    pub retryable: Vec<bool>,
+    /// The error selected by the batch API, if any.
+    pub first_error: Option<ClientError>,
+}
+
+fn first_batch_error(
+    outcomes: &[Option<Result<PublishOutcome, ClientError>>],
+    mut error: Option<ClientError>,
+) -> Option<ClientError> {
+    for outcome in outcomes {
+        match outcome {
+            Some(Ok(_)) => {}
+            Some(Err(e)) => {
+                error.get_or_insert_with(|| e.clone());
+            }
+            None => {
+                error.get_or_insert(ClientError::publish(&PublishError::new(
+                    PublishErrorKind::Backpressure,
+                    "publication was not accepted by the actor",
+                )));
+            }
+        }
+    }
+    error
+}
+
+fn group_batch_requests(
+    requests: Vec<(Arc<str>, PublishRequest)>,
+) -> HashMap<Arc<str>, Vec<(usize, PublishRequest)>> {
+    let mut by_broker: HashMap<Arc<str>, Vec<(usize, PublishRequest)>> = HashMap::new();
+    for (index, (broker, request)) in requests.into_iter().enumerate() {
+        by_broker.entry(broker).or_default().push((index, request));
+    }
+    by_broker
+}
+
 /// A process-local, lazily connected pool shared by the PHP boundary.
 pub struct ClientPool {
     config: Arc<ValidatedConfig>,
@@ -187,7 +233,10 @@ impl ClientPool {
     /// In [`SafetyMode::Safe`] and [`SafetyMode::Unsafe`] modes the batch
     /// awaits every outcome before returning; outcomes are returned in the
     /// original input order regardless of how requests are grouped by broker
-    /// internally.
+    /// internally. An individual deadline may expire before the batch returns
+    /// while other accepted publications are still awaiting their outcomes.
+    /// Publisher acquisition is sequential across brokers, so waiting for one
+    /// broker can also exhaust another broker's deadline before admission.
     ///
     /// In [`SafetyMode::Blind`] mode the batch returns as soon as every
     /// request has been handed off to the bounded publish pump (backpressure
@@ -208,27 +257,66 @@ impl ClientPool {
         &self,
         requests: Vec<(Arc<str>, PublishRequest)>,
     ) -> Result<Vec<PublishOutcome>, ClientError> {
+        let report = self.publish_batch_report(requests).await?;
+        if let Some(error) = report.first_error {
+            return Err(error);
+        }
+        Ok(report
+            .outcomes
+            .into_iter()
+            .filter_map(|outcome| outcome.and_then(Result::ok))
+            .collect())
+    }
+
+    /// Publishes a batch while retaining per-input outcomes for buffer recovery.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the pool is already closed before batch admission.
+    #[doc(hidden)]
+    pub async fn publish_batch_report(
+        &self,
+        requests: Vec<(Arc<str>, PublishRequest)>,
+    ) -> Result<BatchPublishReport, ClientError> {
         self.ensure_open()?;
         let total = requests.len();
         let blind = matches!(self.publisher_config.safety, SafetyMode::Blind);
-        let mut by_broker: HashMap<Arc<str>, Vec<(usize, PublishRequest)>> = HashMap::new();
-        for (i, (broker, request)) in requests.into_iter().enumerate() {
-            by_broker.entry(broker).or_default().push((i, request));
-        }
+        let by_broker = group_batch_requests(requests);
 
         let mut outcomes: Vec<Option<Result<PublishOutcome, ClientError>>> = vec![None; total];
+        let mut retryable = vec![true; total];
         let mut waiters: Vec<(usize, PublishWaiter)> = Vec::new();
         let mut terminal_error = None;
 
-        for (broker, msgs) in by_broker {
-            let publisher = match self.publisher(&broker).await {
+        for (broker, mut msgs) in by_broker {
+            let Some(acquired) = self
+                .acquire_batch_publisher(
+                    &broker,
+                    &mut msgs,
+                    &mut outcomes,
+                    &mut retryable,
+                    &mut terminal_error,
+                )
+                .await
+            else {
+                continue;
+            };
+            let publisher = match acquired {
                 Ok(publisher) => publisher,
                 Err(error) => {
                     if blind {
                         // Same contract as a closed pump: fail the batch
                         // immediately, leaving the un-enqueued requests with
                         // the caller (Task 1 contract).
-                        return Err(error);
+                        for (original_index, _) in msgs {
+                            outcomes[original_index] = Some(Err(error.clone()));
+                            retryable[original_index] = error.retryable_before_admission;
+                        }
+                        return Ok(BatchPublishReport {
+                            outcomes,
+                            retryable,
+                            first_error: Some(error),
+                        });
                     }
                     // Publications already accepted by earlier brokers'
                     // actors must still be resolved (issue #83): record a
@@ -237,6 +325,7 @@ impl ClientPool {
                     terminal_error.get_or_insert_with(|| error.clone());
                     for (original_index, _request) in msgs {
                         outcomes[original_index] = Some(Err(error.clone()));
+                        retryable[original_index] = error.retryable_before_admission;
                     }
                     continue;
                 }
@@ -248,24 +337,41 @@ impl ClientPool {
                         .publish_blind(request)
                         .await
                         .map(|_| PublishOutcome::Confirmed { message_id })
-                        .map_err(|error| ClientError::publish(&error))
+                        .map_err(|error| {
+                            retryable[original_index] =
+                                error.kind() == PublishErrorKind::Backpressure;
+                            ClientError::publish(&error)
+                        })
                 } else {
                     match publisher.try_publish(request) {
                         Ok(waiter) => {
+                            retryable[original_index] = false;
                             waiters.push((original_index, waiter));
                             continue;
                         }
-                        Err(error) => Err(ClientError::publish(&error)),
+                        Err(error) => {
+                            retryable[original_index] =
+                                error.kind() == PublishErrorKind::Backpressure;
+                            Err(ClientError::publish(&error))
+                        }
                     }
                 };
                 match result {
-                    Ok(outcome) => outcomes[original_index] = Some(Ok(outcome)),
+                    Ok(outcome) => {
+                        retryable[original_index] = false;
+                        outcomes[original_index] = Some(Ok(outcome));
+                    }
                     Err(client_err) if blind => {
                         // Only a closed pump can fail a blind hand-off. Fail
                         // the batch immediately: un-enqueued requests stay
                         // with the caller, which re-buffers a conservative
                         // superset (Task 1 contract).
-                        return Err(client_err);
+                        outcomes[original_index] = Some(Err(client_err.clone()));
+                        return Ok(BatchPublishReport {
+                            outcomes,
+                            retryable,
+                            first_error: Some(client_err),
+                        });
                     }
                     Err(client_err) => {
                         terminal_error.get_or_insert_with(|| client_err.clone());
@@ -276,36 +382,62 @@ impl ClientPool {
         }
 
         if !blind {
-            let results = PublishWaiter::wait_all(waiters).await;
-            for (index, result) in results {
-                match result {
-                    Ok(outcome) => outcomes[index] = Some(Ok(outcome)),
-                    Err(error) => {
-                        let client_err = ClientError::publish(&error);
-                        terminal_error.get_or_insert_with(|| client_err.clone());
-                        outcomes[index] = Some(Err(client_err));
-                    }
+            Self::resolve_batch_waiters(waiters, &mut outcomes, &mut terminal_error).await;
+        }
+
+        Ok(BatchPublishReport {
+            first_error: first_batch_error(&outcomes, terminal_error),
+            outcomes,
+            retryable,
+        })
+    }
+
+    async fn resolve_batch_waiters(
+        waiters: Vec<(usize, PublishWaiter)>,
+        outcomes: &mut [Option<Result<PublishOutcome, ClientError>>],
+        terminal_error: &mut Option<ClientError>,
+    ) {
+        for (index, result) in PublishWaiter::wait_all(waiters).await {
+            match result {
+                Ok(outcome) => outcomes[index] = Some(Ok(outcome)),
+                Err(error) => {
+                    let client_err = ClientError::publish(&error);
+                    terminal_error.get_or_insert_with(|| client_err.clone());
+                    outcomes[index] = Some(Err(client_err));
                 }
             }
         }
+    }
 
-        let mut results = Vec::with_capacity(total);
-        for outcome in outcomes {
-            match outcome {
-                Some(Ok(o)) => results.push(o),
-                Some(Err(e)) => {
-                    terminal_error.get_or_insert(e);
+    async fn acquire_batch_publisher(
+        &self,
+        broker: &str,
+        msgs: &mut Vec<(usize, PublishRequest)>,
+        outcomes: &mut [Option<Result<PublishOutcome, ClientError>>],
+        retryable: &mut [bool],
+        terminal_error: &mut Option<ClientError>,
+    ) -> Option<Result<PublisherHandle, ClientError>> {
+        loop {
+            let now = tokio::time::Instant::now();
+            msgs.retain(|(index, request)| {
+                if request.deadline > now {
+                    true
+                } else {
+                    let error = ClientError::publish(&PublishError::new(
+                        PublishErrorKind::Timeout,
+                        "publish deadline expired before publisher acquisition",
+                    ));
+                    terminal_error.get_or_insert_with(|| error.clone());
+                    outcomes[*index] = Some(Err(error));
+                    retryable[*index] = false;
+                    false
                 }
-                None => {
-                    terminal_error.get_or_insert(ClientError::publish(&PublishError::new(
-                        PublishErrorKind::Backpressure,
-                        "publication was not accepted by the actor",
-                    )));
-                }
+            });
+            let deadline = msgs.iter().map(|(_, request)| request.deadline).min()?;
+            if let Ok(result) = tokio::time::timeout_at(deadline, self.publisher(broker)).await {
+                return Some(result);
             }
         }
-
-        terminal_error.map_or(Ok(results), Err)
     }
 
     /// Flush barrier for blind-mode publishing: resolves once every request
@@ -1080,14 +1212,12 @@ impl ClientPool {
         // budget: a publication that cannot even reach an actor must fail at
         // the same timeout the confirmed wait would (bounded, loud — issue
         // #196). Re-buffering callers retry with the same request.
-        match tokio::time::timeout(confirm_timeout, acquisition).await {
-            Ok(result) => result,
-            Err(_) => Err(ClientError::new(
-                ClientErrorKind::Publish,
-                format!(
-                    "broker '{broker}': publisher acquisition timed out after {confirm_timeout:?} (confirm timeout)"
-                ),
-            )),
+        if let Ok(result) = tokio::time::timeout(confirm_timeout, acquisition).await {
+            result
+        } else {
+            Err(ClientError::retryable_acquisition(format!(
+                "broker '{broker}': publisher acquisition timed out after {confirm_timeout:?} (confirm timeout)"
+            )))
         }
     }
 
@@ -1218,6 +1348,7 @@ pub enum ClientErrorKind {
 pub struct ClientError {
     kind: ClientErrorKind,
     message: String,
+    retryable_before_admission: bool,
 }
 
 impl ClientError {
@@ -1230,11 +1361,18 @@ impl ClientError {
         Self {
             kind,
             message: message.into(),
+            retryable_before_admission: false,
         }
     }
 
     fn closed() -> Self {
         Self::new(ClientErrorKind::Closed, "native client pool is closed")
+    }
+
+    fn retryable_acquisition(message: impl Into<String>) -> Self {
+        let mut error = Self::new(ClientErrorKind::Publish, message);
+        error.retryable_before_admission = true;
+        error
     }
 
     fn publish(error: &PublishError) -> Self {

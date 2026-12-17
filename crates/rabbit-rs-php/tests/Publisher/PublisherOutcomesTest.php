@@ -45,7 +45,12 @@ it('maps publisher confirmations and transport failures to the PHP contract', fu
             expect(false)->toBeTrue("{$outcome} must fail");
         } catch (\Goopil\RabbitRs\Exception $e) {
             expect($e)->toBeInstanceOf($exceptionClass);
-            expect($e->getMessage())->toContain($messageFragment);
+            if ($outcome === 'pending') {
+                expect($e->getMessage())->toContain($messageId)
+                    ->and($e->getMessage())->toMatch('/(?:timed out|deadline expired)/');
+            } else {
+                expect($e->getMessage())->toContain($messageFragment);
+            }
             if ($codeFragment !== null) {
                 expect($e->getMessage())->toContain($codeFragment);
             }

@@ -58,6 +58,8 @@ impl PidProvider for FixedPid {
 /// One buffered publication as the conversion layer would hand it over.
 fn publish(index: usize) -> NativePublish {
     NativePublish {
+        retry_after: None,
+        retry_token: None,
         broker: "bench".into(),
         request: PublishRequest::new(
             Destination::new("jobs", "orders"),

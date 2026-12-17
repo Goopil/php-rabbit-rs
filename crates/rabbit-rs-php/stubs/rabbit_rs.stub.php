@@ -480,6 +480,7 @@ namespace Goopil\RabbitRs {
          *   correlation_id?: string, delay_ms?: int, timeout_ms?: int,
          *   headers?: array<string, bool|int|float|string|null>} $message
          *
+         * Message IDs must be nonempty, at most 255 UTF-8 bytes, and contain no NUL.
          * Payload and all headers are limited to 1 MiB and 64 KiB per call
          * respectively. Headers are flat, contain at most 128 entries, and
          * `timeout_ms` is between 1 and 86,400,000.
@@ -509,6 +510,7 @@ namespace Goopil\RabbitRs {
          * @return list<string>
          *
          * A batch contains at most 256 messages and 1 MiB of cumulative payload.
+         * Each message ID must be nonempty, at most 255 UTF-8 bytes, and contain no NUL.
          * Header count and size limits are cumulative across the complete call.
          *
          * Partial success: the batch is submitted as one boundary crossing and

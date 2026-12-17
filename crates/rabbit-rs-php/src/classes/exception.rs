@@ -87,7 +87,17 @@ pub(crate) fn connection_exception<T>(message: &str) -> PhpResult<T> {
 }
 
 pub(crate) fn client_exception<T>(error: &ClientError) -> PhpResult<T> {
-    let message = error.to_string();
+    client_exception_with_message(error, error.to_string())
+}
+
+pub(crate) fn client_exception_for_message<T>(
+    error: &ClientError,
+    message_id: &str,
+) -> PhpResult<T> {
+    client_exception_with_message(error, format!("message {message_id}: {error}"))
+}
+
+fn client_exception_with_message<T>(error: &ClientError, message: String) -> PhpResult<T> {
     match error.kind() {
         ClientErrorKind::Backpressure => {
             Err(PhpException::from_class::<BackpressureException>(message))

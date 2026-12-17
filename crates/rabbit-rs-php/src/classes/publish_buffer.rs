@@ -34,7 +34,8 @@ use rabbit_rs_core::pool::ConnectionHandle;
 use rabbit_rs_core::publisher::{PublishOutcome, PublishRequest};
 
 use crate::classes::exception::{
-    backpressure_exception, client_exception, rabbit_exception, rabbit_exception_message,
+    backpressure_exception, client_exception, client_exception_for_message, rabbit_exception,
+    rabbit_exception_message,
 };
 use crate::conversion::NativePublish;
 
@@ -61,6 +62,10 @@ const MAX_CONCURRENT_DRAINS: usize = 8;
 /// oldest record is evicted and counted in `dropped_error_records_total`
 /// (surfaced by `stats()` and `droppedErrorRecordsTotal()`).
 const MAX_PENDING_ERRORS: usize = 4096;
+/// Upper bound on error text retained per record.
+const MAX_ERROR_BYTES: usize = 1024;
+/// Minimum delay between autonomous retries after a failed drain.
+const FAILED_DRAIN_RETRY_INTERVAL: Duration = Duration::from_millis(100);
 
 /// One non-confirmed publish outcome awaiting PHP surfacing.
 ///
@@ -72,6 +77,11 @@ pub struct PendingPublishError {
     pub(crate) message_id: String,
     pub(crate) kind: String,
     pub(crate) message: String,
+}
+
+struct PendingErrorEntry {
+    error: PendingPublishError,
+    retry_token: Option<Arc<()>>,
 }
 
 /// Buffered publications and their cumulative payload bytes.
@@ -93,6 +103,8 @@ struct TimerState {
     handles: Vec<JoinHandle<()>>,
     // Timed-out quiesce can restore a handle without restoring its ownership.
     owner: Option<tokio::task::Id>,
+    deadline: Option<tokio::time::Instant>,
+    retry: bool,
 }
 
 /// Shared publish buffer with batched flush semantics.
@@ -106,7 +118,7 @@ pub struct PublishBuffer {
     /// unconfirmed leftovers at teardown (audit F-18).
     dropped_publications: AtomicU64,
     /// Non-confirmed publish outcomes awaiting PHP surfacing (bounded).
-    pending_errors: std::sync::Mutex<VecDeque<PendingPublishError>>,
+    pending_errors: std::sync::Mutex<VecDeque<PendingErrorEntry>>,
     /// Pending error records evicted by the bounded queue before PHP could
     /// observe them.
     dropped_error_records: AtomicU64,
@@ -215,15 +227,45 @@ impl PublishBuffer {
     /// is evicted and counted, so a drain storm can never grow memory
     /// unbounded and the loss remains observable via the pool's counter.
     fn record_error(&self, error: PendingPublishError) {
+        self.record_error_impl(error, None);
+    }
+
+    /// The same failed publication can be retried repeatedly without a PHP
+    /// call. Keep one copy of an identical pending error until it is drained.
+    fn record_retry_error(&self, error: PendingPublishError, retry_token: Arc<()>) {
+        self.record_error_impl(error, Some(retry_token));
+    }
+
+    fn record_error_impl(&self, mut error: PendingPublishError, retry_token: Option<Arc<()>>) {
+        if error.message.len() > MAX_ERROR_BYTES {
+            let mut end = MAX_ERROR_BYTES - 3;
+            while !error.message.is_char_boundary(end) {
+                end -= 1;
+            }
+            error.message.truncate(end);
+            error.message.push_str("...");
+        }
         let mut pending = self
             .pending_errors
             .lock()
             .expect("pending publish errors mutex poisoned");
+        if let Some(token) = &retry_token
+            && pending.iter().any(|existing| {
+                existing
+                    .retry_token
+                    .as_ref()
+                    .is_some_and(|existing_token| Arc::ptr_eq(existing_token, token))
+                    && existing.error.kind == error.kind
+                    && existing.error.message == error.message
+            })
+        {
+            return;
+        }
         if pending.len() >= MAX_PENDING_ERRORS {
             pending.pop_front();
             self.dropped_error_records.fetch_add(1, Ordering::Relaxed);
         }
-        pending.push_back(error);
+        pending.push_back(PendingErrorEntry { error, retry_token });
     }
 
     /// Removes only the oldest error, leaving the rest available to callers.
@@ -232,6 +274,7 @@ impl PublishBuffer {
             .lock()
             .expect("pending publish errors mutex poisoned")
             .pop_front()
+            .map(|entry| entry.error)
     }
 
     /// Drains and returns every pending publish error record.
@@ -244,6 +287,7 @@ impl PublishBuffer {
             .lock()
             .expect("pending publish errors mutex poisoned")
             .drain(..)
+            .map(|entry| entry.error)
             .collect()
     }
 
@@ -276,7 +320,10 @@ impl PublishBuffer {
         let was_empty;
         {
             let mut buffered = self.buffer.lock().expect("publish buffer mutex poisoned");
-            was_empty = buffered.publishes.is_empty();
+            was_empty = buffered
+                .publishes
+                .iter()
+                .all(|item| item.retry_after.is_some());
             buffered.publishes.push(publish);
             buffered.bytes += payload_bytes;
         }
@@ -298,7 +345,16 @@ impl PublishBuffer {
     ///
     /// Panics if the guarded internal mutex was poisoned by a panicked drain.
     pub fn should_flush(&self) -> bool {
-        self.buffered_len() >= self.flush_threshold
+        let now = tokio::time::Instant::now();
+        let ready = self
+            .buffer
+            .lock()
+            .expect("publish buffer mutex poisoned")
+            .publishes
+            .iter()
+            .filter(|publish| publish.retry_after.is_none_or(|retry| retry <= now))
+            .count();
+        ready >= self.flush_threshold
             || self
                 .last_flush
                 .lock()
@@ -343,6 +399,28 @@ impl PublishBuffer {
         std::mem::take(&mut buffered.publishes)
     }
 
+    /// Take ready publications without bypassing the retry backoff of others.
+    fn take_ready(&self) -> Vec<NativePublish> {
+        let mut buffered = self.buffer.lock().expect("publish buffer mutex poisoned");
+        let now = tokio::time::Instant::now();
+        let (ready, waiting): (Vec<_>, Vec<_>) = std::mem::take(&mut buffered.publishes)
+            .into_iter()
+            .partition(|publish| publish.retry_after.is_none_or(|retry| retry <= now));
+        buffered.bytes = Self::payload_bytes(&waiting);
+        buffered.publishes = waiting;
+        ready
+    }
+
+    #[cfg(test)]
+    pub(super) fn set_retry_times_for_test(&self, retry_after: Option<tokio::time::Instant>) {
+        let mut buffered = self.buffer.lock().expect("publish buffer mutex poisoned");
+        for publish in &mut buffered.publishes {
+            if publish.retry_after.is_some() {
+                publish.retry_after = retry_after;
+            }
+        }
+    }
+
     /// Re-buffers publications whose flush failed, keeping the byte counter
     /// in sync, or counts them as dropped after teardown or pool closure.
     /// Publications whose deadline already expired are dropped
@@ -351,31 +429,62 @@ impl PublishBuffer {
     /// Re-buffered publications may exceed the buffer ceiling: they were
     /// already accepted (a `message_id` was returned) and are never dropped
     /// while they can still be delivered.
-    fn rebuffer_or_drop(&self, publishes: Vec<NativePublish>) {
-        let mut buffered = self.buffer.lock().expect("publish buffer mutex poisoned");
-        if self.tearing_down.load(Ordering::Acquire) || self.client.is_closed() {
-            self.dropped_publications.fetch_add(
-                u64::try_from(publishes.len()).unwrap_or(u64::MAX),
-                Ordering::Relaxed,
-            );
-            return;
+    fn rebuffer_or_drop(&self, publishes: Vec<NativePublish>) -> bool {
+        let (rebuffered, discarded, closed) = {
+            let mut buffered = self.buffer.lock().expect("publish buffer mutex poisoned");
+            let closed = self.tearing_down.load(Ordering::Acquire) || self.client.is_closed();
+            let now = tokio::time::Instant::now();
+            let (retriable, discarded): (Vec<_>, Vec<_>) = publishes
+                .into_iter()
+                .partition(|publish| !closed && publish.request.deadline > now);
+            let rebuffered = !retriable.is_empty();
+            buffered.bytes += Self::payload_bytes(&retriable);
+            buffered.publishes.extend(retriable);
+            (rebuffered, discarded, closed)
+        };
+        self.dropped_publications.fetch_add(
+            u64::try_from(discarded.len()).unwrap_or(u64::MAX),
+            Ordering::Relaxed,
+        );
+        for publish in discarded {
+            self.record_error(PendingPublishError {
+                message_id: publish.request.properties.message_id.as_ref().to_owned(),
+                kind: if closed { "Closed" } else { "Publish" }.to_owned(),
+                message: if closed {
+                    "publication abandoned because the pool is closing"
+                } else {
+                    "publication deadline expired while awaiting retry"
+                }
+                .to_owned(),
+            });
         }
-        let now = tokio::time::Instant::now();
-        let total = publishes.len();
-        let retriable: Vec<NativePublish> = publishes
-            .into_iter()
-            .filter(|publish| publish.request.deadline > now)
-            .collect();
-        let expired = total - retriable.len();
-        if expired > 0 {
-            self.dropped_publications.fetch_add(
-                u64::try_from(expired).unwrap_or(u64::MAX),
-                Ordering::Relaxed,
-            );
+        rebuffered
+    }
+
+    /// Account for deadlines while retries are parked, even if every drain
+    /// slot remains occupied and no PHP operation occurs.
+    fn expire_buffered(&self) {
+        let expired = {
+            let mut buffered = self.buffer.lock().expect("publish buffer mutex poisoned");
+            let now = tokio::time::Instant::now();
+            let (live, expired): (Vec<_>, Vec<_>) = std::mem::take(&mut buffered.publishes)
+                .into_iter()
+                .partition(|publish| publish.request.deadline > now);
+            buffered.bytes = Self::payload_bytes(&live);
+            buffered.publishes = live;
+            expired
+        };
+        self.dropped_publications.fetch_add(
+            u64::try_from(expired.len()).unwrap_or(u64::MAX),
+            Ordering::Relaxed,
+        );
+        for publish in expired {
+            self.record_error(PendingPublishError {
+                message_id: publish.request.properties.message_id.as_ref().to_owned(),
+                kind: "Publish".to_owned(),
+                message: "publication deadline expired while awaiting retry".to_owned(),
+            });
         }
-        let bytes = Self::payload_bytes(&retriable);
-        buffered.publishes.extend(retriable);
-        buffered.bytes += bytes;
     }
 
     /// Waits for every spawned drain to complete.
@@ -407,6 +516,8 @@ impl PublishBuffer {
                         .lock()
                         .expect("timer handles mutex poisoned");
                     timers.owner = None;
+                    timers.deadline = None;
+                    timers.retry = false;
                     std::mem::take(&mut timers.handles)
                 };
                 for timer in &timers {
@@ -474,7 +585,11 @@ impl PublishBuffer {
 
     /// Sends one batch through the client synchronously, re-buffering on
     /// failure. Kept for the explicit full-deadline flush paths.
-    fn flush_batch(&self, publishes: Vec<NativePublish>, record_all: bool) -> PhpResult<()> {
+    fn flush_batch(
+        self: &Arc<Self>,
+        publishes: Vec<NativePublish>,
+        record_all: bool,
+    ) -> PhpResult<()> {
         if publishes.is_empty() {
             return Ok(());
         }
@@ -482,30 +597,35 @@ impl PublishBuffer {
         // Keep the original requests so a failed flush can re-buffer them.
         let requests = Self::drain_requests(&publishes);
 
-        match self
+        let report = self
             .handle
             .runtime()
-            .block_on(self.client.publish_batch(requests))
-        {
-            Ok(outcomes) => {
-                // Every outcome is inspected before anything is raised so a
-                // failure never short-circuits the buffer decisions. With the
-                // current `publish_batch` contract this arm only ever sees
-                // `Confirmed` and `Returned` outcomes: per-message failures
-                // such as backpressure or timeout are folded into the
-                // batch-level `Err` below, which re-buffers every request.
-                let mut first_error = None;
-                for outcome in outcomes {
-                    let PublishOutcome::Returned { message_id, reply } = outcome else {
-                        continue;
-                    };
-                    // `Returned` is the only non-confirmed outcome here. An
-                    // unroutable message is definitive: re-buffering it would
-                    // loop forever. The first failure is raised when the
-                    // flush returns; every surplus outcome is recorded in the
-                    // pending-error queue so it surfaces at the next
-                    // operation — exactly like the pipelined drains record
-                    // their returned outcomes — instead of being discarded.
+            .block_on(self.client.publish_batch_report(requests));
+        let (outcomes, retryable, first_error) = match report {
+            Ok(report) => (report.outcomes, report.retryable, report.first_error),
+            Err(error) => (
+                vec![None; publishes.len()],
+                vec![false; publishes.len()],
+                Some(error),
+            ),
+        };
+        let immediate_index = if record_all {
+            None
+        } else {
+            first_error.as_ref().and_then(|first| {
+                outcomes
+                    .iter()
+                    .position(|outcome| matches!(outcome, Some(Err(error)) if error == first))
+                    .or_else(|| outcomes.iter().position(Option::is_none))
+            })
+        };
+        let mut first_return = None;
+        let mut immediate_id = None;
+        let mut pending = Vec::new();
+        for (index, mut publish) in publishes.into_iter().enumerate() {
+            match outcomes.get(index).and_then(Option::as_ref) {
+                Some(Ok(PublishOutcome::Confirmed { .. })) => {}
+                Some(Ok(PublishOutcome::Returned { message_id, reply })) => {
                     let error = PendingPublishError {
                         message_id: message_id.as_ref().to_owned(),
                         kind: "Returned".to_owned(),
@@ -514,42 +634,53 @@ impl PublishBuffer {
                             reply.code
                         ),
                     };
-                    if first_error.is_none() && !record_all {
-                        first_error = Some(rabbit_exception_message(error.message.clone()));
+                    if first_error.is_none() && first_return.is_none() && !record_all {
+                        first_return = Some(error.message);
                     } else {
                         self.record_error(error);
                     }
                 }
-                first_error.map_or(Ok(()), Err)
-            }
-            Err(error) => {
-                if record_all {
-                    for publish in &publishes {
-                        self.record_error(PendingPublishError {
-                            message_id: publish.request.properties.message_id.as_ref().to_owned(),
-                            kind: client_error_kind(&error).to_owned(),
-                            message: error.to_string(),
-                        });
+                failure => {
+                    let error = match failure {
+                        Some(Err(error)) => Some(error),
+                        _ => first_error.as_ref(),
+                    };
+                    let record = PendingPublishError {
+                        message_id: publish.request.properties.message_id.as_ref().to_owned(),
+                        kind: error.map_or("Publish", client_error_kind).to_owned(),
+                        message: error.map_or_else(
+                            || "publish batch did not report an outcome".to_owned(),
+                            ToString::to_string,
+                        ),
+                    };
+                    if immediate_index == Some(index) {
+                        immediate_id = Some(record.message_id);
+                    } else {
+                        self.record_error(record);
+                    }
+                    if retryable.get(index).copied().unwrap_or(false) {
+                        publish.retry_after =
+                            Some(tokio::time::Instant::now() + FAILED_DRAIN_RETRY_INTERVAL);
+                        pending.push(publish);
+                    } else {
+                        self.dropped_publications.fetch_add(1, Ordering::Relaxed);
                     }
                 }
-                // `publish_batch` discards per-message results after the first
-                // terminal failure, so every request of this flush is
-                // un-attempted or of unknown state. Conservatively re-buffer
-                // the retriable ones, oldest first, so the next flush retries
-                // them; duplicates are permitted and identifiable via
-                // `message_id`. A closing pool must not re-buffer: those
-                // publications can never be sent again, so they are counted
-                // as dropped instead of vanishing silently (audit F-18).
-                if matches!(error.kind(), ClientErrorKind::Closed) {
-                    self.dropped_publications.fetch_add(
-                        u64::try_from(publishes.len()).unwrap_or(u64::MAX),
-                        Ordering::Relaxed,
-                    );
-                } else {
-                    self.rebuffer_or_drop(publishes);
-                }
+            }
+        }
+        if !pending.is_empty() && self.rebuffer_or_drop(pending) {
+            self.ensure_retry_timer();
+        }
+        if let Some(error) = first_error {
+            if let Some(message_id) = immediate_id {
+                client_exception_for_message(&error, &message_id)
+            } else {
                 client_exception(&error)
             }
+        } else if let Some(error) = first_return {
+            Err(rabbit_exception_message(error))
+        } else {
+            Ok(())
         }
     }
 
@@ -590,8 +721,7 @@ impl PublishBuffer {
             );
         };
 
-        // Keep the original publications so a failed drain can re-buffer a
-        // conservative superset (the same contract as the sync flush).
+        // Keep originals so unadmitted requests retain identity and deadline.
         let requests = Self::drain_requests(&publishes);
 
         let buffer = Arc::clone(self);
@@ -625,7 +755,10 @@ impl PublishBuffer {
     /// the teardown budget: the batch is re-buffered (or counted as dropped
     /// once teardown started), so nothing is lost.
     pub fn flush_triggered(self: &Arc<Self>) -> PhpResult<()> {
-        let publishes = self.take();
+        let publishes = self.take_ready();
+        if !self.is_empty() {
+            self.ensure_retry_timer();
+        }
         self.flush_pipelined(publishes)
     }
 
@@ -643,20 +776,58 @@ impl PublishBuffer {
     ///
     /// Panics if the timer-handle mutex was poisoned by a panicked drain.
     pub fn ensure_flush_timer(self: &Arc<Self>) {
+        self.arm_flush_timer(tokio::time::Instant::now() + self.flush_interval, false);
+    }
+
+    /// Retry a failed batch without waiting for another PHP operation. The
+    /// interval bounds retries and error production; the earliest deadline
+    /// wakes the timer to account for expiry even for a long flush interval.
+    fn ensure_retry_timer(self: &Arc<Self>) {
+        let now = tokio::time::Instant::now();
+        let earliest = self
+            .buffer
+            .lock()
+            .expect("publish buffer mutex poisoned")
+            .publishes
+            .iter()
+            .map(|publish| {
+                publish
+                    .retry_after
+                    .unwrap_or(now + self.flush_interval)
+                    .min(publish.request.deadline)
+            })
+            .min();
+        if let Some(deadline) = earliest {
+            self.arm_flush_timer(deadline, true);
+        }
+    }
+
+    fn arm_flush_timer(self: &Arc<Self>, mut deadline: tokio::time::Instant, mut retry: bool) {
         let mut timers = self
             .timer_handles
             .lock()
             .expect("timer handles mutex poisoned");
-        if timers.owner.is_some() {
-            // A timer already covers the current batch: its deadline is the
-            // oldest publication's, so the whole batch flushes on time.
-            return;
+        if let Some(owner) = timers.owner {
+            if timers.deadline.is_some_and(|existing| existing <= deadline)
+                && (!retry || timers.retry)
+            {
+                return;
+            }
+            if let Some(existing) = timers.deadline {
+                deadline = deadline.min(existing);
+            }
+            retry |= timers.retry;
+            if let Some(old) = timers.handles.iter().find(|task| task.id() == owner) {
+                old.abort();
+            }
         }
         let buffer = Arc::clone(self);
         let task = self.handle.runtime().spawn(async move {
-            buffer.run_flush_timer().await;
+            buffer.run_flush_timer(deadline, retry).await;
         });
         timers.owner = Some(task.id());
+        timers.deadline = Some(deadline);
+        timers.retry = retry;
         {
             // Bounded tracking: a finished (fired or aborted) timer handle is
             // pruned when the next timer is armed, so repeated arm/fire
@@ -675,6 +846,8 @@ impl PublishBuffer {
             return false;
         }
         timers.owner = None;
+        timers.deadline = None;
+        timers.retry = false;
         true
     }
 
@@ -686,14 +859,32 @@ impl PublishBuffer {
     /// that was already taken. An explicit flush therefore keeps
     /// full-deadline semantics: quiesce aborts the sleeping timer, the
     /// batch stays buffered, and the synchronous flush owns it.
-    async fn run_flush_timer(self: Arc<Self>) {
-        tokio::time::sleep(self.flush_interval).await;
+    async fn run_flush_timer(self: Arc<Self>, deadline: tokio::time::Instant, retry: bool) {
+        tokio::time::sleep_until(deadline).await;
         #[cfg(test)]
         if let Some((started, release)) = self.timer_start_hook.lock().unwrap().take() {
             started.send(()).unwrap();
             let _ = release.recv_timeout(Duration::from_secs(3));
         }
-        if !self.should_flush() {
+        if self
+            .timer_handles
+            .lock()
+            .expect("timer handles mutex poisoned")
+            .owner
+            != Some(tokio::task::id())
+        {
+            return;
+        }
+        if retry {
+            self.expire_buffered();
+            if self.is_empty() {
+                if self.release_timer() && !self.is_empty() {
+                    self.ensure_flush_timer();
+                }
+                return;
+            }
+        }
+        if !retry && !self.should_flush() {
             if !self.release_timer() {
                 return;
             }
@@ -716,21 +907,7 @@ impl PublishBuffer {
             if !self.release_timer() {
                 return;
             }
-            let message_id = self
-                .buffer
-                .lock()
-                .expect("publish buffer mutex poisoned")
-                .publishes
-                .first()
-                .map(|publish| publish.request.properties.message_id.as_ref().to_owned());
-            if let Some(message_id) = message_id {
-                self.ensure_flush_timer();
-                self.record_error(PendingPublishError {
-                    message_id,
-                    kind: "Backpressure".to_owned(),
-                    message: "publish drain pipeline is saturated; retry after flush".to_owned(),
-                });
-            }
+            self.rearm_saturated_timer(retry);
             return;
         };
         #[cfg(test)]
@@ -762,12 +939,51 @@ impl PublishBuffer {
             handles.retain(|handle| !handle.is_finished());
         }
         timers.owner = None;
+        timers.deadline = None;
+        timers.retry = false;
+    }
+
+    fn rearm_saturated_timer(self: &Arc<Self>, retry: bool) {
+        let message_ids: Vec<(String, Arc<()>)> = self
+            .buffer
+            .lock()
+            .expect("publish buffer mutex poisoned")
+            .publishes
+            .iter_mut()
+            .map(|publish| {
+                (
+                    publish.request.properties.message_id.as_ref().to_owned(),
+                    Arc::clone(publish.retry_token.get_or_insert_with(|| Arc::new(()))),
+                )
+            })
+            .collect();
+        if message_ids.is_empty() {
+            return;
+        }
+        if retry {
+            self.ensure_retry_timer();
+        } else {
+            self.ensure_flush_timer();
+        }
+        for (message_id, retry_token) in message_ids {
+            self.record_retry_error(
+                PendingPublishError {
+                    message_id,
+                    kind: "Backpressure".to_owned(),
+                    message: "publish drain pipeline is saturated; retry after flush".to_owned(),
+                },
+                retry_token,
+            );
+        }
     }
 
     /// Timer-initiated pipelined drain (runs on the runtime). Mirrors
     /// `flush_pipelined` after the timer has acquired its drain permit.
     async fn run_timer_drain(self: Arc<Self>, _permit: tokio::sync::OwnedSemaphorePermit) {
-        let publishes = self.take();
+        let publishes = self.take_ready();
+        if !self.is_empty() {
+            self.ensure_retry_timer();
+        }
         if publishes.is_empty() {
             return;
         }
@@ -779,50 +995,70 @@ impl PublishBuffer {
     ///
     /// Contract (at-least-once): confirmed publications are released;
     /// returned publications are recorded for PHP surfacing and never
-    /// re-buffered (unroutable is definitive); a batch-level failure
-    /// re-buffers the whole batch (conservative superset — duplicates are
-    /// permitted and identifiable via `message_id`) or counts it as dropped
-    /// on a closing pool/teardown; the failure is recorded for PHP
-    /// surfacing either way.
+    /// re-buffered (unroutable is definitive); only unadmitted inputs are
+    /// retained with their original identity and deadline. Terminal failures
+    /// are surfaced and counted as dropped. A blind hand-off is not a broker
+    /// confirmation.
     async fn run_drain(
-        &self,
+        self: &Arc<Self>,
         publishes: Vec<NativePublish>,
         requests: Vec<(Arc<str>, PublishRequest)>,
     ) {
-        let message_id = publishes
-            .first()
-            .map(|publish| publish.request.properties.message_id.as_ref().to_owned())
-            .unwrap_or_default();
-        match self.client.publish_batch(requests).await {
-            Ok(outcomes) => {
-                for outcome in outcomes {
-                    if let PublishOutcome::Returned { message_id, reply } = outcome {
-                        self.record_error(PendingPublishError {
-                            message_id: message_id.as_ref().to_owned(),
-                            kind: "Returned".to_owned(),
-                            message: format!(
-                                "message {message_id} was returned as unroutable (AMQP {})",
-                                reply.code
-                            ),
-                        });
+        let report = self.client.publish_batch_report(requests).await;
+        let (outcomes, retryable, first_error) = match report {
+            Ok(report) => (report.outcomes, report.retryable, report.first_error),
+            Err(error) => (
+                vec![None; publishes.len()],
+                vec![false; publishes.len()],
+                Some(error),
+            ),
+        };
+        let mut unconfirmed = Vec::new();
+        let mut outcomes = outcomes.into_iter();
+        for (index, mut publish) in publishes.into_iter().enumerate() {
+            let outcome = outcomes.next().unwrap_or(None);
+            match outcome {
+                Some(Ok(PublishOutcome::Confirmed { .. })) => {}
+                Some(Ok(PublishOutcome::Returned { message_id, reply })) => {
+                    self.record_error(PendingPublishError {
+                        message_id: message_id.as_ref().to_owned(),
+                        kind: "Returned".to_owned(),
+                        message: format!(
+                            "message {message_id} was returned as unroutable (AMQP {})",
+                            reply.code
+                        ),
+                    });
+                }
+                failure => {
+                    let error = match &failure {
+                        Some(Err(error)) => Some(error),
+                        None => first_error.as_ref(),
+                        Some(Ok(_)) => None,
+                    };
+                    let record = PendingPublishError {
+                        message_id: publish.request.properties.message_id.as_ref().to_owned(),
+                        kind: error.map_or("Publish", client_error_kind).to_owned(),
+                        message: error.map_or_else(
+                            || "publish batch did not report an outcome".to_owned(),
+                            ToString::to_string,
+                        ),
+                    };
+                    if retryable.get(index).copied().unwrap_or(false) {
+                        let retry_token =
+                            Arc::clone(publish.retry_token.get_or_insert_with(|| Arc::new(())));
+                        self.record_retry_error(record, retry_token);
+                        publish.retry_after =
+                            Some(tokio::time::Instant::now() + FAILED_DRAIN_RETRY_INTERVAL);
+                        unconfirmed.push(publish);
+                    } else {
+                        self.record_error(record);
+                        self.dropped_publications.fetch_add(1, Ordering::Relaxed);
                     }
                 }
             }
-            Err(error) => {
-                if matches!(error.kind(), ClientErrorKind::Closed) {
-                    self.dropped_publications.fetch_add(
-                        u64::try_from(publishes.len()).unwrap_or(u64::MAX),
-                        Ordering::Relaxed,
-                    );
-                } else {
-                    self.rebuffer_or_drop(publishes);
-                }
-                self.record_error(PendingPublishError {
-                    message_id,
-                    kind: client_error_kind(&error).to_owned(),
-                    message: error.to_string(),
-                });
-            }
+        }
+        if !unconfirmed.is_empty() && self.rebuffer_or_drop(unconfirmed) {
+            self.ensure_retry_timer();
         }
     }
 
@@ -847,25 +1083,31 @@ impl PublishBuffer {
         let publishes = self.take();
         let requests = Self::drain_requests(&publishes);
         let attempted = self.handle.runtime().block_on(async {
-            tokio::time::timeout_at(deadline, self.client.publish_batch(requests)).await
+            tokio::time::timeout_at(deadline, self.client.publish_batch_report(requests)).await
         });
         match attempted {
-            Ok(Ok(outcomes)) => {
+            Ok(Ok(report)) => {
                 // Every outcome is inspected: `Confirmed` deliveries need no
                 // accounting, but a `Returned` outcome is not a confirmation —
                 // it is a definitive unroutable disposition, recorded for PHP
                 // surfacing exactly like the pipelined drains record it
                 // instead of being treated as delivered.
-                for outcome in outcomes {
-                    if let PublishOutcome::Returned { message_id, reply } = outcome {
-                        self.record_error(PendingPublishError {
-                            message_id: message_id.as_ref().to_owned(),
-                            kind: "Returned".to_owned(),
-                            message: format!(
-                                "message {message_id} was returned as unroutable (AMQP {})",
-                                reply.code
-                            ),
-                        });
+                for outcome in report.outcomes {
+                    match outcome {
+                        Some(Ok(PublishOutcome::Confirmed { .. })) => {}
+                        Some(Ok(PublishOutcome::Returned { message_id, reply })) => {
+                            self.record_error(PendingPublishError {
+                                message_id: message_id.as_ref().to_owned(),
+                                kind: "Returned".to_owned(),
+                                message: format!(
+                                    "message {message_id} was returned as unroutable (AMQP {})",
+                                    reply.code
+                                ),
+                            });
+                        }
+                        _ => {
+                            self.dropped_publications.fetch_add(1, Ordering::Relaxed);
+                        }
                     }
                 }
             }
@@ -885,7 +1127,7 @@ impl PublishBuffer {
 
     /// Flushes every buffered publication synchronously after outstanding
     /// pipelined drains have completed.
-    pub(crate) fn flush_all(&self) -> PhpResult<()> {
+    pub(crate) fn flush_all(self: &Arc<Self>) -> PhpResult<()> {
         self.quiesce();
         *self.last_flush.lock().expect("last_flush mutex poisoned") = Some(Instant::now());
         let publishes = self.take();
@@ -893,8 +1135,9 @@ impl PublishBuffer {
     }
 
     /// Flushes on explicit close, retaining every failure for a later drain.
-    pub(crate) fn flush_all_for_close(&self) -> PhpResult<()> {
+    pub(crate) fn flush_all_for_close(self: &Arc<Self>) -> PhpResult<()> {
         self.quiesce();
+        self.tearing_down.store(true, Ordering::Release);
         *self.last_flush.lock().expect("last_flush mutex poisoned") = Some(Instant::now());
         let publishes = self.take();
         self.flush_batch(publishes, true)
@@ -905,7 +1148,7 @@ impl PublishBuffer {
     /// Consumers call this before waiting for deliveries so publications
     /// accepted earlier are visible to the broker before the consumer blocks.
     /// Waits up to 500 ms for prior drains, which remain tracked on timeout.
-    pub(crate) fn flush_nonempty(&self) -> PhpResult<()> {
+    pub(crate) fn flush_nonempty(self: &Arc<Self>) -> PhpResult<()> {
         self.quiesce_within(Some(tokio::time::Instant::now() + TEARDOWN_FLUSH_BUDGET));
         let publishes = self.take();
         if !publishes.is_empty() {
@@ -975,11 +1218,13 @@ mod tests {
 
     use rabbit_rs_core::config::{
         BrokerConfig, Config, Credentials, DelayConfig, Endpoint, PublisherConfigSection,
-        TlsConfig, TopologyMode,
+        SafetyMode, TlsConfig, TopologyMode,
     };
-    use rabbit_rs_core::publisher::{Destination, MessageProperties};
+    use rabbit_rs_core::publisher::{Destination, MessageProperties, PublisherConfig};
     use rabbit_rs_core::runtime::{PidProvider, RuntimeFactory, RuntimeRegistry};
-    use rabbit_rs_core::transport::mock::{MockTransport, TransportOperation};
+    use rabbit_rs_core::transport::mock::{
+        MockConfirmationController, MockTransport, TransportOperation,
+    };
     use rabbit_rs_core::transport::{PublishConfirmation, ReturnedMessage, TransportError};
 
     use super::*;
@@ -1061,6 +1306,21 @@ mod tests {
             }
         }
 
+        fn with_capacity(flush_interval: Duration, capacity: usize) -> Self {
+            let mut fixture = Self::new(flush_interval);
+            let client = Arc::new(ClientPool::new_for_tests(
+                Self::config(),
+                Arc::clone(&fixture.transport) as _,
+                PublisherConfig::with_safety(capacity, Duration::from_secs(30), SafetyMode::Safe),
+            ));
+            fixture.buffer = Arc::new(PublishBuffer::new(
+                client,
+                Arc::clone(&fixture.handle),
+                flush_interval,
+            ));
+            fixture
+        }
+
         fn config() -> Arc<rabbit_rs_core::config::ValidatedConfig> {
             Config {
                 brokers: vec![BrokerConfig {
@@ -1091,6 +1351,8 @@ mod tests {
         fn publish(id: u32) -> NativePublish {
             NativePublish {
                 broker: BROKER.into(),
+                retry_after: None,
+                retry_token: None,
                 request: PublishRequest::new(
                     Destination::new("jobs", "orders"),
                     Bytes::from_static(PAYLOAD),
@@ -1155,6 +1417,20 @@ mod tests {
             Self { transport, buffer }
         }
 
+        fn with_capacity(flush_interval: Duration, capacity: usize) -> Self {
+            let transport = Arc::new(MockTransport::default());
+            let client = Arc::new(ClientPool::new_for_tests(
+                Fixture::config(),
+                Arc::clone(&transport) as _,
+                PublisherConfig::with_safety(capacity, Duration::from_secs(30), SafetyMode::Safe),
+            ));
+            let handle = Arc::new(ConnectionHandle::for_test_runtime(
+                tokio::runtime::Handle::current(),
+            ));
+            let buffer = Arc::new(PublishBuffer::new(client, handle, flush_interval));
+            Self { transport, buffer }
+        }
+
         fn spawn_drain(&self) -> JoinHandle<()> {
             let publishes = self.buffer.take();
             let requests = PublishBuffer::drain_requests(&publishes);
@@ -1169,6 +1445,27 @@ mod tests {
                 let _permit = permit;
                 buffer.run_drain(publishes, requests).await;
             })
+        }
+
+        fn defer_retry(&self, id: u32) {
+            let mut publish = Fixture::publish(id);
+            publish.retry_after = Some(tokio::time::Instant::now() + FAILED_DRAIN_RETRY_INTERVAL);
+            assert!(self.buffer.rebuffer_or_drop(vec![publish]));
+            self.buffer.ensure_retry_timer();
+        }
+
+        async fn saturate_actor(&self) -> (MockConfirmationController, JoinHandle<()>) {
+            let held = self.transport.push_controlled_confirmation();
+            self.buffer.enqueue(Fixture::publish(99));
+            let drain = self.spawn_drain();
+            for _ in 0..100 {
+                tokio::task::yield_now().await;
+                if self.wire_count("99") == 1 {
+                    break;
+                }
+            }
+            assert_eq!(self.wire_count("99"), 1);
+            (held, drain)
         }
 
         fn wire_count(&self, id: &str) -> usize {
@@ -1947,8 +2244,7 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "Known issue: a failed drain is re-buffered without re-arming its timer"]
-    fn late_failed_drain_rearms_timer_after_consumer_timeout() {
+    fn late_terminal_failure_after_consumer_timeout_is_surfaced() {
         let fixture = Fixture::new(NO_TIMER);
         let confirmation = fixture.transport.push_controlled_confirmation();
         fixture.buffer.enqueue(Fixture::publish(0));
@@ -1959,15 +2255,20 @@ mod tests {
         assert!(fixture.buffer.flush_nonempty().is_ok());
         assert!(confirmation.resolve(Err(TransportError::protocol("test failure"))));
         assert!(
-            wait_for(&fixture, Duration::from_secs(5), || fixture.timer_pending()),
-            "rebuffered publication needs a timer"
+            wait_for(&fixture, Duration::from_secs(5), || !fixture
+                .buffer
+                .pending_errors
+                .lock()
+                .unwrap()
+                .is_empty()),
+            "terminal failure must be surfaced"
         );
-        assert_eq!(fixture.buffer.buffered_len(), 1);
+        assert_eq!(fixture.buffer.buffered_len(), 0);
+        assert!(!fixture.timer_pending());
     }
 
     #[tokio::test(start_paused = true)]
-    #[ignore = "Known issue: late rebuffering does not schedule an autonomous retry"]
-    async fn late_failed_drain_retries_the_same_message_without_another_php_call() {
+    async fn late_terminal_failure_does_not_retry_after_consumer_timeout() {
         let fixture = PausedFixture::new(Duration::ZERO);
         let first_gate = fixture.transport.push_publish_gate();
         let first_confirmation = fixture.transport.push_controlled_confirmation();
@@ -1987,49 +2288,814 @@ mod tests {
                 .await
                 .is_err()
         );
-        let retry_gate = fixture.transport.push_publish_gate();
-        let retry_confirmation = fixture.transport.push_controlled_confirmation();
         assert!(first_confirmation.resolve(Err(TransportError::protocol("test failure"))));
         tokio::time::timeout_at(deadline, &mut drain)
             .await
             .expect("failed drain completes")
             .expect("drain task succeeds");
-        tokio::time::timeout_at(deadline, retry_gate.wait_entered())
-            .await
-            .expect("a live rebuffered message must be retried before its original deadline");
-        assert!(retry_gate.release());
-        assert!(retry_confirmation.resolve(Ok(PublishConfirmation::Ack(None))));
-        tokio::time::timeout_at(deadline, async {
-            while fixture.buffer.client.metrics_snapshot().confirmations_total == 0 {
-                tokio::time::sleep(Duration::from_millis(1)).await;
-            }
-        })
-        .await
-        .expect("the retry is confirmed before its original deadline");
+        tokio::time::advance(Duration::from_secs(1)).await;
+        tokio::task::yield_now().await;
         assert_eq!(
             fixture.wire_count("0"),
-            2,
-            "the retry must retain the original ID"
+            1,
+            "terminal errors must not trigger another send"
         );
         assert_eq!(fixture.buffer.buffered_len(), 0);
-        assert_eq!(fixture.buffer.dropped_publications(), 0);
+        assert_eq!(fixture.buffer.dropped_publications(), 1);
+        assert_eq!(fixture.buffer.take_errors().len(), 1);
     }
 
     #[tokio::test(start_paused = true)]
-    #[ignore = "Known issue: batch-level errors retain only the first message ID"]
-    async fn failed_batch_reports_each_rebuffered_message_identity() {
+    async fn consumer_timeout_keeps_unadmitted_publication_for_autonomous_retry() {
+        let fixture = PausedFixture::with_capacity(Duration::ZERO, 1);
+        let confirmation = fixture.transport.push_controlled_confirmation();
+        fixture.buffer.enqueue(Fixture::publish(0));
+        let deferred = Fixture::publish(1);
+        let original_deadline = deferred.request.deadline;
+        fixture.buffer.enqueue(deferred);
+        let trigger = Arc::clone(&fixture.buffer);
+        assert!(
+            tokio::task::spawn_blocking(move || trigger.flush_triggered().is_ok())
+                .await
+                .expect("trigger task completes"),
+            "drain spawned"
+        );
+        for _ in 0..100 {
+            tokio::task::yield_now().await;
+            if fixture.wire_count("0") == 1 {
+                break;
+            }
+        }
+        assert_eq!(fixture.wire_count("0"), 1);
+        assert_eq!(fixture.wire_count("1"), 0);
+
+        // The synchronous consumer facade must time out while its prior drain
+        // remains registered, even though the Tokio runtime uses paused time.
+        let buffer = Arc::clone(&fixture.buffer);
+        let (started_tx, started_rx) = tokio::sync::oneshot::channel();
+        let consumer = tokio::task::spawn_blocking(move || {
+            let _ = started_tx.send(());
+            buffer.flush_nonempty().is_ok()
+        });
+        started_rx.await.expect("consumer started");
+        for _ in 0..1000 {
+            if fixture.buffer.drain_handles.lock().unwrap().is_empty() {
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+        assert!(fixture.buffer.drain_handles.lock().unwrap().is_empty());
+        tokio::time::advance(TEARDOWN_FLUSH_BUDGET).await;
+        assert!(consumer.await.expect("consumer facade completes"));
+
+        assert!(confirmation.resolve(Ok(PublishConfirmation::Ack(None))));
+        for _ in 0..1000 {
+            tokio::task::yield_now().await;
+            if fixture.buffer.buffered_len() == 1 {
+                break;
+            }
+        }
+        {
+            let buffered = fixture.buffer.buffer.lock().unwrap();
+            assert_eq!(buffered.publishes.len(), 1);
+            assert_eq!(
+                buffered.publishes[0].request.properties.message_id.as_ref(),
+                "1"
+            );
+            assert_eq!(buffered.publishes[0].request.deadline, original_deadline);
+        }
+        let retry = fixture.transport.push_controlled_confirmation();
+        tokio::time::advance(FAILED_DRAIN_RETRY_INTERVAL).await;
+        for _ in 0..1000 {
+            tokio::task::yield_now().await;
+            if fixture.wire_count("1") == 1 {
+                break;
+            }
+        }
+        assert_eq!(
+            fixture.wire_count("1"),
+            1,
+            "retry must run without another PHP call"
+        );
+        assert!(retry.resolve(Ok(PublishConfirmation::Ack(None))));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn failed_drain_retry_waits_before_sending_again() {
+        let fixture = PausedFixture::new(Duration::ZERO);
+        fixture.defer_retry(0);
+        let retry = fixture.transport.push_controlled_confirmation();
+        tokio::time::advance(Duration::from_millis(99)).await;
+        tokio::task::yield_now().await;
+        assert_eq!(fixture.wire_count("0"), 0, "retry must not spin");
+        tokio::time::advance(Duration::from_millis(1)).await;
+        for _ in 0..100 {
+            tokio::task::yield_now().await;
+            if fixture.wire_count("0") == 1 {
+                break;
+            }
+        }
+        assert_eq!(fixture.wire_count("0"), 1, "retry must run without PHP");
+        assert!(retry.resolve(Ok(PublishConfirmation::Ack(None))));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn repeated_autonomous_failures_do_not_duplicate_pending_errors() {
+        let fixture = PausedFixture::with_capacity(Duration::ZERO, 1);
+        let (held, holding_drain) = fixture.saturate_actor().await;
+        fixture.buffer.enqueue(Fixture::publish(0));
+        fixture.spawn_drain().await.expect("initial drain finishes");
+
+        for _ in 0..2 {
+            let previous = fixture.buffer.timer_handles.lock().unwrap().owner;
+            tokio::time::advance(Duration::from_millis(100)).await;
+            for _ in 0..100 {
+                tokio::task::yield_now().await;
+                if fixture.buffer.timer_handles.lock().unwrap().owner != previous {
+                    break;
+                }
+            }
+            assert_ne!(fixture.buffer.timer_handles.lock().unwrap().owner, previous);
+            assert_eq!(fixture.wire_count("0"), 0);
+        }
+        let errors = fixture.buffer.take_errors();
+        assert_eq!(errors.len(), 1, "repeated retries must not fill the queue");
+        assert_eq!(errors[0].message_id, "0");
+        let previous = fixture.buffer.timer_handles.lock().unwrap().owner;
+        tokio::time::advance(Duration::from_millis(100)).await;
+        for _ in 0..100 {
+            tokio::task::yield_now().await;
+            if fixture.buffer.timer_handles.lock().unwrap().owner != previous {
+                break;
+            }
+        }
+        assert_eq!(
+            fixture.buffer.take_errors().len(),
+            1,
+            "a drained retry can be reported again"
+        );
+        assert!(held.resolve(Ok(PublishConfirmation::Ack(None))));
+        holding_drain.await.expect("holding drain finishes");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn distinct_publications_with_same_id_each_report_backpressure() {
+        let fixture = PausedFixture::with_capacity(Duration::ZERO, 1);
+        let (held, holding_drain) = fixture.saturate_actor().await;
+        fixture.buffer.enqueue(Fixture::publish(0));
+        fixture.buffer.enqueue(Fixture::publish(0));
+        fixture.spawn_drain().await.expect("drain finishes");
+
+        let errors = fixture.buffer.take_errors();
+        assert_eq!(errors.len(), 2, "distinct admissions need distinct records");
+        assert!(errors.iter().all(|error| error.message_id == "0"));
+        assert!(held.resolve(Ok(PublishConfirmation::Ack(None))));
+        holding_drain.await.expect("holding drain finishes");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn saturated_timer_reports_each_distinct_admission_once() {
+        let fixture = PausedFixture::new(Duration::ZERO);
+        fixture.buffer.enqueue(Fixture::publish(0));
+        fixture.buffer.enqueue(Fixture::publish(0));
+        fixture.buffer.rearm_saturated_timer(true);
+        fixture.buffer.rearm_saturated_timer(true);
+
+        assert_eq!(fixture.buffer.take_errors().len(), 2);
+        fixture.buffer.rearm_saturated_timer(true);
+        assert_eq!(fixture.buffer.take_errors().len(), 2);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn expired_publications_with_same_id_each_report_failure() {
+        let fixture = PausedFixture::new(Duration::ZERO);
+        for _ in 0..2 {
+            let mut publish = Fixture::publish(0);
+            publish.request.deadline = tokio::time::Instant::now() - Duration::from_secs(1);
+            fixture.buffer.enqueue(publish);
+        }
+        fixture.buffer.expire_buffered();
+        assert_eq!(fixture.buffer.take_errors().len(), 2);
+        assert_eq!(fixture.buffer.dropped_publications(), 2);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn retry_replaces_a_later_timer_for_a_newer_batch() {
         let fixture = PausedFixture::new(NO_TIMER);
-        let first_confirmation = fixture.transport.push_controlled_confirmation();
+        fixture.buffer.ensure_flush_timer();
+        fixture.defer_retry(0);
+        let retry = fixture.transport.push_controlled_confirmation();
+        tokio::time::advance(Duration::from_millis(100)).await;
+        for _ in 0..100 {
+            tokio::task::yield_now().await;
+            if fixture.wire_count("0") == 1 {
+                break;
+            }
+        }
+        assert_eq!(fixture.wire_count("0"), 1);
+        assert!(retry.resolve(Ok(PublishConfirmation::Ack(None))));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn failed_retry_respects_backoff_when_an_earlier_timer_exists() {
+        let fixture = PausedFixture::new(Duration::from_millis(20));
+        fixture.buffer.ensure_flush_timer();
+        fixture.defer_retry(0);
+
+        tokio::time::advance(Duration::from_millis(20)).await;
+        for _ in 0..100 {
+            tokio::task::yield_now().await;
+        }
+        assert_eq!(fixture.wire_count("0"), 0, "retry must respect its backoff");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn fresh_publications_flush_while_failed_publications_wait_for_retry() {
+        let fixture = PausedFixture::new(Duration::from_millis(20));
+        fixture.buffer.ensure_flush_timer();
+        fixture.defer_retry(0);
+        let fresh_confirmation = fixture.transport.push_controlled_confirmation();
+        if fixture.buffer.enqueue(Fixture::publish(1)) {
+            fixture.buffer.ensure_flush_timer();
+        }
+        tokio::time::advance(Duration::from_millis(20)).await;
+        for _ in 0..100 {
+            tokio::task::yield_now().await;
+        }
+        assert_eq!(fixture.wire_count("1"), 1, "fresh work must flush on time");
+        assert_eq!(
+            fixture.wire_count("0"),
+            0,
+            "failed work must respect its backoff"
+        );
+        assert!(fresh_confirmation.resolve(Ok(PublishConfirmation::Ack(None))));
+        let retry_confirmation = fixture.transport.push_controlled_confirmation();
+        tokio::time::advance(Duration::from_millis(80)).await;
+        for _ in 0..100 {
+            tokio::task::yield_now().await;
+            if fixture.wire_count("0") == 1 {
+                break;
+            }
+        }
+        assert_eq!(
+            fixture.wire_count("0"),
+            1,
+            "failed work must retry autonomously"
+        );
+        assert!(retry_confirmation.resolve(Ok(PublishConfirmation::Ack(None))));
+    }
+
+    #[test]
+    fn automatic_flush_preserves_the_backoff_of_rebuffered_publications() {
+        let fixture = Fixture::new(NO_TIMER);
         fixture
             .transport
             .push_confirmation(Ok(PublishConfirmation::Ack(None)));
+        let mut waiting = Fixture::publish(0);
+        waiting.retry_after = Some(tokio::time::Instant::now() + Duration::from_secs(60));
+        fixture.buffer.enqueue(waiting);
+        fixture.buffer.enqueue(Fixture::publish(1));
+
+        fixture
+            .buffer
+            .flush_triggered()
+            .expect("fresh drain starts");
+        assert!(fixture.timer_pending(), "waiting retry must retain a timer");
+        fixture.buffer.quiesce();
+
+        assert_eq!(fixture.wire_count("0"), 0, "retry must wait for backoff");
+        assert_eq!(fixture.wire_count("1"), 1, "fresh work must flush");
+        assert_eq!(fixture.buffer.buffered_len(), 1);
+    }
+
+    #[test]
+    fn automatic_flush_with_only_waiting_retries_keeps_a_timer() {
+        let fixture = Fixture::new(NO_TIMER);
+        let mut waiting = Fixture::publish(0);
+        waiting.retry_after = Some(tokio::time::Instant::now() + Duration::from_secs(60));
+        fixture.buffer.enqueue(waiting);
+
+        fixture.buffer.flush_triggered().expect("no ready work");
+
+        assert_eq!(fixture.wire_count("0"), 0);
+        assert_eq!(fixture.buffer.buffered_len(), 1);
+        assert!(fixture.timer_pending(), "waiting retry must retain a timer");
+        fixture.buffer.quiesce();
+    }
+
+    #[test]
+    fn waiting_retries_do_not_trigger_small_fresh_batches() {
+        let mut fixture = Fixture::new(NO_TIMER);
+        Arc::get_mut(&mut fixture.buffer).unwrap().flush_threshold = 2;
+        for id in 0..2 {
+            let mut waiting = Fixture::publish(id);
+            waiting.retry_after = Some(tokio::time::Instant::now() + Duration::from_secs(60));
+            fixture.buffer.enqueue(waiting);
+        }
+        fixture.buffer.enqueue(Fixture::publish(2));
+        assert!(!fixture.buffer.should_flush());
+        fixture.buffer.enqueue(Fixture::publish(3));
+        assert!(fixture.buffer.should_flush());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn nack_is_terminal_and_is_not_retried() {
+        let fixture = PausedFixture::new(NO_TIMER);
+        let first = fixture.transport.push_controlled_confirmation();
+        fixture.buffer.enqueue(Fixture::publish(0));
+        let drain = fixture.spawn_drain();
+        assert!(first.resolve(Ok(PublishConfirmation::Nack(None))));
+        drain.await.expect("drain finishes");
+        tokio::time::advance(Duration::from_secs(1)).await;
+        for _ in 0..100 {
+            tokio::task::yield_now().await;
+        }
+        assert_eq!(fixture.wire_count("0"), 1, "NACK is terminal");
+        assert_eq!(fixture.buffer.buffered_len(), 0);
+        assert_eq!(fixture.buffer.take_errors().len(), 1);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn admission_backpressure_retries_before_the_original_deadline() {
+        let fixture = PausedFixture::with_capacity(NO_TIMER, 1);
+        let held = fixture.transport.push_controlled_confirmation();
+        fixture.buffer.enqueue(Fixture::publish(99));
+        let holding_drain = fixture.spawn_drain();
+        for _ in 0..100 {
+            tokio::task::yield_now().await;
+            if fixture.wire_count("99") == 1 {
+                break;
+            }
+        }
+        assert_eq!(fixture.wire_count("99"), 1);
+
+        let publish = Fixture::publish(0);
+        let deadline = publish.request.deadline;
+        fixture.buffer.enqueue(publish);
+        fixture
+            .spawn_drain()
+            .await
+            .expect("backpressure drain completes");
+        assert_eq!(fixture.buffer.buffered_len(), 1);
+        assert_eq!(fixture.wire_count("0"), 0);
+        assert_eq!(
+            fixture.buffer.buffer.lock().unwrap().publishes[0]
+                .request
+                .deadline,
+            deadline
+        );
+
+        let retry = fixture.transport.push_controlled_confirmation();
+        assert!(held.resolve(Ok(PublishConfirmation::Ack(None))));
+        holding_drain.await.expect("holding drain completes");
+        tokio::time::advance(Duration::from_millis(99)).await;
+        tokio::task::yield_now().await;
+        assert_eq!(fixture.wire_count("0"), 0);
+        tokio::time::advance(Duration::from_millis(1)).await;
+        for _ in 0..100 {
+            tokio::task::yield_now().await;
+            if fixture.wire_count("0") == 1 {
+                break;
+            }
+        }
+        assert_eq!(fixture.wire_count("0"), 1);
+        assert!(retry.resolve(Ok(PublishConfirmation::Ack(None))));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn acquisition_timeout_retries_unadmitted_publication_before_deadline() {
+        let fixture = PausedFixture::new(NO_TIMER);
+        let connection = fixture.transport.push_connect_gate();
+        let mut publish = Fixture::publish(0);
+        publish.request.deadline = tokio::time::Instant::now() + Duration::from_secs(120);
+        let deadline = publish.request.deadline;
+        fixture.buffer.enqueue(publish);
+        let drain = fixture.spawn_drain();
+        connection.wait_entered().await;
+        tokio::time::advance(Duration::from_secs(30)).await;
+        drain.await.expect("acquisition timeout resolves");
+
+        assert_eq!(fixture.buffer.buffered_len(), 1);
+        assert_eq!(
+            fixture.buffer.buffer.lock().unwrap().publishes[0]
+                .request
+                .deadline,
+            deadline
+        );
+        let confirmation = fixture.transport.push_controlled_confirmation();
+        let _ = connection.release();
+        tokio::time::advance(FAILED_DRAIN_RETRY_INTERVAL).await;
+        for _ in 0..200 {
+            tokio::task::yield_now().await;
+            if fixture.wire_count("0") == 1 {
+                break;
+            }
+        }
+        assert_eq!(fixture.wire_count("0"), 1);
+        assert!(confirmation.resolve(Ok(PublishConfirmation::Ack(None))));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn acquisition_respects_the_publication_deadline() {
+        let fixture = PausedFixture::new(NO_TIMER);
+        let connection = fixture.transport.push_connect_gate();
+        let mut publish = Fixture::publish(0);
+        publish.request.deadline = tokio::time::Instant::now() + Duration::from_millis(50);
+        fixture.buffer.enqueue(publish);
+        let drain = fixture.spawn_drain();
+        connection.wait_entered().await;
+        tokio::time::advance(Duration::from_millis(50)).await;
+        for _ in 0..100 {
+            tokio::task::yield_now().await;
+            if drain.is_finished() {
+                break;
+            }
+        }
+        assert!(
+            drain.is_finished(),
+            "acquisition exceeded the publication deadline"
+        );
+        drain.await.unwrap();
+        assert_eq!(fixture.buffer.dropped_publications(), 1);
+        assert_eq!(fixture.wire_count("0"), 0);
+        assert!(
+            fixture
+                .buffer
+                .take_errors()
+                .iter()
+                .any(|error| error.message_id == "0")
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn short_deadline_does_not_discard_longer_unadmitted_publication() {
+        let fixture = PausedFixture::new(NO_TIMER);
+        let connection = fixture.transport.push_connect_gate();
+        let mut short = Fixture::publish(0);
+        short.request.deadline = tokio::time::Instant::now() + Duration::from_millis(50);
+        let mut long = Fixture::publish(1);
+        long.request.deadline = tokio::time::Instant::now() + Duration::from_secs(120);
+        fixture.buffer.enqueue(short);
+        fixture.buffer.enqueue(long);
+        let drain = fixture.spawn_drain();
+        connection.wait_entered().await;
+        tokio::time::advance(Duration::from_millis(50)).await;
+        for _ in 0..100 {
+            tokio::task::yield_now().await;
+        }
+        fixture
+            .transport
+            .push_confirmation(Ok(PublishConfirmation::Ack(None)));
+        assert!(connection.release());
+        drain.await.unwrap();
+        assert_eq!(fixture.buffer.buffered_len(), 0);
+        assert_eq!(fixture.buffer.dropped_publications(), 1);
+        assert!(
+            fixture
+                .buffer
+                .take_errors()
+                .iter()
+                .any(|error| error.message_id == "0")
+        );
+        assert_eq!(fixture.wire_count("0"), 0);
+        assert_eq!(fixture.wire_count("1"), 1);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn direct_batch_still_publishes_long_deadline_after_short_acquisition_timeout() {
+        let fixture = PausedFixture::new(NO_TIMER);
+        let connection = fixture.transport.push_connect_gate();
+        let mut short = Fixture::publish(0);
+        short.request.deadline = tokio::time::Instant::now() + Duration::from_millis(50);
+        let mut long = Fixture::publish(1);
+        long.request.deadline = tokio::time::Instant::now() + Duration::from_secs(120);
+        let requests = PublishBuffer::drain_requests(&[short, long]);
+        let client = Arc::clone(&fixture.buffer.client);
+        let batch = tokio::spawn(async move { client.publish_batch(requests).await });
+        connection.wait_entered().await;
+        tokio::time::advance(Duration::from_millis(50)).await;
+        for _ in 0..100 {
+            tokio::task::yield_now().await;
+        }
+        fixture
+            .transport
+            .push_confirmation(Ok(PublishConfirmation::Ack(None)));
+        assert!(connection.release());
+        assert!(batch.await.unwrap().is_err());
+        assert_eq!(fixture.wire_count("0"), 0);
+        assert_eq!(fixture.wire_count("1"), 1);
+    }
+
+    #[test]
+    fn synchronous_flush_does_not_rebuffer_terminal_batch_outcomes() {
+        let fixture = Fixture::new(NO_TIMER);
+        fixture
+            .transport
+            .push_confirmation(Ok(PublishConfirmation::Ack(Some(ReturnedMessage {
+                reply_code: 312,
+                reply_text: "NO_ROUTE".to_owned(),
+                exchange: "jobs".to_owned(),
+                routing_key: "orders".to_owned(),
+                payload: Bytes::from_static(PAYLOAD),
+            }))));
+        fixture
+            .transport
+            .push_confirmation(Ok(PublishConfirmation::Ack(None)));
+        fixture
+            .transport
+            .push_confirmation(Ok(PublishConfirmation::Nack(None)));
+        for id in 0..3 {
+            fixture.buffer.enqueue(Fixture::publish(id));
+        }
+
+        // Raising a PHP exception panics in this Rust harness without Zend.
+        let _ =
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| fixture.buffer.flush_all()));
+
+        assert_eq!(fixture.buffer.buffered_len(), 0);
+        let errors = fixture.buffer.take_errors();
+        assert!(errors.iter().any(|error| error.kind == "Returned"));
+        // The NACK is the synchronous exception; only the returned message
+        // remains in the pending queue. PHP verifies the exception's ID.
+        assert_eq!(errors.len(), 1);
+    }
+
+    #[test]
+    fn synchronous_backpressure_rearms_retry_timer() {
+        let fixture = Fixture::with_capacity(NO_TIMER, 1);
+        let gate = fixture.transport.push_publish_gate();
+        let held = fixture.transport.push_controlled_confirmation();
+        let client = Arc::clone(&fixture.buffer.client);
+        let requests = PublishBuffer::drain_requests(&[Fixture::publish(99)]);
+        let holding = fixture
+            .handle
+            .runtime()
+            .spawn(async move { client.publish_batch(requests).await });
+        fixture.handle.runtime().block_on(gate.wait_entered());
+        assert!(gate.release());
+
+        let publish = Fixture::publish(0);
+        let deadline = publish.request.deadline;
+        fixture.buffer.enqueue(publish);
+        fixture.buffer.ensure_flush_timer();
+        // Raising a PHP exception panics in this Rust harness without Zend.
+        let _ =
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| fixture.buffer.flush_all()));
+
+        assert_eq!(fixture.buffer.buffered_len(), 1);
+        assert_eq!(
+            fixture.buffer.buffer.lock().unwrap().publishes[0]
+                .request
+                .deadline,
+            deadline
+        );
+        assert!(
+            fixture.timer_pending(),
+            "backpressure must rearm the retry timer"
+        );
+        assert!(held.resolve(Ok(PublishConfirmation::Ack(None))));
+        fixture.handle.runtime().block_on(holding).unwrap().unwrap();
+        fixture.buffer.quiesce();
+    }
+
+    #[test]
+    fn close_abandons_unadmitted_work_without_retrying_on_shared_client() {
+        let fixture = Fixture::with_capacity(NO_TIMER, 1);
+        let gate = fixture.transport.push_publish_gate();
+        let held = fixture.transport.push_controlled_confirmation();
+        let client = Arc::clone(&fixture.buffer.client);
+        let requests = PublishBuffer::drain_requests(&[Fixture::publish(99)]);
+        let holding = fixture
+            .handle
+            .runtime()
+            .spawn(async move { client.publish_batch(requests).await });
+        fixture.handle.runtime().block_on(gate.wait_entered());
+        assert!(gate.release());
+        fixture.buffer.enqueue(Fixture::publish(0));
+        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            fixture.buffer.flush_all_for_close()
+        }));
+
+        assert_eq!(fixture.buffer.buffered_len(), 0);
+        assert_eq!(fixture.buffer.dropped_publications(), 1);
+        assert!(!fixture.timer_pending());
+        assert!(
+            fixture
+                .buffer
+                .take_errors()
+                .iter()
+                .any(|error| error.message_id == "0")
+        );
+        assert!(held.resolve(Ok(PublishConfirmation::Ack(None))));
+        fixture.handle.runtime().block_on(holding).unwrap().unwrap();
+    }
+
+    #[test]
+    fn close_flushes_work_rebuffered_while_quiescing() {
+        let fixture = Fixture::new(NO_TIMER);
+        fixture
+            .transport
+            .push_confirmation(Ok(PublishConfirmation::Ack(None)));
+        let (release, wait) = tokio::sync::oneshot::channel();
+        let buffer = Arc::clone(&fixture.buffer);
+        let drain = fixture.handle.runtime().spawn(async move {
+            wait.await.unwrap();
+            if buffer.rebuffer_or_drop(vec![Fixture::publish(0)]) {
+                buffer.ensure_retry_timer();
+            }
+        });
+        fixture.buffer.drain_handles.lock().unwrap().push(drain);
+        let buffer = Arc::clone(&fixture.buffer);
+        let closer = std::thread::spawn(move || buffer.flush_all_for_close().is_ok());
+
+        let start = Instant::now();
+        while !fixture.buffer.drain_handles.lock().unwrap().is_empty() {
+            assert!(
+                start.elapsed() < Duration::from_secs(5),
+                "close did not quiesce"
+            );
+            std::thread::yield_now();
+        }
+        release.send(()).unwrap();
+        assert!(closer.join().unwrap());
+        assert_eq!(fixture.wire_count("0"), 1);
+        assert_eq!(fixture.buffer.dropped_publications(), 0);
+    }
+
+    #[test]
+    fn teardown_counts_only_unconfirmed_publications_in_mixed_batch() {
+        let fixture = Fixture::new(NO_TIMER);
+        fixture
+            .transport
+            .push_confirmation(Ok(PublishConfirmation::Ack(None)));
+        fixture
+            .transport
+            .push_confirmation(Ok(PublishConfirmation::Nack(None)));
+        fixture.buffer.enqueue(Fixture::publish(0));
+        fixture.buffer.enqueue(Fixture::publish(1));
+
+        fixture.buffer.flush_teardown();
+
+        assert_eq!(fixture.buffer.dropped_publications(), 1);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn retry_survives_an_earlier_timer_for_a_newer_batch() {
+        let fixture = PausedFixture::new(Duration::from_millis(20));
+        fixture.buffer.ensure_flush_timer();
+        fixture.defer_retry(0);
+        let retry = fixture.transport.push_controlled_confirmation();
+        tokio::time::advance(Duration::from_millis(20)).await;
+        for _ in 0..100 {
+            tokio::task::yield_now().await;
+        }
+        assert_eq!(fixture.wire_count("0"), 0, "retry must wait for backoff");
+        tokio::time::advance(Duration::from_millis(80)).await;
+        for _ in 0..100 {
+            tokio::task::yield_now().await;
+            if fixture.wire_count("0") == 1 {
+                break;
+            }
+        }
+        assert_eq!(
+            fixture.wire_count("0"),
+            1,
+            "the earlier timer must retain retry intent"
+        );
+        assert!(retry.resolve(Ok(PublishConfirmation::Ack(None))));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn saturated_retry_timer_keeps_its_retry_intent() {
+        let fixture = PausedFixture::new(NO_TIMER);
+        fixture.defer_retry(0);
+        let permits: Vec<_> = (0..MAX_CONCURRENT_DRAINS)
+            .map(|_| {
+                fixture
+                    .buffer
+                    .drain_permits
+                    .clone()
+                    .try_acquire_owned()
+                    .unwrap()
+            })
+            .collect();
+        tokio::time::advance(Duration::from_millis(100)).await;
+        tokio::task::yield_now().await;
+        tokio::time::advance(TEARDOWN_FLUSH_BUDGET).await;
+        for _ in 0..100 {
+            tokio::task::yield_now().await;
+            if fixture.buffer.timer_handles.lock().unwrap().retry {
+                break;
+            }
+        }
+        assert!(fixture.buffer.timer_handles.lock().unwrap().retry);
+        drop(permits);
+        let retry = fixture.transport.push_controlled_confirmation();
+        tokio::time::advance(Duration::from_millis(100)).await;
+        for _ in 0..100 {
+            tokio::task::yield_now().await;
+            if fixture.wire_count("0") == 1 {
+                break;
+            }
+        }
+        assert_eq!(fixture.wire_count("0"), 1);
+        assert!(retry.resolve(Ok(PublishConfirmation::Ack(None))));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn saturated_timer_reports_every_buffered_identity() {
+        let fixture = PausedFixture::new(Duration::ZERO);
+        let permits: Vec<_> = (0..MAX_CONCURRENT_DRAINS)
+            .map(|_| {
+                fixture
+                    .buffer
+                    .drain_permits
+                    .clone()
+                    .try_acquire_owned()
+                    .unwrap()
+            })
+            .collect();
+        fixture.buffer.enqueue(Fixture::publish(0));
+        fixture.buffer.enqueue(Fixture::publish(1));
+        fixture.buffer.ensure_flush_timer();
+        tokio::task::yield_now().await;
+        tokio::time::advance(TEARDOWN_FLUSH_BUDGET).await;
+        for _ in 0..100 {
+            tokio::task::yield_now().await;
+            if fixture.buffer.pending_errors.lock().unwrap().len() == 2 {
+                break;
+            }
+        }
+        let errors = fixture.buffer.take_errors();
+        let ids: Vec<_> = errors
+            .iter()
+            .map(|error| error.message_id.as_str())
+            .collect();
+        assert_eq!(ids, ["0", "1"]);
+        assert!(errors.iter().all(|error| error.kind == "Backpressure"));
+        drop(permits);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn retry_accounts_for_expiry_without_another_php_call() {
+        let fixture = PausedFixture::new(NO_TIMER);
+        let mut publish = Fixture::publish(0);
+        publish.request.deadline = tokio::time::Instant::now() + Duration::from_millis(50);
+        publish.retry_after = Some(tokio::time::Instant::now() + FAILED_DRAIN_RETRY_INTERVAL);
+        assert!(fixture.buffer.rebuffer_or_drop(vec![publish]));
+        fixture.buffer.ensure_retry_timer();
+        tokio::time::advance(Duration::from_millis(50)).await;
+        for _ in 0..100 {
+            tokio::task::yield_now().await;
+            if fixture.buffer.dropped_publications() == 1 {
+                break;
+            }
+        }
+        assert_eq!(fixture.buffer.dropped_publications(), 1);
+        assert_eq!(fixture.buffer.buffered_len(), 0);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn retry_accounts_for_expiry_while_all_drain_slots_are_held() {
+        let fixture = PausedFixture::new(NO_TIMER);
+        let mut publish = Fixture::publish(0);
+        publish.request.deadline = tokio::time::Instant::now() + Duration::from_millis(50);
+        publish.retry_after = Some(tokio::time::Instant::now() + FAILED_DRAIN_RETRY_INTERVAL);
+        assert!(fixture.buffer.rebuffer_or_drop(vec![publish]));
+        fixture.buffer.ensure_retry_timer();
+        let permits: Vec<_> = (0..MAX_CONCURRENT_DRAINS)
+            .map(|_| {
+                fixture
+                    .buffer
+                    .drain_permits
+                    .clone()
+                    .try_acquire_owned()
+                    .unwrap()
+            })
+            .collect();
+        tokio::time::advance(Duration::from_millis(50)).await;
+        for _ in 0..100 {
+            tokio::task::yield_now().await;
+            if fixture.buffer.dropped_publications() == 1 {
+                break;
+            }
+        }
+        assert_eq!(fixture.buffer.dropped_publications(), 1);
+        assert_eq!(fixture.buffer.buffered_len(), 0);
+        drop(permits);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn failed_batch_reports_each_rebuffered_message_identity() {
+        let fixture = PausedFixture::with_capacity(NO_TIMER, 1);
+        let first_confirmation = fixture.transport.push_controlled_confirmation();
         let first = Fixture::publish(0);
         let second = Fixture::publish(1);
         let deadlines = [first.request.deadline, second.request.deadline];
         fixture.buffer.enqueue(first);
         fixture.buffer.enqueue(second);
         let mut drain = fixture.spawn_drain();
-        assert!(first_confirmation.resolve(Err(TransportError::protocol("test failure"))));
+        assert!(first_confirmation.resolve(Ok(PublishConfirmation::Ack(None))));
         tokio::time::timeout(Duration::from_secs(5), &mut drain)
             .await
             .expect("failed drain completes")
@@ -2038,14 +3104,14 @@ mod tests {
         assert_eq!(
             fixture.buffer.client.metrics_snapshot().confirmations_total,
             1,
-            "the second publication was already confirmed before the batch failed"
+            "the first publication was confirmed before the batch failed"
         );
         let buffered = fixture.buffer.buffer.lock().unwrap();
         assert!(
             buffered
                 .publishes
                 .iter()
-                .any(|publish| { publish.request.properties.message_id.as_ref() == "0" })
+                .any(|publish| { publish.request.properties.message_id.as_ref() == "1" })
         );
         let errors = fixture.buffer.take_errors();
         for publish in &buffered.publishes {
@@ -2059,17 +3125,68 @@ mod tests {
         }
     }
 
+    #[test]
+    fn retry_error_text_is_bounded_and_remains_utf8() {
+        let fixture = Fixture::new(NO_TIMER);
+        let error = PendingPublishError {
+            message_id: "one".to_owned(),
+            kind: "Transport".to_owned(),
+            message: "é".repeat(4096),
+        };
+        fixture.buffer.record_retry_error(error, Arc::new(()));
+        let records = fixture.buffer.take_errors();
+        assert_eq!(records.len(), 1);
+        assert!(records[0].message.len() <= 1024);
+        assert_eq!(records[0].message_id, "one");
+    }
+
+    #[test]
+    fn terminal_error_text_is_bounded_and_remains_utf8() {
+        let fixture = Fixture::new(NO_TIMER);
+        fixture.buffer.record_error(PendingPublishError {
+            message_id: "one".to_owned(),
+            kind: "Configuration".to_owned(),
+            message: "é".repeat(4096),
+        });
+        let records = fixture.buffer.take_errors();
+        assert_eq!(records.len(), 1);
+        assert!(records[0].message.len() <= 1024);
+        assert_eq!(records[0].message_id, "one");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn mixed_batch_surfaces_terminal_error_without_replaying_confirmation() {
+        let fixture = PausedFixture::new(NO_TIMER);
+        let failed = fixture.transport.push_controlled_confirmation();
+        fixture
+            .transport
+            .push_confirmation(Ok(PublishConfirmation::Ack(None)));
+        fixture.buffer.enqueue(Fixture::publish(0));
+        fixture.buffer.enqueue(Fixture::publish(1));
+        let drain = fixture.spawn_drain();
+        assert!(failed.resolve(Err(TransportError::protocol("test failure"))));
+        drain.await.expect("drain finishes");
+        let buffered = fixture.buffer.buffer.lock().unwrap();
+        assert!(
+            buffered.publishes.is_empty(),
+            "terminal publications must not replay"
+        );
+        drop(buffered);
+        let errors = fixture.buffer.take_errors();
+        assert_eq!(errors.len(), 1);
+        assert_eq!(errors[0].message_id, "0");
+    }
+
     #[tokio::test(start_paused = true)]
     async fn repeated_drain_failures_keep_the_message_identifiable() {
-        let fixture = PausedFixture::new(NO_TIMER);
+        let fixture = PausedFixture::with_capacity(NO_TIMER, 1);
+        let (held, holding_drain) = fixture.saturate_actor().await;
         let publish = Fixture::publish(0);
         let deadline = publish.request.deadline;
         fixture.buffer.enqueue(publish);
 
         for _ in 0..2 {
-            let confirmation = fixture.transport.push_controlled_confirmation();
             let mut drain = fixture.spawn_drain();
-            assert!(confirmation.resolve(Err(TransportError::protocol("test failure"))));
             tokio::time::timeout(Duration::from_secs(5), &mut drain)
                 .await
                 .expect("failed drain completes")
@@ -2086,7 +3203,9 @@ mod tests {
             .collect();
         assert!(!ids.is_empty());
         assert!(ids.iter().all(|id| *id == "0"));
-        assert_eq!(fixture.wire_count("0"), 2);
+        assert_eq!(fixture.wire_count("0"), 0);
+        assert!(held.resolve(Ok(PublishConfirmation::Ack(None))));
+        holding_drain.await.expect("holding drain finishes");
     }
 
     #[tokio::test(start_paused = true)]
@@ -2106,6 +3225,30 @@ mod tests {
         );
         assert_eq!(buffered.publishes[0].request.deadline, deadline);
         assert_eq!(fixture.buffer.dropped_publications(), 1);
+        drop(buffered);
+        let errors = fixture.buffer.take_errors();
+        assert_eq!(errors.len(), 1);
+        assert_eq!(errors[0].message_id, "0");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn rebuffer_after_close_reports_each_abandoned_identity() {
+        let fixture = PausedFixture::new(NO_TIMER);
+        fixture.buffer.tearing_down.store(true, Ordering::Release);
+        assert!(
+            !fixture
+                .buffer
+                .rebuffer_or_drop(vec![Fixture::publish(0), Fixture::publish(1)])
+        );
+        assert_eq!(fixture.buffer.dropped_publications(), 2);
+        let errors = fixture.buffer.take_errors();
+        assert_eq!(
+            errors
+                .iter()
+                .map(|error| error.message_id.as_str())
+                .collect::<Vec<_>>(),
+            ["0", "1"]
+        );
     }
 
     /// The teardown flush's `Ok` batch must not treat `Returned` outcomes as

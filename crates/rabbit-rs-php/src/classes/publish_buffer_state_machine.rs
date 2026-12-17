@@ -21,18 +21,17 @@
 //!   are surfaced as records.
 //!
 //! Batch failures are scripted through non-recoverable confirmation errors
-//! (`TransportError::protocol`), which resolve the waiter as a per-message
-//! failure and fold into a batch-level error whose results are discarded and
-//! re-buffered (or dropped) conservatively. Time runs real — the buffer's
+//! (`TransportError::protocol`). Pipelined drains use per-message outcomes;
+//! synchronous and teardown paths retain individual results. Time runs real — the buffer's
 //! `Handle::block_on` facade requires a multi-thread runtime, where paused
 //! time is unsupported — so healthy deadlines never expire inside a case and
 //! the deadline dimension is exercised through a pre-expired enqueue variant
 //! instead: its waiter deadline is already past when the actor polls it, so
 //! it deterministically resolves as a per-message timeout (the folded error
-//! kind of the earliest failing waiter decides the surfaced record), while
-//! its confirmation is still consumed by the mock on send. The confirmation
+//! kind of the earliest failing waiter decides the surfaced record). The confirmation
 //! budget itself (`now + confirm_timeout`) keeps its dedicated deterministic
-//! coverage elsewhere.
+//! coverage elsewhere. Generated retry transitions hold or release retries
+//! explicitly; paused-time tests cover actual timer scheduling separately.
 //!
 //! The buffer ceiling (`PUBLISH_BUFFER_MAX_MESSAGES`) is intentionally out of
 //! reach for generated sequences (tens of enqueues vs a 4096 ceiling); the
@@ -100,6 +99,8 @@ struct BufferedMsg {
     /// Only failed-batch re-buffering consults it: expired publications are
     /// dropped exactly once instead of being re-buffered.
     expired: bool,
+    /// An unadmitted publication waiting for its retry interval.
+    waiting: bool,
 }
 
 /// How a scripted batch resolves at the broker; only the first send differs.
@@ -109,10 +110,7 @@ enum BatchScript {
     AllAck,
     /// The first send is returned as unroutable, the rest acknowledged.
     FirstReturn,
-    /// The first send fails with a non-recoverable error: the actor resolves
-    /// it as a per-message failure and `publish_batch` folds the batch into
-    /// a batch-level error whose results are discarded and re-buffered (or
-    /// dropped) conservatively.
+    /// The first send fails with a non-recoverable error.
     FirstProtocolErr,
 }
 
@@ -120,9 +118,13 @@ enum BatchScript {
 enum Transition {
     /// Buffers one publication; `expired` pre-dates its deadline.
     Enqueue { expired: bool },
+    /// A previously unadmitted publication waiting for retry.
+    EnqueueRetry,
     /// Pipelined auto-flush (`flush_triggered`): the batch drains on a
     /// spawned task that records outcomes in the pending-error queue.
     PipelinedFlush(BatchScript),
+    /// The retry interval elapses for every waiting publication.
+    RetryReady,
     /// Explicit synchronous flush (`flush_all`): raises instead of recording.
     ExplicitFlush(BatchScript),
     /// Pop-path synchronous flush (`flush_nonempty`): raises like
@@ -145,12 +147,12 @@ enum FlushSurface {
     Teardown,
 }
 
-/// Per-send actor-level outcome (the batch result is folded separately).
+/// Per-send actor-level outcome.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Outcome {
     Confirmed,
     Returned,
-    /// A per-message failure folded into the batch-level error. `Timeout`:
+    /// A terminal per-message failure. `Timeout`:
     /// the publication's deadline passed before its confirmation resolved
     /// (the actor's `timeout_at` deadline check wins over the instant mock
     /// receipt). `Protocol`: the scripted non-recoverable confirmation
@@ -214,7 +216,9 @@ impl ReferenceStateMachine for PublishBufferMachine {
         prop_oneof![
             // Enqueue dominates: batches, lone publications, pre-expired ones.
             12 => prop::bool::ANY.prop_map(|expired| Transition::Enqueue { expired }),
+            2 => Just(Transition::EnqueueRetry),
             5 => script_strategy().prop_map(Transition::PipelinedFlush),
+            2 => Just(Transition::RetryReady),
             4 => script_strategy().prop_map(Transition::ExplicitFlush),
             3 => script_strategy().prop_map(Transition::PopFlush),
             2 => script_strategy().prop_map(Transition::Teardown),
@@ -234,6 +238,17 @@ impl ReferenceStateMachine for PublishBufferMachine {
                 let msg = BufferedMsg {
                     id: state.next_id,
                     expired: *expired,
+                    waiting: false,
+                };
+                state.next_id += 1;
+                state.buffered.push_back(msg);
+                state.enqueued_ids.push(msg.id);
+            }
+            Transition::EnqueueRetry => {
+                let msg = BufferedMsg {
+                    id: state.next_id,
+                    expired: false,
+                    waiting: true,
                 };
                 state.next_id += 1;
                 state.buffered.push_back(msg);
@@ -241,6 +256,11 @@ impl ReferenceStateMachine for PublishBufferMachine {
             }
             Transition::PipelinedFlush(script) => {
                 Self::apply_flush(&mut state, *script, FlushSurface::Pipelined);
+            }
+            Transition::RetryReady => {
+                for msg in &mut state.buffered {
+                    msg.waiting = false;
+                }
             }
             Transition::ExplicitFlush(script) | Transition::PopFlush(script) => {
                 Self::apply_flush(&mut state, *script, FlushSurface::Sync);
@@ -262,13 +282,21 @@ impl PublishBufferMachine {
             // No batch is taken and no confirmations are consumed.
             return;
         }
-        let batch: Vec<BufferedMsg> = state.buffered.drain(..).collect();
+        let (batch, waiting): (Vec<BufferedMsg>, Vec<BufferedMsg>) = state
+            .buffered
+            .drain(..)
+            .partition(|msg| surface != FlushSurface::Pipelined || !msg.waiting);
+        state.buffered = waiting.into();
         state.last_batch = batch.clone();
         if state.client_closed {
             state.dropped_ids.extend(batch.iter().map(|msg| msg.id));
-            if surface == FlushSurface::Pipelined {
-                state.errors.push((batch[0].id, "Closed"));
-            }
+            let already_reported = usize::from(surface == FlushSurface::Sync);
+            state.errors.extend(
+                batch
+                    .iter()
+                    .skip(already_reported)
+                    .map(|msg| (msg.id, "Closed")),
+            );
             return;
         }
         Self::run_batch(state, &batch, script, surface);
@@ -341,10 +369,36 @@ impl PublishBufferMachine {
             }
         }
 
+        if surface == FlushSurface::Pipelined {
+            for (outcome, msg) in outcomes.iter().zip(batch) {
+                match outcome {
+                    Outcome::Confirmed => state.terminal_acked.push(msg.id),
+                    Outcome::Returned => {
+                        state.terminal_returned.push(msg.id);
+                        state.errors.push((msg.id, "Returned"));
+                    }
+                    Outcome::Failed(cause) => {
+                        let kind = match cause {
+                            FailedCause::Timeout => "Publish",
+                            FailedCause::Protocol => "Transport",
+                        };
+                        state.errors.push((msg.id, kind));
+                        state.dropped_ids.push(msg.id);
+                    }
+                }
+            }
+            return;
+        }
+
         let first_failure = outcomes
             .iter()
-            .position(|outcome| matches!(outcome, Outcome::Failed(_)));
-        let Some(failed_at) = first_failure else {
+            .position(|outcome| matches!(outcome, Outcome::Failed(FailedCause::Timeout)))
+            .or_else(|| {
+                outcomes
+                    .iter()
+                    .position(|outcome| matches!(outcome, Outcome::Failed(_)))
+            });
+        let Some(first_failure) = first_failure else {
             for (outcome, msg) in outcomes.iter().zip(batch) {
                 match outcome {
                     Outcome::Confirmed => state.terminal_acked.push(msg.id),
@@ -360,37 +414,27 @@ impl PublishBufferMachine {
             return;
         };
 
-        // Batch-level failure: the folded error carries the first request's
-        // message id and the kind of the earliest failing waiter, and the
-        // whole batch is re-buffered or dropped. Only the pipelined drain
-        // records the failure; synchronous paths raise and the destructor
-        // stays silent.
-        if surface == FlushSurface::Pipelined {
-            let kind = match outcomes[failed_at] {
-                Outcome::Failed(FailedCause::Timeout) => "Publish",
-                Outcome::Failed(FailedCause::Protocol) => "Transport",
-                Outcome::Confirmed | Outcome::Returned => unreachable!("failure position"),
-            };
-            state.errors.push((batch[0].id, kind));
-        }
-        Self::dispose_failed_batch(state, batch);
-    }
-
-    /// Batch-failure disposition: on a live buffer, expired publications are
-    /// dropped exactly once and retriable ones are re-buffered oldest-first
-    /// (a conservative superset — re-sent duplicates are permitted and
-    /// identifiable via `message_id`); on a closing pool or during teardown
-    /// everything is dropped.
-    fn dispose_failed_batch(state: &mut Model, batch: &[BufferedMsg]) {
-        if state.torn_down || state.client_closed {
-            state.dropped_ids.extend(batch.iter().map(|msg| msg.id));
-            return;
-        }
-        for msg in batch {
-            if msg.expired {
-                state.dropped_ids.push(msg.id);
-            } else {
-                state.buffered.push_back(*msg);
+        for (index, (outcome, msg)) in outcomes.iter().zip(batch).enumerate() {
+            match outcome {
+                Outcome::Confirmed => state.terminal_acked.push(msg.id),
+                Outcome::Returned => {
+                    state.terminal_returned.push(msg.id);
+                    state.errors.push((msg.id, "Returned"));
+                }
+                Outcome::Failed(cause) => {
+                    state.dropped_ids.push(msg.id);
+                    if surface != FlushSurface::Teardown
+                        && !(surface == FlushSurface::Sync && index == first_failure)
+                    {
+                        state.errors.push((
+                            msg.id,
+                            match cause {
+                                FailedCause::Timeout => "Publish",
+                                FailedCause::Protocol => "Transport",
+                            },
+                        ));
+                    }
+                }
             }
         }
     }
@@ -551,7 +595,12 @@ impl StateMachineTest for PublishBufferMachine {
         transition: Transition,
     ) -> Self::SystemUnderTest {
         match transition {
-            Transition::Enqueue { expired } => {
+            Transition::Enqueue { .. } | Transition::EnqueueRetry => {
+                let (expired, waiting) = match transition {
+                    Transition::Enqueue { expired } => (expired, false),
+                    Transition::EnqueueRetry => (false, true),
+                    _ => unreachable!(),
+                };
                 let now = tokio::time::Instant::now();
                 let deadline = if expired {
                     now - EXPIRED_MARGIN
@@ -566,6 +615,8 @@ impl StateMachineTest for PublishBufferMachine {
                     .expect("enqueue recorded in the model");
                 let publish = NativePublish {
                     broker: BROKER.into(),
+                    retry_after: waiting.then(|| now + Duration::from_secs(3_600)),
+                    retry_token: None,
                     request: PublishRequest::new(
                         Destination::new("jobs", "orders"),
                         Bytes::from_static(PAYLOAD),
@@ -585,7 +636,12 @@ impl StateMachineTest for PublishBufferMachine {
                 // drain to completion (scripted confirmations resolve
                 // immediately), so its outcome records are observable.
                 state.buffer.quiesce();
+                // Keep generated transitions independent of wall-clock stalls.
+                state.buffer.set_retry_times_for_test(Some(
+                    tokio::time::Instant::now() + Duration::from_secs(3_600),
+                ));
             }
+            Transition::RetryReady => state.buffer.set_retry_times_for_test(None),
             Transition::ExplicitFlush(script) => {
                 script_confirmations(&state, ref_state, script);
                 swallow_raise(|| state.buffer.flush_all());

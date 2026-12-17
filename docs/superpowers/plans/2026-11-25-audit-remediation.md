@@ -14,7 +14,7 @@ Dependency advisories and failed-job persistence have separate proposed fixes. T
 
 The broker evidence now records verified pre-expiry binding removal: plugin, default TTL and TTL with an effective at-least-once policy failed the delivery acceptance window, while the healthy control passed. A bucket disappeared, but its contents at deletion were not established. Separate retry tests demonstrate classic attempt-count stagnation and masked quorum redeliveries after a real TTL transfer. No universal counter merge or durable delayed-transfer correction is established. Bulk tests also show that retrying a partially successful call generates new identifiers; stable identity and per-publication success reporting remain open.
 
-Publisher retries remain under investigation in draft PR #416. One retry timer path was improved locally, but a threshold-triggered flush can still bypass the intended backoff; this is not a completed correction. See the evidence reports and the individual tasks below for remaining tests and decision gates.
+PR #416 added characterization tests. A subsequent publisher candidate retains per-publication outcomes and rearms retries, including the threshold-triggered path. Native destructor-time observability and recovery of an already-sent unconfirmed publication against a real broker remain open; see Task 1.
 
 ## Global Constraints
 
@@ -44,6 +44,8 @@ Publisher retries remain under investigation in draft PR #416. One retry timer p
 If investigation refutes a proposed failure, retain the passing regression and record the evidence and contract implications rather than forcing an unnecessary fix. New findings from the report must be added as tracked tasks with tests and an owner before the final gate.
 
 ## Task 1: Account for every asynchronous outcome
+
+**Publisher candidate, 2026-12-17:** Per-publication batch outcomes distinguish confirmations, returns, terminal failures and retryable failures before admission. Retried publications retain their IDs and deadlines, with bounded retry timing and pending-error storage. Deterministic tests cover mixed outcomes, timer saturation and late retry; an isolated RabbitMQ 4.2.9 test surfaced three mandatory returns once with their IDs. This does not establish recovery of an already-sent unconfirmed publication after a network failure or native destructor-time error observability. Sequential acquisition across brokers may delay another broker's admission, and individual failures may only surface when a batch finishes.
 
 **Factory close progress:** `NativePoolFactory::flush()` inspects publication errors retained after closing each process-owned pool and reports their kinds and SHA-256 message-ID fingerprints. It also reports post-close overflow counters. The logger falls back to PHP's error log and neither path exposes raw error text or IDs. Reporting remains best effort: both loggers can fail or block, a process crash can lose buffered errors, and evicted records cannot be recovered. The settlement overflow counter is shared between pools using the same client. This does not close the remaining native destructor or batch-identity findings.
 

@@ -3,12 +3,39 @@
 declare(strict_types=1);
 
 describe('publish buffer backpressure', function () {
+    it('reports a terminal failure when overflow forces a flush before accepting a new message', function (string $outcome) {
+        $pool = testingPool(defaultConfig(), [
+            'publisher_capacity' => 8192,
+            'publication_outcomes' => [$outcome],
+            'confirmed_publications' => 4095,
+            'buffer_flush_interval_ms' => 3_600_000,
+            'buffer_flush_threshold' => 8192,
+        ]);
+
+        try {
+            for ($i = 0; $i < 4096; $i++) {
+                $pool->publish(pubMessage("overflow-{$i}", 'x', [], 3_600_000));
+            }
+
+            try {
+                $pool->publish(pubMessage('not-accepted', 'x', [], 3_600_000));
+                self::fail('The forced flush must report the returned publication.');
+            } catch (\Goopil\RabbitRs\Exception $exception) {
+                expect($exception->getMessage())->toContain('overflow-0');
+            }
+
+            expect($pool->stats()['publish_buffered'])->toBe(0)
+                ->and($pool->stats()['publishes_total'])->toBe(4096)
+                ->and($pool->drainErrors())->toBe([]);
+        } finally {
+            $pool->drainErrors();
+            $pool->close();
+        }
+    })->with(['returned', 'transport_error']);
+
     it('raises backpressure when the publish buffer cannot drain', function () {
-        // Blocked transport: no pre-pushed confirmations and a publisher
-        // capacity of 1, so every attempted drain fails (core backpressure or
-        // the mock's terminal NotRequested unconfirmed resolution) and
-        // re-buffers its batch — the application-side publish buffer never
-        // drains.
+        // Occupy the only publisher slot with a controlled pending confirmation.
+        // Drains cannot admit another publication and must retain their batch.
         //
         // The auto-flush triggers are pinned above the ceiling (interval of
         // one hour, threshold of 8192 messages) so no pipelined drain ever
@@ -28,6 +55,7 @@ describe('publish buffer backpressure', function () {
         // itself.
         $pool = testingPool(defaultConfig(), [
             'publisher_capacity' => 1,
+            'occupy_default_publisher' => 1,
             'buffer_flush_interval_ms' => 3_600_000,
             'buffer_flush_threshold' => 8192,
         ]);
@@ -42,22 +70,15 @@ describe('publish buffer backpressure', function () {
             try {
                 $pool->publish($message);
             } catch (\Goopil\RabbitRs\BackpressureException $exception) {
-                if (str_contains($exception->getMessage(), 'publish buffer is full')) {
-                    $refused = $exception;
-                    break;
-                }
-                // Surfaced drain backpressure: the batch could not be
-                // attempted and was re-buffered; keep publishing.
-            } catch (\Goopil\RabbitRs\Exception) {
-                // A surfaced terminal outcome or drain failure: the
-                // publication was re-buffered with its message_id; keep
-                // publishing.
+                $refused = $exception;
+                break;
             }
         }
         expect($refused)->not->toBeNull('full publish buffer must raise backpressure');
-        // Already-accepted messages are never dropped: the caller is told to
-        // retry later.
-        expect($refused->getMessage())->toContain('retry after flush');
+        expect($refused->getMessage())->toContain('backpressure');
+        $pool->drainErrors();
+        expect($pool->stats()['publish_buffered'])->toBe(4096)
+            ->and($pool->stats()['dropped_publications_total'])->toBe(0);
 
         $pool->close();
     });

@@ -10,12 +10,13 @@ use rabbit_rs_core::{
     client::ClientPool,
     config::SafetyMode,
     consumer::APPLICATION_ATTEMPTS_HEADER,
-    pool::ConnectionKey,
-    publisher::PublisherConfig,
+    pool::{ConnectionHandle, ConnectionKey},
+    publisher::{Destination, MessageProperties, PublishRequest, PublisherConfig},
     runtime::RuntimeRegistry,
     transport::{
         Delivery, FetchedMessage, HeaderFloat, HeaderValue, Headers, PublishConfirmation,
-        ReturnedMessage, TransportError, mock::MockTransport,
+        ReturnedMessage, TransportError,
+        mock::{MockTransport, TransportOperation},
     },
 };
 
@@ -32,6 +33,7 @@ pub(crate) fn register(module: ModuleBuilder) -> ModuleBuilder {
 struct Scenario {
     deliveries: Vec<DeliveryFixture>,
     publisher_capacity: usize,
+    occupy_default_publisher: bool,
     publisher_safety: SafetyMode,
     pending_confirmations: usize,
     confirmed_publications: usize,
@@ -83,26 +85,15 @@ pub(crate) fn testing_pool(config: &ZendHashTable, scenario: &ZendHashTable) -> 
     let scenario = Scenario::parse(scenario).map_err(testing_exception)?;
     let transport = MockTransport::default();
     transport.keep_delivery_stream_open();
-    for outcome in scenario.publication_outcomes {
-        match outcome {
-            PublicationFixture::Ack => {
-                transport.push_confirmation(Ok(PublishConfirmation::Ack(None)));
-            }
-            PublicationFixture::Returned => {
-                transport.push_confirmation(Ok(PublishConfirmation::Ack(Some(ReturnedMessage {
-                    reply_code: 312,
-                    reply_text: "NO_ROUTE".to_owned(),
-                    exchange: "jobs".to_owned(),
-                    routing_key: "default".to_owned(),
-                    payload: Bytes::from_static(b"payload"),
-                }))));
-            }
-            PublicationFixture::Pending => transport.push_pending_confirmation(),
-            PublicationFixture::TransportError => transport.push_confirmation(Err(
-                TransportError::protocol("transport failed during confirmation"),
-            )),
+    if scenario.occupy_default_publisher {
+        if scenario.publisher_capacity != 1 || config.broker("default").is_none() {
+            return Err(testing_exception(
+                "scenario.occupy_default_publisher: requires publisher_capacity 1 and a default broker".to_owned(),
+            ));
         }
+        transport.push_pending_confirmation();
     }
+    configure_publications(&transport, scenario.publication_outcomes);
     for _ in 0..scenario.pending_confirmations {
         transport.push_pending_confirmation();
     }
@@ -164,11 +155,16 @@ pub(crate) fn testing_pool(config: &ZendHashTable, scenario: &ZendHashTable) -> 
         scenario.publisher_safety,
     );
     let delay_strategy = rabbit_rs_core::topology::delay::DelayStrategy::compile(&config);
+    let transport = Arc::new(transport);
     let client = Arc::new(ClientPool::new_for_tests(
         config,
-        Arc::new(transport),
+        Arc::clone(&transport) as _,
         publisher_config,
     ));
+
+    if scenario.occupy_default_publisher {
+        occupy_default_publisher(&handle, &client, &transport)?;
+    }
 
     Ok(Pool::for_testing(
         handle,
@@ -179,6 +175,58 @@ pub(crate) fn testing_pool(config: &ZendHashTable, scenario: &ZendHashTable) -> 
     ))
 }
 
+fn configure_publications(transport: &MockTransport, outcomes: Vec<PublicationFixture>) {
+    for outcome in outcomes {
+        match outcome {
+            PublicationFixture::Ack => {
+                transport.push_confirmation(Ok(PublishConfirmation::Ack(None)));
+            }
+            PublicationFixture::Returned => {
+                transport.push_confirmation(Ok(PublishConfirmation::Ack(Some(ReturnedMessage {
+                    reply_code: 312,
+                    reply_text: "NO_ROUTE".to_owned(),
+                    exchange: "jobs".to_owned(),
+                    routing_key: "default".to_owned(),
+                    payload: Bytes::from_static(b"payload"),
+                }))));
+            }
+            PublicationFixture::Pending => transport.push_pending_confirmation(),
+            PublicationFixture::TransportError => transport.push_confirmation(Err(
+                TransportError::protocol("transport failed during confirmation"),
+            )),
+        }
+    }
+}
+
+fn occupy_default_publisher(
+    handle: &ConnectionHandle,
+    client: &Arc<ClientPool>,
+    transport: &MockTransport,
+) -> PhpResult<()> {
+    let client = Arc::clone(client);
+    handle.runtime().spawn(async move {
+        let request = PublishRequest::new(
+            Destination::new("jobs", "default"),
+            Bytes::from_static(b"occupied"),
+            MessageProperties::new("test-occupied-publisher"),
+            tokio::time::Instant::now() + Duration::from_secs(60),
+        );
+        let _ = client
+            .publish_batch(vec![(Arc::from("default"), request)])
+            .await;
+    });
+    handle.runtime().block_on(async {
+        tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                if transport.operations().iter().any(|op| matches!(op, TransportOperation::Publish(request) if request.properties.message_id.as_deref() == Some("test-occupied-publisher"))) {
+                    break;
+                }
+                tokio::task::yield_now().await;
+            }
+        }).await
+    }).map_err(|_| testing_exception("scenario.occupy_default_publisher: failed to occupy publisher".to_owned()))
+}
+
 impl Scenario {
     fn parse(table: &ZendHashTable) -> Result<Self, String> {
         reject_unknown_keys(
@@ -187,6 +235,7 @@ impl Scenario {
             &[
                 "deliveries",
                 "publisher_capacity",
+                "occupy_default_publisher",
                 "publisher_safety",
                 "pending_confirmations",
                 "confirmed_publications",
@@ -199,6 +248,8 @@ impl Scenario {
         )?;
         let publisher_capacity =
             optional_usize(table, "publisher_capacity", "scenario")?.unwrap_or(1024);
+        let occupy_default_publisher =
+            optional_usize(table, "occupy_default_publisher", "scenario")?.unwrap_or(0) != 0;
         if publisher_capacity == 0 {
             return Err("scenario.publisher_capacity: must be greater than zero".to_owned());
         }
@@ -217,6 +268,7 @@ impl Scenario {
         Ok(Self {
             deliveries,
             publisher_capacity,
+            occupy_default_publisher,
             publisher_safety,
             pending_confirmations,
             confirmed_publications,
