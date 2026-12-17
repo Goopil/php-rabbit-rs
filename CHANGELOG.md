@@ -10,6 +10,8 @@ Releases `v0.0.1` and `v0.0.2` predate this changelog; their tags remain availab
 
 ### Fixed
 
+- Update benchmark and runtime-test Composer lockfiles to resolve newly
+  reported Guzzle and Symfony security advisories.
 - Update `serde_json` and retired dependencies to resolve the currently
   reported Rust security advisories and yanked crate versions.
 - Update vulnerable dependencies in the benchmark and runtime-test lockfiles.
