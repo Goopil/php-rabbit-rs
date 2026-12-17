@@ -64,22 +64,22 @@ describe('consume-side publish buffer flush', function () {
         $pool->publish(pubMessage('live', 'payload', [], 30000));
         usleep(50_000);
 
-        // The flush fails loudly because of the expired publication; the
-        // live one was still sent with that batch and is in-flight. Both
-        // publications were accepted, so both are counted.
+        // The flush fails loudly for the expired publication, while the
+        // still-live publication is sent and confirmed in the same batch.
         try {
             $consumer = $pool->consumer('main');
             $consumer->next(10);
             expect(false)->toBeTrue('deadline-expired publication must fail loudly');
         } catch (\Goopil\RabbitRs\Exception $e) {
             expect($e->getMessage())->toContain('deadline expired');
+            expect($e->getMessage())->toContain('expired');
         }
-        expect($pool->stats()['publishes_total'])->toBe(2);
+        expect($pool->drainErrors())->toBeEmpty();
+        expect($pool->stats()['publishes_total'])->toBe(1);
 
-        // The retry flush must not resurrect the expired publication: it
-        // republishes only the live one and succeeds without raising.
+        // Neither the expired publication nor the confirmed one is replayed.
         $consumer->next(10);
-        expect($pool->stats()['publishes_total'])->toBe(3);
+        expect($pool->stats()['publishes_total'])->toBe(1);
 
         $consumer->close();
         $pool->close();

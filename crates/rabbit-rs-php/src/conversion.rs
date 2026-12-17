@@ -78,6 +78,8 @@ impl ConversionBudget {
 pub struct NativePublish {
     pub broker: Arc<str>,
     pub request: PublishRequest,
+    pub retry_after: Option<Instant>,
+    pub retry_token: Option<Arc<()>>,
 }
 
 pub(crate) fn validated_config(table: &ZendHashTable) -> Result<ValidatedConfig, String> {
@@ -171,6 +173,11 @@ fn publish_with_budget(
     if message_id.is_empty() {
         return Err(format!("{path}.message_id: must not be empty"));
     }
+    if message_id.len() > 255 || message_id.as_bytes().contains(&0) {
+        return Err(format!(
+            "{path}.message_id: must be at most 255 UTF-8 bytes and contain no NUL"
+        ));
+    }
     let payload = required_payload(table, path, budget)?;
     let timeout_ms = optional_non_negative_integer(table, "timeout_ms", path)?.unwrap_or(30_000);
     if timeout_ms == 0 {
@@ -197,6 +204,8 @@ fn publish_with_budget(
     Ok(NativePublish {
         broker,
         request: PublishRequest::new(destination, payload, properties, deadline),
+        retry_after: None,
+        retry_token: None,
     })
 }
 

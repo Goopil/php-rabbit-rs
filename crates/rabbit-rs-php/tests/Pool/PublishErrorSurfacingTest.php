@@ -8,6 +8,32 @@ describe('publish error surfacing', function () {
     // disabled for the scenario, like the re-buffer tests).
     $noTimer = ['buffer_flush_interval_ms' => 3_600_000];
 
+    it('reports the selected synchronous failure once and retains the other failed identities', function () use ($noTimer) {
+        $pool = testingPool(defaultConfig(), $noTimer + [
+            'publication_outcomes' => ['ack', 'transport_error', 'transport_error'],
+        ]);
+
+        try {
+            foreach (['confirmed', 'first-failed', 'second-failed'] as $id) {
+                $pool->publish(pubMessage($id));
+            }
+
+            try {
+                $pool->flush();
+                self::fail('The first failed publication must be reported.');
+            } catch (\Goopil\RabbitRs\ConnectionException $exception) {
+                expect($exception->getMessage())->toContain('first-failed');
+            }
+
+            $errors = $pool->drainErrors();
+            expect(array_column($errors, 'message_id'))->toBe(['second-failed']);
+            expect($pool->stats()['publish_buffered'])->toBe(0);
+        } finally {
+            $pool->drainErrors();
+            $pool->close();
+        }
+    });
+
     it('records the surplus returned outcomes of a sync flush for the next operation', function () use ($noTimer) {
         $pool = testingPool(defaultConfig(), $noTimer + [
             'publication_outcomes' => ['returned', 'returned'],

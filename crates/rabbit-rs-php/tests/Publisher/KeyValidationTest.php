@@ -29,4 +29,15 @@ describe('publish key validation', function () {
         expect(fn () => $this->pool->publishBatch([pubMessage('batch-ok'), $message]))
             ->toThrow(\Goopil\RabbitRs\Exception::class, 'messages[1].delay__ms: unknown field');
     });
+
+    it('accepts message IDs up to 255 UTF-8 bytes', function (string $messageId) {
+        expect($this->pool->publish(pubMessage($messageId)))->toBe($messageId);
+    })->with([str_repeat('a', 255), str_repeat('é', 127)]);
+
+    it('rejects oversized or NUL-containing IDs before accepting them', function (string $messageId) {
+        expect(fn () => $this->pool->publish(pubMessage($messageId)))
+            ->toThrow(\Goopil\RabbitRs\Exception::class, 'message.message_id');
+        expect(fn () => $this->pool->publishBatch([pubMessage('ok'), pubMessage($messageId)]))
+            ->toThrow(\Goopil\RabbitRs\Exception::class, 'messages[1].message_id');
+    })->with([str_repeat('a', 256), str_repeat('é', 128), "bad\0id"]);
 });

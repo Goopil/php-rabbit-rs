@@ -142,6 +142,7 @@ impl Pool {
     ///   correlation_id?: string, delay_ms?: int, timeout_ms?: int,
     ///   headers?: array<string, bool|int|float|string|null>} $message
     ///
+    /// Message IDs must be nonempty, at most 255 UTF-8 bytes, and contain no NUL.
     /// Payload and all headers are limited to 1 MiB and 64 KiB per call
     /// respectively. Headers are flat, contain at most 128 entries, and
     /// `timeout_ms` is between 1 and 86,400,000.
@@ -164,11 +165,8 @@ impl Pool {
         let payload_bytes = publish.request.payload.len();
 
         if self.publish_buffer.would_overflow(payload_bytes) {
-            // Best-effort flush to make room. A failed flush re-buffers every
-            // already-accepted message (they are never dropped); the re-check
-            // below then surfaces explicit backpressure instead of leaking a
-            // transport error the caller did not cause.
-            let _ = self.flush();
+            // Report any failure before accepting the new publication.
+            self.flush()?;
             if self.publish_buffer.would_overflow(payload_bytes) {
                 return backpressure_exception(&format!(
                     "publish buffer is full ({} messages, {} buffered bytes); retry after flush",
@@ -231,6 +229,7 @@ impl Pool {
     /// @return list<string>
     ///
     /// A batch contains at most 256 messages and 1 MiB of cumulative payload.
+    /// Each message ID must be nonempty, at most 255 UTF-8 bytes, and contain no NUL.
     /// Header count and size limits are cumulative across the complete call.
     ///
     /// Partial success: the batch is submitted as one boundary crossing and
@@ -662,10 +661,8 @@ impl Pool {
         }
         // Flush before closing under full-deadline semantics: an explicit
         // close() keeps the caller's timeout contract. Flush failures are
-        // retained for drainErrors(); retriable
-        // publications were re-buffered by flush_batch and are counted as
-        // dropped by the destructor's bounded flush; deadline-expired
-        // publications are counted by rebuffer itself (audit F-18).
+        // retained for drainErrors(); unadmitted publications are counted as
+        // dropped and cannot retry after this pool's claim is released.
         let _ = self.publish_buffer.flush_all_for_close();
         if matches!(self.client.safety_mode(), SafetyMode::Blind) {
             // As with flush(), wait until previously enqueued blind publishes
@@ -931,6 +928,8 @@ mod close_tests {
             pool.publish_buffer
                 .enqueue(crate::conversion::NativePublish {
                     broker: "main".into(),
+                    retry_after: None,
+                    retry_token: None,
                     request: PublishRequest::new(
                         Destination::new("jobs", "orders"),
                         Bytes::from_static(b"job"),

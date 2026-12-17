@@ -4,18 +4,20 @@ declare(strict_types=1);
 
 describe('teardown flush budget and drop accounting', function () {
     it('counts deadline-expired publications as dropped', function () {
-        $pool = testingPool(defaultConfig(), ['pending_confirmations' => 5]);
+        $pool = testingPool(defaultConfig(), ['pending_confirmations' => 5, 'buffer_flush_interval_ms' => 3_600_000]);
         $pool->publish(pubMessage('expired-1', timeoutMs: 1));
         $pool->publish(pubMessage('expired-2', timeoutMs: 1));
 
         try {
             $pool->flush();
             expect(false)->toBeTrue('a timed-out flush must throw');
-        } catch (\Goopil\RabbitRs\Exception) {
+        } catch (\Goopil\RabbitRs\Exception $exception) {
             // Expected: the batch deadline expired while confirmations were
             // pending. The expired publications are definitive drops.
+            expect($exception->getMessage())->toContain('expired-1');
         }
 
+        expect(array_column($pool->drainErrors(), 'message_id'))->toBe(['expired-2']);
         expect($pool->stats()['dropped_publications_total'])->toBe(2);
 
         $pool->close();

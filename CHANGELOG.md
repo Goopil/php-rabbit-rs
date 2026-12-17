@@ -12,6 +12,8 @@ Releases `v0.0.1` and `v0.0.2` predate this changelog; their tags remain availab
 
 - Update benchmark and runtime-test Composer lockfiles to resolve newly
   reported Guzzle and Symfony security advisories.
+- Retain individual buffered publication outcomes, retry unadmitted messages
+  with their original IDs and deadlines, and rearm retries after failed drains.
 - Update `serde_json` and retired dependencies to resolve the currently
   reported Rust security advisories and yanked crate versions.
 - Update vulnerable dependencies in the benchmark and runtime-test lockfiles.

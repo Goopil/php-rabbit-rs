@@ -95,10 +95,9 @@ describe('pipelined auto-flush', function () {
         $pool->close();
     });
 
-    it('surfaces a terminal transport failure at stats and retries the re-buffered batch', function () {
-        // The re-buffered batch must stay buffered until the explicit
-        // retry flush, so the interval timer stays out of the way (one
-        // hour = disabled for the scenario).
+    it('surfaces a terminal transport failure without retrying the publication', function () {
+        // Keep the regular batch timer out of the way while the threshold
+        // initiates the first drain.
         $outcomes = array_merge(['transport_error'], array_fill(0, 127, 'ack'));
         $pool = testingPool(defaultConfig(), [
             'publication_outcomes' => $outcomes,
@@ -127,11 +126,10 @@ describe('pipelined auto-flush', function () {
         // Surfaced exactly once: the next stats is clean.
         expect($pool->stats()['publishes_total'])->toBe(64);
 
-        // The failed batch is re-buffered and retried on the next flush
-        // (at-least-once): duplicates permitted, identifiable via message_id.
+        // This protocol failure is terminal; neither it nor the ACKs replay.
         $pool->flush();
-        expect($pool->stats()['publishes_total'])->toBe(128);
-        expect($pool->stats()['dropped_publications_total'])->toBe(0);
+        expect($pool->stats()['publishes_total'])->toBe(64);
+        expect($pool->stats()['dropped_publications_total'])->toBe(1);
 
         $pool->close();
     });
