@@ -91,7 +91,7 @@ else
 
     echo ""
     echo "=== Running Laravel integration tests ==="
-    "${PHP_BIN}" -d "extension=${EXTENSION_SO}" vendor/bin/pest tests/Integration --testdox
+    "${PHP_BIN}" -d "extension=${EXTENSION_SO}" vendor/bin/pest tests/Integration
 fi
 
 echo ""

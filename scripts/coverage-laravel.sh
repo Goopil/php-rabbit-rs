@@ -30,8 +30,7 @@ echo "Running Pest with coverage (Unit + Feature, no extension)..."
         --coverage \
         --coverage-filter=src \
         --coverage-clover="${BUILD_DIR}/clover.xml" \
-        --log-junit="${BUILD_DIR}/junit.xml" \
-        --testdox
+        --log-junit="${BUILD_DIR}/junit.xml"
 )
 
 # --- Integration pass: requires docker + the RabbitMQ lab -------------------
@@ -83,8 +82,7 @@ else
             --coverage \
             --coverage-filter=src \
             --coverage-clover="${BUILD_DIR}/clover-integration.xml" \
-            --log-junit="${BUILD_DIR}/junit-integration.xml" \
-            --testdox
+            --log-junit="${BUILD_DIR}/junit-integration.xml"
     )
 fi
 
