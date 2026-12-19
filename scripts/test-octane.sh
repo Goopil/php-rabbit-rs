@@ -16,6 +16,6 @@ if ! command -v php &> /dev/null; then
 fi
 
 # Octane lifecycle tests use fake classes (no extension needed).
-php -d memory_limit=512M vendor/bin/pest tests/Feature --filter="Octane" --testdox
+php -d memory_limit=512M vendor/bin/pest tests/Feature --filter="Octane"
 
 echo "Octane lifecycle tests passed"
