@@ -95,10 +95,15 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        php: ["8.2", "8.3", "8.4", "8.5"]
+        php: ["8.2", "8.3", "8.4", "8.5", "8.6"]
         arch: ["x86_64", "arm64"]
         ts: ["nts", "zts"]
         libc: ["glibc", "musl"]
+        exclude:
+          # 8.6 ZTS deferred: every upstream 8.6-zts tag aliases a CLI build
+          # (checked 2026-12-19). Revisit when real ZTS images ship.
+          - php: "8.6"
+            ts: "zts"
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
 
@@ -122,10 +127,12 @@ jobs:
             "8.3-glibc-nts") image='php@sha256:98d555ff97b3865140ad31032508c3ca089fa97a8944b14ca9dc03ea05d788cd' ;;
             "8.4-glibc-nts") image='php@sha256:a545b9041fb0e378cb597b4d0509f77c6a4d996dd485763af92e5b7e59c469cc' ;;
             "8.5-glibc-nts") image='php@sha256:9ebdf4c28ab12c02085e171c31e22ac5f7bbb6a9f6927e3bc3dfe7ee23df51e0' ;;
+            "8.6-glibc-nts") image='php@sha256:e07e7ea88a64660705bd6e63c6d2386d56fa8bc969e3d3be1eb2702e287c7903' ;;
             "8.2-musl-nts") image='php@sha256:8854cc5e636820f38267855e97d0825659bc6acaf0891aa9701ec7e5c9ecc165' ;;
             "8.3-musl-nts") image='php@sha256:86a7a8f46bbf73120a19cf72246f606b6de9aaa84a00971c25d187fbae44c211' ;;
             "8.4-musl-nts") image='php@sha256:2f389f933c3cc58cc622bd243bb4ecff7e6553e2de4387a239bca640c988be19' ;;
             "8.5-musl-nts") image='php@sha256:763e2dc50d4b0cf8d02a1d8fbeedd43f9be879c0be928b1d6f247d45c81fa28f' ;;
+            "8.6-musl-nts") image='php@sha256:f8de47c5fe9444c5f58d92e16955465c31a6fe7667e0324eaf6d72ac8e54905a' ;;
             "8.2-glibc-zts") image='php@sha256:0227eab4966ad23febbd819a9d4deeb3e694bdf667890eb69fbefd74993c6986' ;;
             "8.3-glibc-zts") image='php@sha256:84012f0a33e747a6b45f32bb605b1788e61a4c0be842fa123edf28082edc0db6' ;;
             "8.4-glibc-zts") image='php@sha256:0c7d3ed951840347bef318bdd4b2e0181a13781c95d80a3cbe158ce37be78e45' ;;
@@ -221,7 +228,7 @@ jobs:
       # macOS ZTS deliberately deferred — ZTS demand is Linux/Docker
       # (FrankenPHP official images); revisit on demand.
       matrix:
-        php: ["8.2", "8.3", "8.4", "8.5"]
+        php: ["8.2", "8.3", "8.4", "8.5", "8.6"]
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
 
@@ -309,21 +316,23 @@ jobs:
           echo "Found ${ASSET_COUNT} assets:"
           echo "${ASSETS_JSON}"
 
-          # Asset arithmetic: 36 matrix cells x 3 assets per cell (ZIP +
-          # SHA256 + SBOM) = 108. 36 = 32 Linux build cells (4 PHP versions
-          # x 2 arches x 2 libcs x 2 thread-safety modes — the same Linux
-          # grid grpc-php-rs ships) + 4 macOS cells (NTS).
-          if [[ "${ASSET_COUNT}" -ne 108 ]]; then
-            echo "::error::Expected 108 assets (36 ZIP + 36 SHA256 + 36 SBOM), found ${ASSET_COUNT}"
+          # Asset arithmetic: 41 matrix cells x 3 assets per cell (ZIP +
+          # SHA256 + SBOM) = 123. 41 = 36 Linux build cells (32 full-grid
+          # cells: 4 PHP versions x 2 arches x 2 libcs x 2 thread-safety
+          # modes — the same Linux grid grpc-php-rs ships — plus 4 nts-only
+          # 8.6 cells: 2 arches x 2 libcs, ZTS deferred while upstream
+          # 8.6-zts tags alias CLI builds) + 5 macOS cells (NTS).
+          if [[ "${ASSET_COUNT}" -ne 123 ]]; then
+            echo "::error::Expected 123 assets (41 ZIP + 41 SHA256 + 41 SBOM), found ${ASSET_COUNT}"
             exit 1
           fi
 
           ZIP_COUNT="$(echo "${ASSETS_JSON}" | grep -c '\.zip$')"
           SHA_COUNT="$(echo "${ASSETS_JSON}" | grep -c '\.sha256$')"
           SBOM_COUNT="$(echo "${ASSETS_JSON}" | grep -c '\.sbom\.json$')"
-          [[ "${ZIP_COUNT}" -eq 36 ]] || { echo "::error::Expected 36 ZIPs, found ${ZIP_COUNT}"; exit 1; }
-          [[ "${SHA_COUNT}" -eq 36 ]] || { echo "::error::Expected 36 SHA256, found ${SHA_COUNT}"; exit 1; }
-          [[ "${SBOM_COUNT}" -eq 36 ]] || { echo "::error::Expected 36 SBOMs, found ${SBOM_COUNT}"; exit 1; }
+          [[ "${ZIP_COUNT}" -eq 41 ]] || { echo "::error::Expected 41 ZIPs, found ${ZIP_COUNT}"; exit 1; }
+          [[ "${SHA_COUNT}" -eq 41 ]] || { echo "::error::Expected 41 SHA256, found ${SHA_COUNT}"; exit 1; }
+          [[ "${SBOM_COUNT}" -eq 41 ]] || { echo "::error::Expected 41 SBOMs, found ${SBOM_COUNT}"; exit 1; }
 
           # Verify every ZIP has matching SHA256 and SBOM
           for zip in $(echo "${ASSETS_JSON}" | grep '\.zip$'); do
@@ -350,8 +359,8 @@ jobs:
               || { echo "::error::Attestation verification failed for ${name}"; exit 1; }
           done
 
-          echo "OK: 36 ZIPs + 36 SHA256 + 36 SBOMs verified"
-          echo "OK: 36 provenance + 36 SBOM attestations verified"
+          echo "OK: 41 ZIPs + 41 SHA256 + 41 SBOMs verified"
+          echo "OK: 41 provenance + 41 SBOM attestations verified"
 
   verify-pie-install:
     name: PIE install end-to-end (${{ matrix.label }})
@@ -363,11 +372,11 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          # Install-path validation. All 36 build cells (32 Linux + 4 macOS)
+          # Install-path validation. All 41 build cells (36 Linux + 5 macOS)
           # are compiled and smoke-tested in build-linux; these jobs prove
           # that a real `pie install` selects and loads the matching
           # pre-packaged binary from the published release. The primary
-          # glibc x86_64 NTS combination is exercised on all four PHP
+          # glibc x86_64 NTS combination is exercised on all five PHP
           # versions (8.2 and 8.3 close the install-path gap tracked in
           # issue #366); every other platform/libc combination is exercised
           # on PHP 8.4 (its build cell already covers PHP 8.5). The two ZTS
@@ -395,6 +404,10 @@ jobs:
           - label: Linux glibc x86_64 PHP 8.5
             runner: ubuntu-latest
             php: "8.5"
+            docker_image: ""
+          - label: Linux glibc x86_64 PHP 8.6
+            runner: ubuntu-latest
+            php: "8.6"
             docker_image: ""
           - label: Linux glibc arm64 PHP 8.4
             runner: ubuntu-24.04-arm
