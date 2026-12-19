@@ -166,7 +166,7 @@ jobs:
       - name: Setup PHP
         uses: shivammathur/setup-php@eb7c497e18156a6bbabfef1d3a82760b9eda3962
         with:
-          php-version: "8.4"
+          php-version: "8.6"
           coverage: none
           extensions: json
 
@@ -244,10 +244,10 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
 
-      - name: Setup PHP 8.4
+      - name: Setup PHP 8.6
         uses: shivammathur/setup-php@eb7c497e18156a6bbabfef1d3a82760b9eda3962
         with:
-          php-version: "8.4"
+          php-version: "8.6"
           coverage: none
           extensions: json, mbstring
 
@@ -299,10 +299,10 @@ jobs:
         with:
           tool: cargo-nextest
 
-      - name: Setup PHP 8.4
+      - name: Setup PHP 8.6
         uses: shivammathur/setup-php@eb7c497e18156a6bbabfef1d3a82760b9eda3962
         with:
-          php-version: "8.4"
+          php-version: "8.6"
           coverage: none
           extensions: json
 
@@ -419,6 +419,9 @@ jobs:
 
       - name: Install Rust 1.98
         uses: ./.github/actions/rust-setup
+        with:
+          components: clippy
+          cache-suffix: php86
 
       - name: Provision libclang 21 (self-sufficient LIBCLANG_PATH pin)
         run: sudo apt-get update -qq && sudo apt-get install -y -qq libclang-21-dev
@@ -431,14 +434,15 @@ jobs:
             .cargo-git
             .rustup-home
             target
-          key: octane-runtime-${{ hashFiles('**/Cargo.lock') }}
+          # php86 dimension: an 8.4-built target/ must never restore here.
+          key: octane-runtime-php86-${{ hashFiles('**/Cargo.lock') }}
           restore-keys: |
-            octane-runtime-
+            octane-runtime-php86-
 
-      - name: Setup PHP 8.4
+      - name: Setup PHP 8.6
         uses: shivammathur/setup-php@eb7c497e18156a6bbabfef1d3a82760b9eda3962
         with:
-          php-version: "8.4"
+          php-version: "8.6"
           coverage: none
           extensions: curl
 
