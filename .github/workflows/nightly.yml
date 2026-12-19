@@ -34,19 +34,34 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        server: [roadrunner, frankenphp, swoole, openswoole]
-        php: ["8.2", "8.6"]
+        # One explicit leg per (server, PHP) pair instead of a cartesian
+        # product: PHP 8.6 is certifiable on FrankenPHP only today (issue
+        # #366) --
+        # - swoole 6.3.2 (pecl via setup-php) hard-errors on PHP > 8.5
+        #   (`#error "require PHP version 8.5 or earlier"`); setup-php
+        #   swallows the pecl exit code, so the failure only surfaces late.
+        # - roadrunner/openswoole on 8.6 hit PHP 8.6's create_sid()
+        #   deprecation through Laravel 12's ArraySessionHandler
+        #   (ErrorException at class-link time; fixed in Laravel 13 only).
+        # Revisit both when those upstreams move.
         include:
           # Swoole-family servers need the matching PHP extension; RoadRunner
           # and FrankenPHP get the native extension from the repo build (RR)
           # or from the in-image ZTS build (FrankenPHP, see the harness).
           - server: roadrunner
+            php: "8.2"
             php-extensions: curl
           - server: frankenphp
+            php: "8.2"
+            php-extensions: curl
+          - server: frankenphp
+            php: "8.6"
             php-extensions: curl
           - server: swoole
+            php: "8.2"
             php-extensions: curl, swoole
           - server: openswoole
+            php: "8.2"
             php-extensions: curl, openswoole
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
