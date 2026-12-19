@@ -126,6 +126,43 @@ async fn synthesis_bound_is_enforced() {
 }
 
 #[tokio::test(start_paused = true)]
+async fn invalid_auto_queue_names_fail_before_transport_or_profile_registration() {
+    let transport = Arc::new(MockTransport::default());
+    let config = single_worker_config(TopologyMode::External, worker_on("orders"));
+    let pool = ClientPool::new(config, transport.clone());
+
+    for queue in ["q".repeat(256), "queue\0name".to_owned(), "é".repeat(128)] {
+        let profile = format!("__auto__.{queue}");
+        let Err(error) = pool.consumer(&profile).await else {
+            panic!("invalid queue short string must be rejected before consume");
+        };
+
+        assert_eq!(error.kind(), ClientErrorKind::Configuration, "got: {error}");
+        assert!(
+            error
+                .to_string()
+                .contains("workers.__auto__.subscriptions.auto.queue"),
+            "error must identify the invalid queue field, got: {error}"
+        );
+        assert!(
+            !error.to_string().contains(&queue),
+            "error path must not duplicate the dynamic queue name"
+        );
+        assert!(
+            transport.operations().is_empty(),
+            "invalid names must not reach transport"
+        );
+    }
+
+    let valid_queue = "é".repeat(127) + "a";
+    let consumer = pool
+        .consumer(&format!("__auto__.{valid_queue}"))
+        .await
+        .expect("a 255-byte UTF-8 queue name remains valid");
+    drop(consumer);
+}
+
+#[tokio::test(start_paused = true)]
 async fn verify_mode_does_not_declare_auto_queues() {
     let transport = Arc::new(MockTransport::default());
     let config = single_worker_config(TopologyMode::Verify, worker_on("orders"));

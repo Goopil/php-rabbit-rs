@@ -236,9 +236,9 @@ impl PublisherHandle {
     /// # Errors
     ///
     /// Returns [`PublishErrorKind::Backpressure`] when the byte budget is
-    /// exhausted, [`PublishErrorKind::Closed`] when the pump is closed, or the
-    /// fallback [`try_publish`](Self::try_publish) errors when no pump is
-    /// configured.
+    /// exhausted, a configuration or routing error for invalid input,
+    /// [`PublishErrorKind::Closed`] when the pump is closed, or the fallback
+    /// [`try_publish`](Self::try_publish) errors when no pump is configured.
     pub async fn publish_blind(
         &self,
         request: PublishRequest,

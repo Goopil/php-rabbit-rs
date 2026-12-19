@@ -1024,7 +1024,10 @@ fn generation_plan(context: &CoordinatorContext) -> TopologyPlan {
     TopologyPlan::from_config_and(&context.config, &extras)
 }
 
-fn transport_error_from_kind(kind: TransportErrorKind, reason: String) -> TransportError {
+pub(crate) fn transport_error_from_kind(
+    kind: TransportErrorKind,
+    reason: String,
+) -> TransportError {
     match kind {
         TransportErrorKind::Authentication => TransportError::authentication(reason),
         TransportErrorKind::Configuration => TransportError::config(reason),

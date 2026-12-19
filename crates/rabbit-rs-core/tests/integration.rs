@@ -982,6 +982,27 @@ async fn publish_batch_preserves_order_across_two_brokers() {
     assert_eq!(publisher_count, 2, "one publisher per broker");
 }
 
+#[tokio::test(start_paused = true)]
+async fn permanent_configuration_failure_keeps_its_kind_for_publisher_and_admin() {
+    for admin in [false, true] {
+        let transport = Arc::new(MockTransport::default());
+        transport.push_connect_result(Err(TransportError::config("brokers[].vhost: invalid")));
+        let pool = ClientPool::new(Arc::new(helper::config()), transport);
+        let error = if admin {
+            pool.queue_size("default", "jobs")
+                .await
+                .expect_err("invalid configuration")
+        } else {
+            pool.publish_batch(vec![("default".into(), request("id"))])
+                .await
+                .expect_err("invalid configuration")
+        };
+        assert_eq!(error.kind(), ClientErrorKind::Configuration);
+        assert!(error.to_string().contains("brokers[].vhost"));
+        pool.close().await.expect("close");
+    }
+}
+
 /// Issue #83: `publish_batch` must resolve the publications already accepted
 /// by an actor before reporting a terminal acquisition failure. When one
 /// broker's publisher acquisition fails permanently, the batch must still
@@ -1328,6 +1349,94 @@ mod integration {
         assert_eq!(delivery.state(), DeliveryState::Acked);
 
         pool.close().await.expect("close");
+    }
+
+    #[tokio::test]
+    async fn invalid_auto_queue_does_not_disrupt_live_broker_operations() {
+        use rabbit_rs_core::consumer::DeliveryState;
+
+        let queue = format!("rabbit-rs-it-short-string-{}", unique_suffix());
+        let pool = ClientPool::production(config_single(&queue));
+        pool.declare_queue(
+            "primary",
+            &QueueSpec {
+                name: queue.clone(),
+                durable: false,
+                exclusive: false,
+                auto_delete: false,
+                kind: QueueKind::Classic,
+                dead_letter_exchange: None,
+                dead_letter_routing_key: None,
+                message_ttl: None,
+                expires: Some(Duration::from_secs(60)),
+                delivery_limit: None,
+                arguments: Headers::new(),
+            },
+        )
+        .await
+        .expect("declare isolated test queue");
+
+        let consumer = pool.consumer("main").await.expect("start valid consumer");
+        let before_id = format!("short-string-before-{}", unique_suffix());
+        let before = pool
+            .publish_batch(vec![(
+                "primary".into(),
+                publish_request(&before_id, &queue, b"before-invalid-name"),
+            )])
+            .await
+            .expect("publish before invalid request");
+        assert_eq!(
+            before,
+            vec![PublishOutcome::Confirmed {
+                message_id: before_id.clone().into(),
+            }]
+        );
+
+        let invalid_profile = format!("__auto__.{}", "q".repeat(256));
+        let Err(error) = pool.consumer(&invalid_profile).await else {
+            panic!("oversized auto queue must be rejected");
+        };
+        assert_eq!(error.kind(), ClientErrorKind::Configuration);
+        assert!(error.to_string().contains("subscriptions.auto.queue"));
+
+        pool.queue_size("primary", &queue)
+            .await
+            .expect("admin operation remains available after rejection");
+
+        let after_id = format!("short-string-after-{}", unique_suffix());
+        let after = pool
+            .publish_batch(vec![(
+                "primary".into(),
+                publish_request(&after_id, &queue, b"after-invalid-name"),
+            )])
+            .await
+            .expect("publish after invalid request");
+        assert_eq!(
+            after,
+            vec![PublishOutcome::Confirmed {
+                message_id: after_id.clone().into(),
+            }]
+        );
+
+        for (expected_id, expected_payload) in [
+            (before_id, &b"before-invalid-name"[..]),
+            (after_id, &b"after-invalid-name"[..]),
+        ] {
+            let delivery = tokio::time::timeout(Duration::from_secs(10), consumer.next())
+                .await
+                .expect("consumer remains responsive")
+                .expect("receive confirmed publication");
+            assert_eq!(delivery.id.as_str(), expected_id);
+            assert_eq!(delivery.payload.as_ref(), expected_payload);
+            delivery.ack().await.expect("acknowledge publication");
+            assert_eq!(delivery.state(), DeliveryState::Acked);
+        }
+
+        consumer.close().await.expect("close valid consumer");
+        pool.delete_queue("primary", &queue)
+            .await
+            .expect("delete isolated test queue");
+        pool.close().await.expect("close pool");
     }
 
     /// Issue #66 / audit F-01: restart the broker container and the pool must
