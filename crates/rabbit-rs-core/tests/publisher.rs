@@ -1712,6 +1712,29 @@ async fn plugin_mode_accepts_very_large_delays() {
 }
 
 #[tokio::test(start_paused = true)]
+async fn delayed_topology_configuration_error_keeps_its_transport_cause() {
+    let transport = MockTransport::default();
+    let actor =
+        spawn_actor_delay(&transport, publisher_config_delay(), DelayStrategy::Plugin).await;
+    transport.push_operation_result(Err(rabbit_rs_core::transport::TransportError::config(
+        "exchange.name: invalid",
+    )));
+    let error = actor
+        .try_publish(delayed_request("delayed", 5_000))
+        .expect("admitted")
+        .wait()
+        .await
+        .expect_err("topology fails");
+    let source = error
+        .transport_source()
+        .expect("transport classification survives");
+    assert_eq!(
+        source.kind(),
+        rabbit_rs_core::transport::TransportErrorKind::Configuration
+    );
+}
+
+#[tokio::test(start_paused = true)]
 async fn plugin_mode_topology_includes_delayed_exchange_declaration() {
     let transport = MockTransport::default();
     transport.push_confirmation(Ok(PublishConfirmation::Ack(None)));

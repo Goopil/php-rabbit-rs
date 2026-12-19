@@ -48,15 +48,15 @@ impl Drop for BudgetGuard {
 /// accepted by the pump, a transport-level error, a cleared channel during
 /// recovery, or the pump being closed can silently lose the message. No
 /// replay, no waiter, no loud logging. Backpressure is expressed by blocking
-/// in [`send`](Self::send) — never by an error — so the earliest observable
-/// failure for a caller is a closed pump returning
-/// [`PublishErrorKind::Closed`].
+/// in [`send`](Self::send) — never by an error. Invalid requests and a
+/// closed pump are reported before hand-off.
 pub struct PublishPump {
     tx: Sender<PumpJob>,
     channel: Arc<RwLock<Option<Arc<dyn PublisherChannel>>>>,
     /// Shared publisher byte budget: every accepted job holds a reservation
     /// for its payload bytes until it leaves the pump.
     budget: Arc<ByteBudget>,
+    delay_strategy: Option<DelayStrategy>,
 }
 
 struct PumpJob {
@@ -101,12 +101,13 @@ impl PublishPump {
             channel_slot.clone(),
             rx,
             inflight_cap,
-            delay_strategy,
+            delay_strategy.clone(),
         ));
         Self {
             tx,
             channel: channel_slot,
             budget: byte_budget,
+            delay_strategy,
         }
     }
 
@@ -136,18 +137,38 @@ impl PublishPump {
     ///
     /// # Errors
     ///
-    /// Returns [`PublishErrorKind::Closed`] when the pump is closed (the
-    /// reservation is released back to the budget in that case).
+    /// Returns an error for invalid AMQP input, an unroutable delay, or a
+    /// closed pump. The byte reservation is released on failure.
     pub async fn send(&self, request: PublishRequest) -> Result<(), PublishError> {
         let bytes = u64::try_from(request.payload.len()).unwrap_or(u64::MAX);
+        let budget = BudgetGuard {
+            budget: Arc::clone(&self.budget),
+            bytes,
+        };
+        crate::transport::validation::validate_short_string(
+            &request.destination.exchange,
+            "destination.exchange",
+        )
+        .map_err(PublishError::from_transport)?;
+        crate::transport::validation::validate_short_string(
+            &request.destination.routing_key,
+            "destination.routing_key",
+        )
+        .map_err(PublishError::from_transport)?;
+        crate::transport::validation::validate_headers(
+            &request.properties.headers,
+            "properties.headers",
+        )
+        .map_err(PublishError::from_transport)?;
+        let routed =
+            super::delay::route_transport_request(&request, self.delay_strategy.as_ref(), false)?;
+        crate::transport::validation::validate_publish_request(&routed)
+            .map_err(PublishError::from_transport)?;
         self.tx
             .send_async(PumpJob {
                 request: Some(request),
                 barrier_tx: None,
-                budget: Some(BudgetGuard {
-                    budget: Arc::clone(&self.budget),
-                    bytes,
-                }),
+                budget: Some(budget),
             })
             .await
             .map_err(|_| PublishError::new(PublishErrorKind::Closed, "publish pump is closed"))
@@ -203,6 +224,7 @@ impl PublishPump {
             tx,
             channel: Arc::new(RwLock::new(None)),
             budget: Arc::new(ByteBudget::new(u64::MAX)),
+            delay_strategy: None,
         }
     }
 }
@@ -580,6 +602,7 @@ mod tests {
             tx,
             channel: Arc::new(RwLock::new(Some(channel))),
             budget: test_budget(),
+            delay_strategy: None,
         };
 
         let outcome = timeout(Duration::from_secs(1), pump.send(request("x")))

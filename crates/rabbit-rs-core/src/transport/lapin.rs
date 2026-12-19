@@ -16,6 +16,9 @@ use lapin::{
 };
 use url::Url;
 
+use super::validation::{
+    validate_exchange_spec, validate_publish_request, validate_queue_spec, validate_short_string,
+};
 use super::{
     BindingSpec, ConsumerChannel, ConsumerRequest, Delivery, DeliveryStream, ExchangeKind,
     ExchangeSpec, FetchedMessage, HeaderValue, PublishConfirmation, PublishReceipt, PublishRequest,
@@ -190,6 +193,7 @@ impl TopologyChannel for LapinChannel {
     }
 
     async fn purge_queue(&self, queue: &str) -> TransportResult<()> {
+        validate_short_string(queue, "queue")?;
         self.inner
             .queue_purge(queue.to_owned().into(), QueuePurgeOptions::default())
             .await
@@ -210,6 +214,7 @@ impl TopologyChannel for LapinChannel {
         queue: &str,
         requeue: bool,
     ) -> TransportResult<Option<FetchedMessage>> {
+        validate_short_string(queue, "queue")?;
         let Some(message) = self
             .inner
             .basic_get(queue.to_owned().into(), BasicGetOptions::default())
@@ -263,7 +268,7 @@ impl PublisherChannel for LapinChannel {
     }
 
     async fn publish(&self, request: PublishRequest) -> TransportResult<Box<dyn PublishReceipt>> {
-        let properties = publish_properties(&request);
+        let properties = publish_properties(&request)?;
         let exchange = request.exchange;
         let routing_key = request.routing_key;
         let confirmation = self
@@ -316,6 +321,7 @@ impl ConsumerChannel for LapinChannel {
     }
 
     async fn cancel(&self, consumer_tag: &str) -> TransportResult<()> {
+        validate_short_string(consumer_tag, "consumer_tag")?;
         self.inner
             .basic_cancel(
                 lapin::types::ShortString::from(consumer_tag),
@@ -326,6 +332,8 @@ impl ConsumerChannel for LapinChannel {
     }
 
     async fn consume(&self, request: ConsumerRequest) -> TransportResult<Box<dyn DeliveryStream>> {
+        validate_short_string(&request.queue, "queue")?;
+        validate_short_string(&request.consumer_tag, "consumer_tag")?;
         let consumer = self
             .inner
             .basic_consume(
@@ -469,6 +477,7 @@ fn build_tls_identity(
 ///
 /// Returns a [`TransportError`] when the URI cannot be constructed (invalid host, port, username, password, or vhost).
 pub fn connection_uri(config: &BrokerConfig, endpoint: &Endpoint) -> TransportResult<Url> {
+    validate_short_string(&config.vhost, "brokers[].vhost")?;
     let scheme = if config.tls.is_enabled() {
         "amqps"
     } else {
@@ -502,6 +511,7 @@ async fn declare_exchange(
     spec: &ExchangeSpec,
     passive: bool,
 ) -> TransportResult<()> {
+    validate_exchange_spec(spec)?;
     let mut arguments = FieldTable::default();
     if let ExchangeKind::Delayed(underlying) = &spec.kind {
         arguments.insert(
@@ -539,6 +549,7 @@ async fn declare_exchange(
 }
 
 async fn declare_queue(channel: &Channel, spec: &QueueSpec, passive: bool) -> TransportResult<()> {
+    validate_queue_spec(spec)?;
     let mut arguments = FieldTable::default();
     if spec.kind == QueueKind::Quorum {
         arguments.insert(
@@ -598,6 +609,7 @@ async fn declare_queue(channel: &Channel, spec: &QueueSpec, passive: bool) -> Tr
 }
 
 async fn queue_size(channel: &Channel, queue: &str) -> TransportResult<u32> {
+    validate_short_string(queue, "queue")?;
     channel
         .queue_declare(
             queue.to_owned().into(),
@@ -625,6 +637,7 @@ fn duration_millis(duration: std::time::Duration) -> u32 {
 /// `NOT_IMPLEMENTED` that also closes the channel), so emptiness must be
 /// ensured by the caller; a passive queue size probe cannot establish it.
 async fn delete_queue(channel: &Channel, queue: &str) -> TransportResult<()> {
+    validate_short_string(queue, "queue")?;
     channel
         .queue_delete(queue.to_owned().into(), QueueDeleteOptions::default())
         .await
@@ -635,6 +648,7 @@ async fn delete_queue(channel: &Channel, queue: &str) -> TransportResult<()> {
 /// Deletes an exchange. A missing exchange resolves successfully (idempotent
 /// deletion), mirroring [`delete_queue`].
 async fn delete_exchange(channel: &Channel, exchange: &str) -> TransportResult<()> {
+    validate_short_string(exchange, "exchange")?;
     channel
         .exchange_delete(exchange.to_owned().into(), ExchangeDeleteOptions::default())
         .await
@@ -642,6 +656,9 @@ async fn delete_exchange(channel: &Channel, exchange: &str) -> TransportResult<(
 }
 
 async fn bind_queue(channel: &Channel, spec: &BindingSpec) -> TransportResult<()> {
+    validate_short_string(&spec.queue, "queue")?;
+    validate_short_string(&spec.exchange, "exchange")?;
+    validate_short_string(&spec.routing_key, "routing_key")?;
     channel
         .queue_bind(
             spec.queue.clone().into(),
@@ -661,7 +678,8 @@ async fn close_channel(channel: &Channel) -> TransportResult<()> {
         .map_err(map_lapin_error)
 }
 
-pub(crate) fn publish_properties(request: &PublishRequest) -> BasicProperties {
+pub(crate) fn publish_properties(request: &PublishRequest) -> TransportResult<BasicProperties> {
+    validate_publish_request(request)?;
     let mut properties = BasicProperties::default();
     if request.properties.persistent {
         properties = properties.with_delivery_mode(2);
@@ -691,7 +709,7 @@ pub(crate) fn publish_properties(request: &PublishRequest) -> BasicProperties {
     if !request.properties.headers.is_empty() || request.properties.delay_ms.is_some() {
         properties = properties.with_headers(headers);
     }
-    properties
+    Ok(properties)
 }
 
 fn publish_header_value(value: &HeaderValue) -> AMQPValue {
@@ -884,10 +902,12 @@ mod tests {
 
     use super::{
         LapinEventStream, build_tls_config, connection_uri, map_header_value, map_headers,
-        map_lapin_error, publish_header_value, publish_properties,
+        map_lapin_error, publish_header_value, publish_properties, validate_exchange_spec,
+        validate_queue_spec,
     };
     use crate::config::{BrokerConfig, Credentials, Endpoint, TlsConfig, TlsVerify};
     use crate::transport::TransportEventStream;
+    use crate::transport::validation::MAX_HEADER_NESTING;
     use crate::transport::{HeaderFloat, HeaderValue, PublishProperties, PublishRequest};
 
     fn protocol_error(kind: AMQPErrorKind, message: &str) -> lapin::Error {
@@ -1165,6 +1185,25 @@ mod tests {
     }
 
     #[test]
+    fn uri_rejects_invalid_vhost_without_exposing_it() {
+        let mut config = broker_with_tls("rabbit.example.com", TlsConfig::disabled());
+        config.name = "sensitive-broker-name".to_owned();
+        for invalid in ["s".repeat(256), "secret\0vhost".to_owned()] {
+            config.vhost = invalid.clone();
+            let error = connection_uri(&config, &config.hosts[0]).expect_err("invalid vhost");
+            assert_eq!(
+                error.kind(),
+                crate::transport::TransportErrorKind::Configuration
+            );
+            assert!(error.to_string().contains("brokers[].vhost"));
+            assert!(!error.to_string().contains(&config.name));
+            assert!(!error.to_string().contains(&invalid));
+        }
+        config.vhost = "é".repeat(127) + "a";
+        assert!(connection_uri(&config, &config.hosts[0]).is_ok());
+    }
+
+    #[test]
     fn uri_percent_encodes_credentials_and_vhost_as_segments() {
         let config = BrokerConfig {
             name: "primary".to_owned(),
@@ -1214,6 +1253,235 @@ mod tests {
     }
 
     #[test]
+    fn overlong_message_id_does_not_panic_during_encoding() {
+        let request = PublishRequest {
+            exchange: "jobs".into(),
+            routing_key: "high".into(),
+            payload: Bytes::from_static(b"job"),
+            mandatory: true,
+            properties: PublishProperties {
+                message_id: Some("a".repeat(256).into()),
+                ..PublishProperties::default()
+            },
+        };
+        let error = publish_properties(&request).expect_err("invalid message_id must fail");
+        assert_eq!(
+            error.kind(),
+            crate::transport::TransportErrorKind::Configuration
+        );
+        assert!(!error.is_recoverable());
+        assert!(error.to_string().contains("message_id"));
+    }
+
+    #[test]
+    fn plugin_exchange_name_does_not_panic_after_suffix() {
+        let name = crate::topology::delay::delayed_exchange_name(&"e".repeat(250));
+        let spec = crate::topology::delay::delayed_exchange_spec(&name);
+        let error = validate_exchange_spec(&spec).expect_err("oversized plugin exchange must fail");
+        assert_eq!(
+            error.kind(),
+            crate::transport::TransportErrorKind::Configuration
+        );
+        assert!(!error.is_recoverable());
+        assert!(error.to_string().contains("exchange.name"));
+        assert!(!error.to_string().contains(&name));
+    }
+
+    #[test]
+    fn topology_specs_reject_invalid_names_and_nested_argument_keys() {
+        let mut queue = crate::transport::QueueSpec {
+            name: "valid".to_owned(),
+            durable: true,
+            exclusive: false,
+            auto_delete: false,
+            kind: crate::transport::QueueKind::Quorum,
+            dead_letter_exchange: None,
+            dead_letter_routing_key: None,
+            message_ttl: None,
+            expires: None,
+            delivery_limit: None,
+            arguments: crate::transport::Headers::new(),
+        };
+        queue.name = "q".repeat(256);
+        let error = validate_queue_spec(&queue).expect_err("queue name must be bounded");
+        assert!(error.to_string().contains("queue.name"));
+        queue.name = "valid".to_owned();
+        let mut nested = crate::transport::Headers::new();
+        nested.insert("secret\0name".to_owned(), HeaderValue::Void);
+        queue.arguments.insert(
+            "outer".to_owned(),
+            HeaderValue::Array(vec![HeaderValue::Table(nested.clone())]),
+        );
+        let error = validate_queue_spec(&queue).expect_err("invalid queue argument key");
+        assert!(
+            error
+                .to_string()
+                .contains("queue.arguments[0].array[0].table[0].key")
+        );
+        assert!(!error.to_string().contains("secret"));
+        let mut exchange = crate::topology::delay::delayed_exchange_spec("valid");
+        exchange
+            .arguments
+            .insert("outer".to_owned(), HeaderValue::Table(nested));
+        let error = validate_exchange_spec(&exchange).expect_err("invalid exchange argument key");
+        assert!(
+            error
+                .to_string()
+                .contains("exchange.arguments[0].table[0].key")
+        );
+        assert!(!error.is_recoverable());
+    }
+
+    #[test]
+    fn publication_short_strings_are_bounded_without_exposing_values() {
+        for field in [
+            "exchange",
+            "routing_key",
+            "content_type",
+            "correlation_id",
+            "message_id",
+            "headers key",
+        ] {
+            for invalid in ["s".repeat(256), "secret\0value".to_owned()] {
+                let mut request = PublishRequest {
+                    exchange: "jobs".into(),
+                    routing_key: "high".into(),
+                    payload: Bytes::new(),
+                    mandatory: true,
+                    properties: PublishProperties::default(),
+                };
+                match field {
+                    "exchange" => request.exchange = invalid.clone().into(),
+                    "routing_key" => request.routing_key = invalid.clone().into(),
+                    "content_type" => {
+                        request.properties.content_type = Some(invalid.clone().into());
+                    }
+                    "correlation_id" => {
+                        request.properties.correlation_id = Some(invalid.clone().into());
+                    }
+                    "message_id" => request.properties.message_id = Some(invalid.clone().into()),
+                    "headers key" => {
+                        request
+                            .properties
+                            .headers
+                            .insert(invalid.clone(), HeaderValue::Void);
+                    }
+                    _ => unreachable!(),
+                }
+                let error = publish_properties(&request).expect_err("invalid value must fail");
+                assert_eq!(
+                    error.kind(),
+                    crate::transport::TransportErrorKind::Configuration
+                );
+                assert!(!error.is_recoverable());
+                assert!(error.to_string().contains(if field == "headers key" {
+                    "headers[0].key"
+                } else {
+                    field
+                }));
+                assert!(!error.to_string().contains(&invalid));
+            }
+        }
+    }
+
+    #[test]
+    fn short_string_limit_counts_utf8_bytes() {
+        let mut request = PublishRequest {
+            exchange: "jobs".into(),
+            routing_key: "high".into(),
+            payload: Bytes::new(),
+            mandatory: true,
+            properties: PublishProperties::default(),
+        };
+        request.properties.message_id = Some(format!("{}x", "é".repeat(127)).into());
+        assert!(publish_properties(&request).is_ok());
+        request.properties.message_id = Some("é".repeat(128).into());
+        assert!(publish_properties(&request).is_err());
+    }
+
+    #[test]
+    fn nested_header_keys_obey_the_same_short_string_limits() {
+        let mut request = PublishRequest {
+            exchange: "jobs".into(),
+            routing_key: "high".into(),
+            payload: Bytes::new(),
+            mandatory: true,
+            properties: PublishProperties::default(),
+        };
+        for invalid in ["k".repeat(256), "secret\0key".to_owned()] {
+            let mut nested = super::super::Headers::new();
+            nested.insert(invalid.clone(), HeaderValue::Void);
+            request.properties.headers.insert(
+                "outer".to_owned(),
+                HeaderValue::Array(vec![HeaderValue::Table(nested)]),
+            );
+            let error = publish_properties(&request).expect_err("invalid nested key must fail");
+            assert_eq!(
+                error.kind(),
+                crate::transport::TransportErrorKind::Configuration
+            );
+            assert!(!error.is_recoverable());
+            assert!(
+                error
+                    .to_string()
+                    .contains("headers[0].array[0].table[0].key")
+            );
+            assert!(!error.to_string().contains(&invalid));
+        }
+    }
+
+    #[test]
+    fn invalid_header_paths_identify_sorted_entries_without_exposing_keys() {
+        let mut headers = crate::transport::Headers::new();
+        headers.insert("a".to_owned(), HeaderValue::Void);
+        let mut nested = crate::transport::Headers::new();
+        nested.insert("a".to_owned(), HeaderValue::Void);
+        nested.insert("secret\0key".to_owned(), HeaderValue::Void);
+        headers.insert(
+            "z".to_owned(),
+            HeaderValue::Array(vec![HeaderValue::Void, HeaderValue::Table(nested)]),
+        );
+        let error = crate::transport::validation::validate_headers(&headers, "headers")
+            .expect_err("invalid nested key");
+        assert!(
+            error
+                .to_string()
+                .contains("headers[1].array[1].table[1].key")
+        );
+        assert!(!error.to_string().contains("secret"));
+    }
+
+    #[test]
+    fn nested_headers_respect_the_codec_depth_limit() {
+        let mut request = PublishRequest {
+            exchange: "jobs".into(),
+            routing_key: "high".into(),
+            payload: Bytes::new(),
+            mandatory: true,
+            properties: PublishProperties::default(),
+        };
+        let mut value = HeaderValue::Void;
+        for _ in 1..MAX_HEADER_NESTING {
+            value = HeaderValue::Array(vec![value]);
+        }
+        request
+            .properties
+            .headers
+            .insert("outer".to_owned(), value.clone());
+        assert!(publish_properties(&request).is_ok());
+        request
+            .properties
+            .headers
+            .insert("outer".to_owned(), HeaderValue::Array(vec![value]));
+        let error = publish_properties(&request).expect_err("excessive nesting must fail");
+        assert_eq!(
+            error.kind(),
+            crate::transport::TransportErrorKind::Configuration
+        );
+        assert!(!error.is_recoverable());
+    }
+
+    #[test]
     fn outgoing_application_headers_are_merged_with_delay_header() {
         let mut request = PublishRequest {
             exchange: "jobs.delayed".into(),
@@ -1228,7 +1496,7 @@ mod tests {
             .insert("x-rabbit-rs-attempts".to_owned(), HeaderValue::Integer(3));
         request.properties.delay_ms = Some(5_000);
 
-        let properties = publish_properties(&request);
+        let properties = publish_properties(&request).expect("valid properties");
         let headers = properties.headers().as_ref().expect("AMQP headers");
 
         assert!(matches!(
@@ -1271,7 +1539,7 @@ mod tests {
             HeaderValue::Binary(Bytes::from_static(b"worker")),
         );
 
-        let properties = publish_properties(&request);
+        let properties = publish_properties(&request).expect("valid properties");
         let headers = properties.headers().as_ref().expect("AMQP headers");
 
         assert_eq!(headers.inner().get("nothing"), Some(&AMQPValue::Void));

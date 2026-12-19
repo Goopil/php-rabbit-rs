@@ -99,6 +99,46 @@ fn batch(message_ids: &[&str]) -> Vec<(std::sync::Arc<str>, PublishRequest)> {
 }
 
 #[tokio::test(start_paused = true)]
+async fn blind_rejects_invalid_wire_values_before_admission() {
+    let transport = Arc::new(MockTransport::default());
+    let pool = blind_pool_with_byte_budget(&transport, 8, 7);
+    let invalid_id = request(&"s".repeat(256));
+    let mut invalid_header = request("header");
+    let mut invalid_delayed = request("delayed");
+    invalid_delayed.destination = Destination::new("e".repeat(250), "default");
+    invalid_delayed.properties.delay_ms = Some(1);
+    let mut nested = rabbit_rs_core::transport::Headers::new();
+    nested.insert(
+        "n".repeat(256),
+        rabbit_rs_core::transport::HeaderValue::Void,
+    );
+    invalid_header.properties.headers.insert(
+        "outer".to_owned(),
+        rabbit_rs_core::transport::HeaderValue::Table(nested),
+    );
+    for (request, path) in [
+        (invalid_id, "message_id"),
+        (invalid_header, "headers[0].table[0].key"),
+        (invalid_delayed, "exchange"),
+    ] {
+        let error = pool
+            .publish_batch(vec![("default".into(), request)])
+            .await
+            .expect_err("invalid wire value must fail before admission");
+        assert_eq!(error.kind(), ClientErrorKind::Configuration);
+        assert!(error.to_string().contains(path));
+    }
+    pool.flush_blind().await.expect("flush");
+    assert!(publish_requests(&transport).is_empty());
+    pool.publish_batch(batch(&["valid"]))
+        .await
+        .expect("byte budget was released");
+    pool.flush_blind().await.expect("flush valid");
+    assert_eq!(publish_requests(&transport).len(), 1);
+    pool.close().await.expect("close pool");
+}
+
+#[tokio::test(start_paused = true)]
 async fn blind_batch_returns_while_every_publish_is_still_pending() {
     let transport = Arc::new(MockTransport::default());
     let gates: Vec<MockOperationGate> = (0..4).map(|_| transport.push_publish_gate()).collect();
