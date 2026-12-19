@@ -29,8 +29,10 @@ jobs:
         include:
           - { php: "8.4", flavor: cli }
           - { php: "8.5", flavor: cli }
+          - { php: "8.6", flavor: cli }
           - { php: "8.4", flavor: fpm }
           - { php: "8.5", flavor: fpm }
+          - { php: "8.6", flavor: fpm }
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
 
