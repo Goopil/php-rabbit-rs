@@ -42,10 +42,10 @@ jobs:
       - name: Install Rust 1.98
         uses: ./.github/actions/rust-setup
         with:
-          # Only host-side job on a PHP version other than 8.4: isolating its
-          # cache namespace keeps PHP-8.4-bound ext-php-rs artifacts out of
-          # the build (a restored 8.4 binding set survives cargo's freshness
-          # check and yields an extension PHP 8.6 refuses to load).
+          # Host-side jobs on a PHP version other than 8.4 (this one on 8.6,
+          # ci.yml's integration job too) must isolate their cache namespace:
+          # a restored 8.4 binding set survives cargo's freshness check and
+          # yields an extension PHP 8.6 refuses to load.
           cache-suffix: php86
 
       - name: Setup PHP 8.6
