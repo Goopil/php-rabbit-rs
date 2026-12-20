@@ -14,8 +14,12 @@ ARG RUST_VERSION=1.98.1
 # Superset of the package lists the PHPT (cli) and FPM certification (fpm)
 # jobs used to install on every run.
 RUN apt-get update -qq \
-    && apt-get install -y -qq libclang-dev curl gcc make unzip git jq \
+    && apt-get install -y -qq libclang-dev curl gcc make unzip git jq libonig-dev \
+    && docker-php-ext-install mbstring \
     && rm -rf /var/lib/apt/lists/*
+# libonig-dev + mbstring: the php:8.6 image dropped the mbstring the 8.4/8.5
+# images bundle (mbstring now needs system oniguruma); reinstalling it here
+# keeps every leg on the same extension surface.
 
 # Toolchain lives under /usr/local so the jobs' cache mounts
 # (/usr/local/cargo/{registry,git}) never shadow the baked binaries.
