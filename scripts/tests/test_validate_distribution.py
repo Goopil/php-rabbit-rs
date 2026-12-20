@@ -56,15 +56,17 @@ class DistributionValidationTest(unittest.TestCase):
         expected = {
             (php, arch, "linux", libc, ts)
             for php, arch, libc, ts in itertools.product(
-                ("8.2", "8.3", "8.4", "8.5"),
+                ("8.2", "8.3", "8.4", "8.5", "8.6"),
                 ("x86_64", "arm64"),
                 ("glibc", "musl"),
                 ("nts", "zts"),
             )
+            # 8.6 ships nts only: upstream 8.6-zts tags alias CLI builds.
+            if (php, ts) != ("8.6", "zts")
         }
         expected.update(
             (php, "arm64", "darwin", "bsdlibc", "nts")
-            for php in ("8.2", "8.3", "8.4", "8.5")
+            for php in ("8.2", "8.3", "8.4", "8.5", "8.6")
         )
         self.assertEqual(actual, expected)
         self.assertEqual(len(matrix["matrix"]), len(expected))
@@ -90,10 +92,10 @@ class DistributionValidationTest(unittest.TestCase):
 
     def test_workflow_matrix_drift_is_rejected(self):
         workflow = self.root / ".github/workflows/release.yml"
-        before = 'php: ["8.2", "8.3", "8.4", "8.5"]'
+        before = 'php: ["8.2", "8.3", "8.4", "8.5", "8.6"]'
         contents = workflow.read_text()
         self.assertIn(before, contents)
-        workflow.write_text(contents.replace(before, 'php: ["8.2", "8.3", "8.4", "8.6"]'))
+        workflow.write_text(contents.replace(before, 'php: ["8.2", "8.3", "8.4", "8.5"]'))
         result = self.validate()
         self.assertNotEqual(result.returncode, 0, result.stdout)
 
