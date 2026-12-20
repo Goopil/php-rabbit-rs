@@ -26,7 +26,7 @@ failed-job storage and a monitored dead-letter destination. See the
 
 ## Requirements
 
-- PHP **8.2**, **8.3**, **8.4**, **8.5**, or **8.6**
+- PHP **8.2**, **8.3**, **8.4**, or **8.5**
 - Laravel **12** or **13**
 - RabbitMQ **4.2.9 or newer**
 - `ext-rabbit_rs` — a compatible native extension (see [Installation](#installation))

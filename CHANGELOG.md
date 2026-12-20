@@ -10,7 +10,7 @@ Releases `v0.0.1` and `v0.0.2` predate this changelog; their tags remain availab
 
 ### Added
 
-- PHP 8.6 support across CI certification, install images and release artifacts (NTS only for now; ZTS blocked on upstream 8.6 images) (#395).
+- PHP 8.6 CI certification across the Laravel 12/13, PHPT and FPM matrices, the analysis/Octane/integration jobs and the nightly Octane runtimes (8.2 on all four servers, 8.6 on FrankenPHP) (#395).
 
 ### Fixed
 
@@ -34,12 +34,11 @@ Releases `v0.0.1` and `v0.0.2` predate this changelog; their tags remain availab
 
 ### Known limitations
 
-- PHP 8.6 artifacts are **NTS only for now**: every upstream `8.6-zts` Docker
-  image tag currently aliases a CLI build (checked 2026-12-19), so the ZTS
-  cells are excluded rather than shipped mislabeled. ZTS follows when real
-  upstream 8.6 ZTS images exist.
-- The Homebrew tap formula tracks PHP 8.4/8.5; macOS 8.6 users install
-  through PIE.
+- PHP 8.6 is CI-certified but its PIE/Docker distribution is deferred: every
+  upstream `8.6` Docker image is a ZTS build today (checked 2026-12-20), so
+  no NTS 8.6 assets could be produced; they follow in a dedicated release
+  when upstream ships real NTS images (refs #395).
+- The Homebrew tap formula tracks PHP 8.4/8.5.
 - Nightly 8.6 certification covers FrankenPHP today; the RoadRunner,
   OpenSwoole and Swoole 8.6 legs are deferred upstream (Laravel 12
   `create_sid()` incompatibility fixed in Laravel 13; Swoole's hard PHP 8.5

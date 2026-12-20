@@ -52,7 +52,10 @@ Then:
   together — four files, one shape. Digest pins for new PHP versions come
   from `docker buildx imagetools inspect php:<tag>` (glibc → `php:X-cli`,
   musl → `php:X-alpine`); the `*` case arm fails loudly on a new cell by
-  design.
+  design. Verify a candidate base image is truly NTS before pinning:
+  `docker run --rm <pin> php -r 'echo PHP_ZTS ? "ZTS" : "NTS";'` — on
+  2026-12-20 every upstream `8.6` tag aliased a ZTS build mislabeled as
+  cli, deferring the 8.6 distribution to a dedicated release (refs #395).
 - Replicate the three gates locally before tagging:
 
   ```bash
@@ -87,12 +90,12 @@ git tag vX.Y.Z && git push origin vX.Y.Z
 1. `create-release` — gates: prerelease rejection, Cargo version ↔ tag,
    `EXTENSION_CONSTRAINT` ↔ Cargo version, Packagist secret presence,
    release notes extraction, then creates the **draft** release.
-2. `build-linux` — 41 matrix cells (PHP × arch × libc × TS, minus the
-   sanctioned deferrals), compiled inside digest-pinned `php:X` images,
-   attested.
+2. `build-linux` — 36 matrix cells (PHP 8.2–8.5 × arch × libc × TS; 8.6
+   distribution deferred — see Phase 1), compiled inside digest-pinned
+   `php:X` images, attested.
 3. `build-macos` — arm64 NTS cells.
 4. `publish-release` — uploads the assets (ZIP + SHA256 + SBOM per cell —
-   123 files at the current shape) and flips the draft to published
+   108 files at the current shape) and flips the draft to published
    (`--latest`).
 5. `verify-release` — asserts asset counts and naming against
    `pie-matrix.json` (`validate-distribution.sh`).
@@ -117,10 +120,14 @@ Typical end-to-end duration: 40–60 minutes.
   (`gh run watch <id> --exit-status`).
 - Spot-check: release page shows the full asset set; `php --ri rabbit_rs`
   on an install cell reports X.Y.Z; ghcr has the new tags.
-- Close or annotate tracking issues (e.g. #395 closed with the v0.4.0 run
-  links).
+- Close or annotate tracking issues (#395 stays open: the 8.6
+  distribution follows in a dedicated release once upstream ships real NTS
+  images).
 - The README/doc examples refreshed in Phase 1 go stale for the *next*
   release by design; refresh them in the next release's prep commit.
+- A digest pin proves immutability, not thread safety: run the Phase 1
+  `PHP_ZTS` check inside the pinned image before tagging (the 8.6 Docker
+  Hub images are ZTS mislabeled as cli).
 
 ## RC path (prereleases)
 

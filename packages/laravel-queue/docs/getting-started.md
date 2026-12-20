@@ -15,7 +15,7 @@ php --ri rabbit_rs
 composer require goopil/rabbit-rs-laravel
 ```
 
-Details — macOS (Homebrew), Docker, manual binaries: the [installation guide](https://github.com/Goopil/php-rabbit-rs/blob/main/docs/reference.md#installation). Requirements: PHP 8.2–8.6, Laravel 12/13, a reachable RabbitMQ 4.2.9+ broker.
+Details — macOS (Homebrew), Docker, manual binaries: the [installation guide](https://github.com/Goopil/php-rabbit-rs/blob/main/docs/reference.md#installation). Requirements: PHP 8.2–8.5, Laravel 12/13, a reachable RabbitMQ 4.2.9+ broker.
 
 ## 1. Your first job in 3 minutes
 

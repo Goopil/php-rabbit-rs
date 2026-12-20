@@ -6,7 +6,7 @@ Start here to publish and consume with plain PHP. For installation options, deli
 
 ## Install
 
-Requires PHP 8.2–8.6, [PIE](https://github.com/php/pie), and a reachable RabbitMQ 4.2.9+ broker. The example uses `guest` / `guest` on localhost.
+Requires PHP 8.2–8.5, [PIE](https://github.com/php/pie), and a reachable RabbitMQ 4.2.9+ broker. The example uses `guest` / `guest` on localhost.
 
 ```bash
 pie install goopil/rabbit-rs-native
