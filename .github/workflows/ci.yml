@@ -403,6 +403,9 @@ jobs:
       - name: Check release distribution metadata
         run: python3 -m unittest discover -s scripts/tests
 
+  # RoadRunner on 8.6 hits PHP 8.6's create_sid() deprecation through Laravel
+  # 12's ArraySessionHandler (ErrorException at class-link time; fixed in
+  # Laravel 13 only). Stays on 8.4 until the Laravel 13 fixture work (issue #366).
   octane-runtime:
     name: Octane runtime (RoadRunner)
     runs-on: ubuntu-latest
@@ -419,9 +422,6 @@ jobs:
 
       - name: Install Rust 1.98
         uses: ./.github/actions/rust-setup
-        with:
-          components: clippy
-          cache-suffix: php86
 
       - name: Provision libclang 21 (self-sufficient LIBCLANG_PATH pin)
         run: sudo apt-get update -qq && sudo apt-get install -y -qq libclang-21-dev
@@ -434,15 +434,14 @@ jobs:
             .cargo-git
             .rustup-home
             target
-          # php86 dimension: an 8.4-built target/ must never restore here.
-          key: octane-runtime-php86-${{ hashFiles('**/Cargo.lock') }}
+          key: octane-runtime-${{ hashFiles('**/Cargo.lock') }}
           restore-keys: |
-            octane-runtime-php86-
+            octane-runtime-
 
-      - name: Setup PHP 8.6
+      - name: Setup PHP 8.4
         uses: shivammathur/setup-php@eb7c497e18156a6bbabfef1d3a82760b9eda3962
         with:
-          php-version: "8.6"
+          php-version: "8.4"
           coverage: none
           extensions: curl
 
