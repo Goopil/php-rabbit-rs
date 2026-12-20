@@ -384,8 +384,8 @@ jobs:
           # runners' setup-php PHP is NTS, so a ZTS target PHP is only
           # reachable through the docker_image mechanism. The macOS cell
           # proves PIE resolves the darwin-bsdlibc asset on an Apple Silicon
-          # runner (build-macos already compiles and smoke-loads 8.4 and
-          # 8.5). GitHub macOS runners ship no Docker for the lab, so the
+          # runner (build-macos compiles and smoke-loads 8.2-8.6). GitHub
+          # macOS runners ship no Docker for the lab, so the
           # macOS cell stops at PIE install + load + version match; broker
           # smoke for the darwin binary is covered by the RC functional
           # matrix's macos-arm64 cell (Homebrew RabbitMQ + --skip-recovery).

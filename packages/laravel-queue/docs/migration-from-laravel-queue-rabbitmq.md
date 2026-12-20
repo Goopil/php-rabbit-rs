@@ -20,7 +20,7 @@ composer require goopil/rabbit-rs-laravel    # queue driver (service provider au
 composer remove vladimir-yuldashev/laravel-queue-rabbitmq
 ```
 
-Requirements: PHP 8.2–8.5, Laravel 12/13, RabbitMQ 4.2.9+.
+Requirements: PHP 8.2–8.6, Laravel 12/13, RabbitMQ 4.2.9+.
 
 ## 2. Config mapping
 
