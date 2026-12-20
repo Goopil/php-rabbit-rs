@@ -12,6 +12,7 @@ use sha2::{Digest, Sha256};
 
 use crate::error::ConfigError;
 use crate::transport::QueueKind;
+use crate::transport::validation::{SHORT_STRING_ERROR, is_valid_short_string};
 
 /// A `RabbitMQ` network endpoint.
 #[derive(Clone, Debug, Deserialize, Eq, Ord, PartialEq, PartialOrd)]
@@ -844,6 +845,9 @@ impl Config {
                     "references an unknown broker",
                 ));
             }
+            if !is_valid_short_string(&subscription.queue) {
+                return Err(ConfigError::new(path + ".queue", SHORT_STRING_ERROR));
+            }
             if subscription.weight == 0 {
                 return Err(ConfigError::new(
                     path + ".weight",
@@ -1006,6 +1010,12 @@ impl ValidatedConfig {
             return Err(ConfigError::new(
                 format!("workers.{profile}"),
                 "automatic profile names must carry a queue after __auto__.",
+            ));
+        }
+        if !is_valid_short_string(queue) {
+            return Err(ConfigError::new(
+                format!("workers.__auto__.subscriptions.{SUBSCRIPTION_NAME}.queue"),
+                SHORT_STRING_ERROR,
             ));
         }
         if self.brokers.len() != 1 {
@@ -1434,6 +1444,44 @@ mod tests {
         let error = candidate.validate().unwrap_err();
 
         assert_eq!(error.path(), "workers.main.subscriptions.default.prefetch");
+    }
+
+    #[test]
+    fn subscription_queue_names_obey_amqp_short_string_limits_in_every_topology_mode() {
+        for topology_mode in [
+            TopologyMode::Declare,
+            TopologyMode::Verify,
+            TopologyMode::External,
+        ] {
+            for queue in ["q".repeat(256), "queue\0name".to_owned(), "é".repeat(128)] {
+                let mut candidate = config(vec![Endpoint::new("rabbit.local", 5672)]);
+                candidate.topology_mode = topology_mode;
+                candidate.workers[0].subscriptions[0].queue = queue.clone();
+
+                let Err(error) = candidate.validate() else {
+                    panic!(
+                        "invalid queue short strings must fail configuration ({topology_mode:?})"
+                    );
+                };
+
+                assert_eq!(
+                    error.path(),
+                    "workers.main.subscriptions.default.queue",
+                    "unexpected path for {topology_mode:?}"
+                );
+                assert!(
+                    !error.to_string().contains(&queue),
+                    "diagnostic must not repeat the invalid queue value"
+                );
+            }
+
+            let mut candidate = config(vec![Endpoint::new("rabbit.local", 5672)]);
+            candidate.topology_mode = topology_mode;
+            candidate.workers[0].subscriptions[0].queue = "é".repeat(127) + "a";
+            candidate
+                .validate()
+                .expect("a 255-byte UTF-8 queue name is valid");
+        }
     }
 
     fn prefetch_candidate_json() -> serde_json::Value {

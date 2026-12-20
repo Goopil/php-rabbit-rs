@@ -1,3 +1,4 @@
+pub(crate) mod validation;
 use std::{collections::BTreeMap, error::Error, fmt, sync::Arc, time::Duration};
 
 use async_trait::async_trait;
@@ -231,6 +232,9 @@ pub struct BindingSpec {
 /// pointer, and the adapter materializes exactly one owned short-string per
 /// property at the wire boundary. This is a minor breaking change of the
 /// public field types (documented in the changelog).
+/// The Lapin adapter rejects string properties and header keys over 255 UTF-8
+/// bytes or containing NUL when publishing, without including their values in
+/// the error. Exchange and routing key follow the same AMQP limit.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct PublishProperties {
     pub content_type: Option<Arc<str>>,
@@ -272,10 +276,14 @@ pub struct PublishRequest {
 /// id, message id, headers) across refactors. It deliberately surfaces the
 /// adapter-internal AMQP type for that purpose and is never compiled outside
 /// test builds.
+///
+/// # Panics
+///
+/// Panics when the request cannot be encoded.
 #[cfg(any(test, feature = "test-support"))]
 #[must_use]
 pub fn wire_publish_properties(request: &PublishRequest) -> ::lapin::protocol::BasicProperties {
-    self::lapin::publish_properties(request)
+    self::lapin::publish_properties(request).expect("invalid wire properties")
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
