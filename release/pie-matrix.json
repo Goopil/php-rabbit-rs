@@ -1,6 +1,6 @@
 {
   "$schema": "https://json-schema.org/draft-07/schema",
-  "description": "PIE release matrix: PHP 8.2-8.5 on Linux NTS/ZTS and macOS arm64 NTS.",
+  "description": "PIE release matrix: PHP 8.2-8.6 on Linux NTS/ZTS (8.6 NTS only) and macOS arm64 NTS.",
   "minimum_glibc": "2.31",
   "libre_ssl_required": false,
   "rust_toolchain": "1.98.1",
@@ -296,6 +296,42 @@
       "artifact_suffix": "php8.5-arm64-linux-musl-zts"
     },
     {
+      "php": "8.6",
+      "arch": "x86_64",
+      "os": "linux",
+      "libc": "glibc",
+      "thread_safety": "nts",
+      "ts_suffix": "-nts",
+      "artifact_suffix": "php8.6-x86_64-linux-glibc-nts"
+    },
+    {
+      "php": "8.6",
+      "arch": "x86_64",
+      "os": "linux",
+      "libc": "musl",
+      "thread_safety": "nts",
+      "ts_suffix": "-nts",
+      "artifact_suffix": "php8.6-x86_64-linux-musl-nts"
+    },
+    {
+      "php": "8.6",
+      "arch": "arm64",
+      "os": "linux",
+      "libc": "glibc",
+      "thread_safety": "nts",
+      "ts_suffix": "-nts",
+      "artifact_suffix": "php8.6-arm64-linux-glibc-nts"
+    },
+    {
+      "php": "8.6",
+      "arch": "arm64",
+      "os": "linux",
+      "libc": "musl",
+      "thread_safety": "nts",
+      "ts_suffix": "-nts",
+      "artifact_suffix": "php8.6-arm64-linux-musl-nts"
+    },
+    {
       "php": "8.2",
       "arch": "arm64",
       "os": "darwin",
@@ -330,6 +366,15 @@
       "thread_safety": "nts",
       "ts_suffix": "-nts",
       "artifact_suffix": "php8.5-arm64-darwin-bsdlibc-nts"
+    },
+    {
+      "php": "8.6",
+      "arch": "arm64",
+      "os": "darwin",
+      "libc": "bsdlibc",
+      "thread_safety": "nts",
+      "ts_suffix": "-nts",
+      "artifact_suffix": "php8.6-arm64-darwin-bsdlibc-nts"
     }
   ]
 }

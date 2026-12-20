@@ -8,6 +8,10 @@ Releases `v0.0.1` and `v0.0.2` predate this changelog; their tags remain availab
 
 ## [Unreleased]
 
+### Added
+
+- PHP 8.6 support across CI certification, install images and release artifacts (NTS only for now; ZTS blocked on upstream 8.6 images) (#395).
+
 ### Fixed
 
 - Clarify how native and Laravel `auto` delay modes differ and the limits of
