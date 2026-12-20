@@ -32,6 +32,19 @@ Releases `v0.0.1` and `v0.0.2` predate this changelog; their tags remain availab
   confirmed, including null providers and open Laravel database transactions.
   See the Laravel reference for worker recovery and broker delivery limits.
 
+### Known limitations
+
+- PHP 8.6 artifacts are **NTS only for now**: every upstream `8.6-zts` Docker
+  image tag currently aliases a CLI build (checked 2026-12-19), so the ZTS
+  cells are excluded rather than shipped mislabeled. ZTS follows when real
+  upstream 8.6 ZTS images exist.
+- The Homebrew tap formula tracks PHP 8.4/8.5; macOS 8.6 users install
+  through PIE.
+- Nightly 8.6 certification covers FrankenPHP today; the RoadRunner,
+  OpenSwoole and Swoole 8.6 legs are deferred upstream (Laravel 12
+  `create_sid()` incompatibility fixed in Laravel 13; Swoole's hard PHP 8.5
+  cap) and reopen as those dependencies move.
+
 ## [0.3.15] - 2026-12-06
 
 ### Added
