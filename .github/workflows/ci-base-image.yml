@@ -3,6 +3,9 @@ name: CI base image
 # Builds and publishes the ghcr.io/goopil/php-rs-ci:{php}-{flavor} images used
 # by the PHPT and FPM certification jobs in ci.yml. Runs when the Dockerfile
 # changes or on demand; the jobs pull the latest published tag.
+# Note: on a PR touching the Dockerfile, this rebuild races the ci.yml legs
+# pulling the same tags — a leg started before the rebuild finishes runs on
+# the previous image; re-run the failed job once the new tags are published.
 on:
   workflow_dispatch:
   push:
@@ -29,8 +32,10 @@ jobs:
         include:
           - { php: "8.4", flavor: cli }
           - { php: "8.5", flavor: cli }
+          - { php: "8.6", flavor: cli }
           - { php: "8.4", flavor: fpm }
           - { php: "8.5", flavor: fpm }
+          - { php: "8.6", flavor: fpm }
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
 

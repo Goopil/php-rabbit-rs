@@ -9,8 +9,8 @@ set -euo pipefail
 #   2. PIE 1.5.x pre-packaged binary naming convention, kept consistent
 #      across the packaging script, the release workflow, and the docs.
 #   3. Release artifacts, when the release directory contains archives:
-#      exactly the 108 expected files (36 ZIP + 36 SHA-256 + 36 SBOM for the
-#      32 Linux and 4 macOS cells), checksum
+#      exactly the 123 expected files (41 ZIP + 41 SHA-256 + 41 SBOM for the
+#      36 Linux and 5 macOS cells), checksum
 #      and SBOM validation, and version synchronization up to the git tag.
 #
 # Exits non-zero if any check fails. Run before tagging a release or
@@ -33,7 +33,7 @@ PIE_MATRIX="${ROOT_DIR}/release/pie-matrix.json"
 WORKFLOW="${ROOT_DIR}/.github/workflows/release.yml"
 DOCS="${ROOT_DIR}/docs/reference.md"
 SPLIT_SCRIPT="${ROOT_DIR}/scripts/split-laravel-package.sh"
-EXPECTED_MATRIX_ARCHIVE_COUNT=36
+EXPECTED_MATRIX_ARCHIVE_COUNT=41
 
 cargo_version() {
     grep -E '^version' "${CARGO_TOML}" | head -1 | sed 's/.*= *"//' | sed 's/"//'
@@ -206,7 +206,8 @@ ts_values="$(jq -r '.matrix[].thread_safety' "${PIE_MATRIX}" | sort -u)"
 expected_php="8.2
 8.3
 8.4
-8.5"
+8.5
+8.6"
 expected_arch="arm64
 x86_64"
 expected_os="darwin
@@ -218,7 +219,7 @@ expected_ts="nts
 zts"
 
 [[ "${php_values}" == "${expected_php}" ]] \
-    || fail "PHP versions are ${php_values//$'\n'/, }, expected 8.2,8.3,8.4,8.5"
+    || fail "PHP versions are ${php_values//$'\n'/, }, expected 8.2,8.3,8.4,8.5,8.6"
 [[ "${arch_values}" == "${expected_arch}" ]] \
     || fail "architectures are ${arch_values//$'\n'/, }, expected arm64,x86_64"
 [[ "${os_values}" == "${expected_os}" ]] \
@@ -230,10 +231,12 @@ zts"
 ok "PIE matrix values are correct"
 
 expected_platforms="$(
-    for php in 8.2 8.3 8.4 8.5; do
+    for php in 8.2 8.3 8.4 8.5 8.6; do
         for arch in x86_64 arm64; do
             for libc in glibc musl; do
                 for ts in nts zts; do
+                    # 8.6 ships nts only: upstream 8.6-zts tags alias CLI builds.
+                    if [[ "${php}" == "8.6" && "${ts}" == "zts" ]]; then continue; fi
                     printf '%s/%s/linux/%s/%s\n' "${php}" "${arch}" "${libc}" "${ts}"
                 done
             done
@@ -340,14 +343,14 @@ echo "==> Checking release workflow naming"
 linux_job="$(sed -n '/^  build-linux:/,/^    steps:/p' "${WORKFLOW}")"
 macos_job="$(sed -n '/^  build-macos:/,/^    steps:/p' "${WORKFLOW}")"
 for expected in \
-    'php: ["8.2", "8.3", "8.4", "8.5"]' \
+    'php: ["8.2", "8.3", "8.4", "8.5", "8.6"]' \
     'arch: ["x86_64", "arm64"]' \
     'ts: ["nts", "zts"]' \
     'libc: ["glibc", "musl"]'; do
     grep -Fq -- "${expected}" <<<"${linux_job}" \
         || fail "release.yml Linux matrix does not match the expected platforms: ${expected}"
 done
-grep -Fq -- 'php: ["8.2", "8.3", "8.4", "8.5"]' <<<"${macos_job}" \
+grep -Fq -- 'php: ["8.2", "8.3", "8.4", "8.5", "8.6"]' <<<"${macos_job}" \
     || fail "release.yml macOS matrix does not match the expected PHP versions"
 
 # Every build job must append the explicit thread-safety suffix from the
@@ -398,8 +401,8 @@ if [[ -n "${GITHUB_REF:-}" ]]; then
     fi
 fi
 
-# Expected inventory: all 36 matrix ZIPs, each with .sha256 and .sbom.json
-# sidecars — 108 files in total, matching the
+# Expected inventory: all 41 matrix ZIPs, each with .sha256 and .sbom.json
+# sidecars — 123 files in total, matching the
 # release workflow.
 declare -a expected_bases
 for i in $(seq 0 $((matrix_count - 1))); do

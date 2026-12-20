@@ -22,11 +22,11 @@ concurrency:
   cancel-in-progress: false
 
 jobs:
-  # PHP 8.5 glibc x86_64: the same full integration bar CI's `integration`
-  # job runs on PHP 8.4 (Rust integration suites + Laravel integration
-  # suite), on the PHP version real-broker CI does not cover.
-  integration-php85:
-    name: PHP 8.5 glibc x86_64 (full integration)
+  # PHP 8.6 glibc x86_64: the newest-PHP leg of the functional matrix,
+  # running the same full integration bar as CI's `integration` job
+  # (Rust integration suites + Laravel integration suite) on 8.6.
+  integration-php86:
+    name: PHP 8.6 glibc x86_64 (full integration)
     runs-on: ubuntu-latest
     env:
       # The ubuntu-26.04 image ships libclang 20/21/22; clang-sys picks the
@@ -42,16 +42,16 @@ jobs:
       - name: Install Rust 1.98
         uses: ./.github/actions/rust-setup
         with:
-          # Only host-side job on a PHP version other than 8.4: isolating its
-          # cache namespace keeps PHP-8.4-bound ext-php-rs artifacts out of
-          # the build (a restored 8.4 binding set survives cargo's freshness
-          # check and yields an extension PHP 8.5 refuses to load).
-          cache-suffix: php85
+          # Host-side jobs on a PHP version other than 8.4 (this one on 8.6,
+          # ci.yml's integration job too) must isolate their cache namespace:
+          # a restored 8.4 binding set survives cargo's freshness check and
+          # yields an extension PHP 8.6 refuses to load.
+          cache-suffix: php86
 
-      - name: Setup PHP 8.5
+      - name: Setup PHP 8.6
         uses: shivammathur/setup-php@eb7c497e18156a6bbabfef1d3a82760b9eda3962
         with:
-          php-version: "8.5"
+          php-version: "8.6"
           coverage: none
           extensions: json
 
