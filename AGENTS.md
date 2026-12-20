@@ -116,3 +116,14 @@ The delivery contract is at-least-once: silent loss is unacceptable, while dupli
 - `cargo-deny` runs in CI (`deny` job) with config in `deny.toml`. Checks advisories (RUSTSEC), licenses, bans, and sources.
 - Clippy SARIF is generated in CI (`clippy-sarif` job) via the `clippy-sarif` crate and uploaded to GitHub Code Scanning.
 - Required GitHub secrets: `CODECOV_TOKEN`. (`SONAR_TOKEN` is no longer used by CI.)
+
+## Release Process
+
+Full walkthrough: `docs/release-process.md` (walked and validated on v0.4.0, 2026-12-20). The rules below are hard gates enforced by `.github/workflows/release.yml`'s `create-release` job — a tag that fails one is dead: delete the tag, fix, re-tag.
+
+- Bump the version atomically in all six places or the tag is rejected: `Cargo.toml` `[workspace.package] version`, `Cargo.lock` (via `cargo update -w`), `EXTENSION_CONSTRAINT` in `packages/laravel-queue/src/RabbitMqServiceProvider.php` (`^X.Y.Z`, gate: constraint↔Cargo), its docblock in `Support/ExtensionConstraint.php`, `packages/laravel-queue/composer.json` suggest text, and the `^X.Y.Z`-style constraint mentions in `docs/reference.md`.
+- `Cargo.toml` version MUST equal the git tag (gate "Verify Cargo.toml version matches tag"). There is no partial release: extension and Laravel bridge ship in lockstep.
+- The release notes come from the CHANGELOG: add `## [X.Y.Z] - YYYY-MM-DD` (exact format — `scripts/release-notes.sh` fails on missing/empty) with `### Added/Fixed/Changed` and a `### Known limitations` subsection. Never write notes in the GitHub UI and never pre-create the release: the workflow creates the draft itself (`gh release create --draft`) and publishes it.
+- Tag `vX.Y.Z` on the prep commit (`chore(release): Prepare X.Y.Z distribution`, squash-merged to main). Prerelease tags (`v*-rc*`) are rejected by `create-release` — RC validation runs through `release-candidate.yml` instead.
+- Asset-count invariants live in four files that change together: `release/pie-matrix.json`, `scripts/validate-distribution.sh` (`EXPECTED_MATRIX_ARCHIVE_COUNT`), `scripts/tests/test_validate_distribution.py`, and the hardcoded counts in `release.yml` `verify-release`. Digest pins for new PHP versions: re-resolve with `docker buildx imagetools inspect php:<tag>` and add the case arm — the `*` arm fails loudly on a new matrix cell by design.
+- After tagging, the pipeline is fully automatic: gates → build (41 cells, digest-pinned bases, attestations) → publish (123 assets) → `verify-release` → real `pie install` + upgrade/rollback cells (asserts `php --ri rabbit_rs` version) → Homebrew tap bump (`scripts/update-homebrew-formula.sh`) → Laravel mirror split + Packagist trigger (secret-gated) → `install-images.yml` publishes the ghcr install images. Watch it green, then close tracking issues.
