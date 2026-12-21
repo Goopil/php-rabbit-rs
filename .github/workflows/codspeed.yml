@@ -36,7 +36,7 @@ jobs:
       # The rabbit-rs-php bench compiles against ext-php-rs, which needs the
       # PHP headers and libclang for bindgen (same setup as the coverage job).
       - name: Setup PHP 8.4
-        uses: shivammathur/setup-php@eb7c497e18156a6bbabfef1d3a82760b9eda3962
+        uses: shivammathur/setup-php@c91f2a269170e088f7ac26baf75b2ed61772ce8a
         with:
           php-version: "8.4"
           coverage: none
@@ -51,7 +51,7 @@ jobs:
         run: cargo codspeed build --workspace --features rabbit-rs-core/bench,rabbit-rs-php/bench
 
       - name: Run the benchmarks
-        uses: CodSpeedHQ/action@ca909ca8b60401c041f627a1d9117aa90dce9524 # v5.8.1
+        uses: CodSpeedHQ/action@3035313c2eadbc2a714709ef24bffd2f82b9c469 # v5.8.2
         with:
           mode: simulation
           run: cargo codspeed run

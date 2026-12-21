@@ -39,7 +39,7 @@ jobs:
         uses: ./.github/actions/rust-setup
 
       - name: Setup PHP 8.4
-        uses: shivammathur/setup-php@eb7c497e18156a6bbabfef1d3a82760b9eda3962
+        uses: shivammathur/setup-php@c91f2a269170e088f7ac26baf75b2ed61772ce8a
         with:
           # 8.4 stays: cron-expression (latest) excludes 8.6, so the plain
           # composer install would fail — blocker logged with the other 8.6
