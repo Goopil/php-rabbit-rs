@@ -15,7 +15,10 @@ Releases `v0.0.1` and `v0.0.2` predate this changelog; their tags remain availab
 ### Fixed
 
 - Reject invalid AMQP short strings with configuration errors before encoding,
-  including nested header keys and vhosts; overlong inputs no longer panic.
+  including nested header keys, vhosts, generated consumer tags, expanded
+  route binding keys, route exchange names and dead-letter destinations;
+  overlong inputs no longer panic and invalid derived names no longer
+  permanently fail a shared broker connection.
 - Clarify how native and Laravel `auto` delay modes differ and the limits of
   delayed-publication confirmations.
 - Update benchmark and runtime-test Composer lockfiles to resolve newly
