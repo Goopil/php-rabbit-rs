@@ -10,6 +10,10 @@
 
 **Progress, 2026-12-30:** A candidate implements the opt-in route, bounded buckets, consumer pause, observable incident and operator recovery guidance. Focused tests and single-node broker experiments cover cancellation at full prefetch, retention and controlled redelivery, with one PHP extension and supervisor alert experiment. The pause remains process-local; `rabbit-rs:work` does not hold a slot after its child exits, so deployment requires explicit external supervision. Final integration checks and independent review remain pending; see `docs/audit/2026-12-20-reliable-ttl-acceptance.md` for evidence and limits. The checkboxes below retain the original acceptance criteria and do not assert completion.
 
+**Review blocker:** After a broker consumer cancellation or source error, verify that refetching the consumer recreates its source even if the connection generation did not change. The current source task exits after reporting the error, while the coordinator may reuse a consumer set that is still marked open. Add a regression and correct the lifecycle before considering this branch ready to merge.
+
+**Operator diagnostics:** Review also found that permanent release failures can be reported only as a generic `Publish` pause, with no actionable cause or stable message identity in the pause event. Preserve useful sanitized diagnostics without exposing credentials before declaring the recovery procedure complete.
+
 ## Global constraints
 
 - Preserve existing `auto`, `plugin` and `ttl` behavior and every existing delay queue; never sweep, delete or purge old buckets during migration.
