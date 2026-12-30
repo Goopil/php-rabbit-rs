@@ -19,6 +19,42 @@ describe('WorkerSupervisor integration', function () {
         supervisorCleanupStateDir($this->stateDir);
     });
 
+    it('relays a fragmented native pause while the worker is still alive', function (bool $inline, bool $logFails) {
+        $marker = $this->stateDir.'/pause-seen';
+        Log::shouldReceive('error')->once()->withArgs(static function (string $message, array $context): bool {
+            return $message === 'rabbit-rs: reliable TTL subscription paused'
+                && $context['worker_index'] === 0
+                && $context['kind'] === 'Publish';
+        })->andReturnUsing(static function () use ($marker, $logFails): void {
+            file_put_contents($marker, 'seen');
+            if ($logFails) {
+                throw new RuntimeException('log unavailable');
+            }
+        });
+        $program = <<<'PHP'
+            $line = '[rabbit-rs.ttl_pause] error: version=1 pid='.getmypid().' subscription_sha256='.str_repeat('a', 64).' generation=4 delivery_tag=7 kind=Publish'."\n";
+            fwrite(STDERR, substr($line, 0, 30));
+            usleep(20000);
+            fwrite(STDERR, substr($line, 30));
+            $deadline = microtime(true) + 2;
+            while (! is_file($argv[1]) && microtime(true) < $deadline) { usleep(10000); }
+            PHP;
+        $factory = static fn (): Process => new Process([PHP_BINARY, '-r', $program, $marker]);
+        $supervisor = new class(plan: [['connection' => 'rabbit-rs', 'queues' => ['default']]], workers: 1, maxRestarts: 0, baseBackoffSeconds: 0, processFactory: $factory, options: ['stop-when-empty' => true]) extends WorkerSupervisor
+        {
+            public bool $inline = true;
+
+            protected function canFork(): bool
+            {
+                return ! $this->inline && function_exists('pcntl_fork');
+            }
+        };
+        $supervisor->inline = $inline;
+
+        expect($supervisor->run())->toBe(0)
+            ->and(is_file($marker))->toBeTrue();
+    })->with([[true, false], [false, false], [true, true], [false, true]]);
+
     it('spawned worker receives worker index via environment', function () {
         // Crash mode keeps the run bounded: a clean-exiting child now recycles
         // indefinitely, so the supervisor would never return on its own.

@@ -294,6 +294,9 @@ impl DeliveryToken {
     /// [`SettlementErrorKind::Closed`] if the command channel is closed
     /// (state becomes `Lost`).
     pub(crate) fn try_settle(&self, settlement: Settlement) -> Result<(), SettlementErrorKind> {
+        if self.inner.settling.load(Ordering::Acquire) {
+            return Err(SettlementErrorKind::AlreadySettled);
+        }
         let terminal = match &settlement {
             Settlement::Release(delay) if delay.is_zero() => DeliveryState::Rejected as u8,
             Settlement::Ack | Settlement::Release(_) => DeliveryState::Acked as u8,
@@ -519,6 +522,7 @@ pub struct ConsumerError {
     /// available to callers that route the error through recovery, instead of
     /// flattening a permanent cause into a retryable message string.
     transport_source: Option<TransportError>,
+    retryable_publish: bool,
 }
 
 impl ConsumerError {
@@ -527,6 +531,7 @@ impl ConsumerError {
             kind,
             message: message.into(),
             transport_source: None,
+            retryable_publish: false,
         }
     }
 
@@ -538,7 +543,18 @@ impl ConsumerError {
             kind: ConsumerErrorKind::Transport,
             message,
             transport_source: Some(error),
+            retryable_publish: false,
         }
+    }
+
+    pub(crate) fn retryable_publish(message: impl Into<String>) -> Self {
+        let mut error = Self::new(ConsumerErrorKind::Publish, message);
+        error.retryable_publish = true;
+        error
+    }
+
+    pub(crate) const fn is_retryable_publish(&self) -> bool {
+        self.retryable_publish
     }
 
     /// The wrapped transport failure, when this error carries one.

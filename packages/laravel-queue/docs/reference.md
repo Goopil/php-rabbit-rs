@@ -906,7 +906,7 @@ Delay configuration is per connection, with `mode`, `buckets`,
     'queue' => 'orders',
     // ...
     'delay' => [
-        'mode' => 'auto',      // auto | plugin | ttl
+        'mode' => 'auto',      // auto | plugin | ttl | ttl_reliable
         'buckets' => [1, 5, 30, 120],
         'max_buckets' => 8,
         'queue_expiry_margin' => 60,
@@ -917,10 +917,79 @@ Delay configuration is per connection, with `mode`, `buckets`,
 - `auto` — publish delayed messages through the `x-delayed-message` exchange when the broker confirms the plugin (checked once per connection at compile time via the management API when configured, otherwise a native AMQP probe), degrading to the `ttl` bucket queues when the plugin is absent or unverifiable
 - `plugin` — require the plugin: a delayed publish throws `DelayPluginMissingException` when the configured probe proves it absent
 - `ttl` — always use TTL queue buckets
+- `ttl_reliable` — opt in to bounded quorum delay buckets and RabbitMQ's at-least-once dead-letter transfer, subject to the prerequisites below
 
 > **Note:** `blind` mode routes delayed publishes through the configured delay strategy, but does not wait for a broker confirmation. A routing, topology, or transport failure after hand-off can lose the publication.
 
 See [Topology — Delay routing](#delay-routing) for details.
+
+#### Reliable TTL prerequisites and recovery
+
+`ttl_reliable` is an opt-in alternative; it does not change or repair legacy
+`ttl` buckets. Configure each exact delayed destination and explicit per-bucket
+limits. For Laravel retries, include the default-exchange destination for
+every subscribed queue:
+
+```php
+'delay' => [
+    'mode' => 'ttl_reliable',
+    'buckets' => [1, 5, 30, 120],
+    'max_buckets' => 8,
+    'reliable' => [
+        'max_messages' => 10000,
+        'max_bytes' => 67108864,
+        'destinations' => [
+            ['exchange' => '', 'routing_key' => 'orders'],
+        ],
+    ],
+],
+```
+
+Use `safety => 'safe'`, manual acknowledgements and a nonzero prefetch.
+Producers must provide a stable, unique `message_id` if duplicates need to be
+identified across worker restarts. A synthesized ID for an incoming message
+without one can change on redelivery. Consumers must remain idempotent.
+
+Reliable buckets are durable quorum queues, request at-least-once dead-letter
+transfer and `reject-publish`, and have no automatic queue expiry. The broker's
+effective policies, capacity and target topology must remain compatible for
+the entire lifetime of retained messages. A confirm covers the initial bucket
+publication; it does not prove a specific final queue received the message.
+Monitor bucket saturation and old bucket generations, and plan their retention
+and eventual cleanup explicitly. `queue:clear` does not enumerate every retired
+generation; a ready-message count alone does not prove a bucket has no pending
+dead-letter transfers. Do not purge or delete buckets to recover an incident.
+
+On a permanent delayed-release failure, or after five unsuccessful transient
+publication attempts, the affected subscription is paused in its worker and
+the original remains unacknowledged. A full source lookahead can also pause
+that subscription with `SourceCapacity`; other subscriptions and already
+dispatched jobs may continue. The owning native consumer exposes the current
+incident via `getPausedSubscriptions()`; this is process-local and is not
+available from a separate `rabbit-rs:status` invocation.
+
+Set `RABBIT_RS_LOG=error` or a more verbose level and collect the worker's
+stderr. `rabbit-rs:work` relays validated pause records while its child is
+alive. The alert includes a worker index, PID, hashed subscription name,
+generation and channel-scoped delivery tag; a hash of a predictable name is
+not secret, and the tag is not a stable message ID. Logging and stderr are
+best effort and unauthenticated: monitor the collector as well as the worker.
+
+The pause does not survive an unexpected worker or supervisor restart.
+`rabbit-rs:work` automatically recycles children and does **not** hold a paused
+slot after its child exits. If an operator gate is required, run the worker
+under a process manager configured to keep it stopped after exit until an
+operator explicitly starts it, and avoid automatic recycling, autoscaling and
+unrelated restart signals during an incident. Consider job timeouts, memory
+limits, broker acknowledgement timeouts, quorum delivery limits and the DLX:
+these can cause redelivery or dead-lettering before intervention.
+
+To recover, identify the worker and subscription from restricted logs, inspect
+and correct the actual capacity, destination, policy or configuration problem,
+then deliberately replace the affected worker using its process manager.
+Refresh application configuration where applicable. Confirm that the old PID
+exited, the replacement uses the corrected configuration, processing resumes
+and alerts stop. A controlled restart can redeliver work and create duplicates.
 
 ### Status monitoring
 

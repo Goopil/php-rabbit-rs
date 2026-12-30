@@ -150,7 +150,16 @@ After an outage, an ACK carrying an old generation is rejected by the extension.
 
 The native delay driver is `auto` by default, an alias for `plugin`: it does not automatically fall back to TTL buckets. Laravel resolves its own `auto` mode at connection compilation: it uses the plugin when a broker probe confirms availability and otherwise selects TTL buckets. Explicit `ttl` mode uses configurable buckets. A publisher confirmation does not guarantee eventual delayed delivery through either strategy; see the [broker evidence](../audit/2026-11-25-real-broker-evidence.md).
 
-Delay queues are declared lazily, durable when needed, and given a queue expiry to avoid unbounded topology growth. Delays are rounded up to the bucket so a job is never delivered before its due time.
+Legacy TTL delay queues are declared lazily, durable when needed, and given a queue expiry to avoid unbounded topology growth. Delays are rounded up to the bucket so a job is never delivered before its due time.
+
+The opt-in `ttl_reliable` strategy instead uses bounded quorum buckets without
+queue expiry and requests at-least-once dead-letter transfer. Its guarantees
+depend on effective broker policies, destinations, storage limits and an
+operator-controlled queue lifecycle. A confirmed initial publication does not
+prove delivery to a particular final queue. Permanent delayed-release failures
+pause the affected subscription locally for operator intervention; a worker
+restart can cause redelivery. The operating prerequisites and limits are in the
+[Laravel reference](../../packages/laravel-queue/docs/reference.md#reliable-ttl-prerequisites-and-recovery).
 
 ## Reconnection
 

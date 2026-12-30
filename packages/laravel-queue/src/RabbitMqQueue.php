@@ -582,11 +582,14 @@ class RabbitMqQueue extends Queue implements ClearableQueue, QueueContract
         }
     }
 
-    /** @param array{delivery_tag: int, subscription: string, error_kind: string, message: string} $error */
+    /** @param array{delivery_tag: int, subscription: string, error_kind: string, message: string, settlement_status?: string} $error */
     private function logSettlementError(array $error): void
     {
         if (in_array($error['error_kind'], ['MaxAttempts', 'InvalidDelay'], true)) {
-            $this->container->make('log')->error('rabbit-rs: poison delivery settled', $error);
+            $message = ($error['settlement_status'] ?? null) === 'pending'
+                ? 'rabbit-rs: poison settlement pending'
+                : 'rabbit-rs: poison delivery settled';
+            $this->container->make('log')->error($message, $error);
 
             return;
         }

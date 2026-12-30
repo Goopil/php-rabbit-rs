@@ -1,5 +1,5 @@
 use std::{
-    collections::HashMap,
+    collections::{HashMap, HashSet, VecDeque},
     num::NonZeroU32,
     sync::{
         Arc, Mutex,
@@ -7,10 +7,10 @@ use std::{
     },
 };
 
-use tokio::sync::{Notify, mpsc, oneshot, watch};
+use tokio::sync::{Notify, Semaphore, mpsc, oneshot, watch};
 
 use super::{
-    ConsumerError, Delivery, DeliveryTokenInner, PrefetchStat, SettlementError,
+    ConsumerError, ConsumerErrorKind, Delivery, DeliveryTokenInner, PrefetchStat, SettlementError,
     SettlementErrorKind, SubscriptionId, SubscriptionPolicy,
     actor::{ConsumerCommand, ControlCommand, run_actor},
     attempts::DEFAULT_MAX_ATTEMPTS_NON_ZERO,
@@ -30,6 +30,32 @@ const BUFFER_CAPACITY_MULTIPLIER: usize = 2;
 /// oldest errors instead of blocking — the consumer loop must never stall
 /// waiting for the embedder to call `drain_errors`.
 const ERROR_CHANNEL_CAPACITY: usize = 256;
+const LOOKAHEAD_METADATA_FLOOR: u64 = 1024 * 1024;
+const MAX_LOOKAHEAD_HEADER_DEPTH: usize = 32;
+
+/// Reason a reliable TTL subscription is paused.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum PauseReason {
+    /// The delayed publication failed or exhausted its retry budget.
+    Publish,
+    /// No publisher is available for the delayed release.
+    MissingPublisher,
+    /// The bounded source lookahead cannot accept another delivery.
+    SourceCapacity,
+}
+
+/// Current process-local incident for one paused subscription.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct PausedSubscription {
+    /// The configured subscription identifier.
+    pub subscription: SubscriptionId,
+    /// The failure category, without broker response text.
+    pub kind: PauseReason,
+    /// Delivery tag, scoped to this consumer generation.
+    pub delivery_tag: u64,
+    /// Connection generation that owns the delivery tag.
+    pub generation: u64,
+}
 
 pub struct Subscription {
     pub(crate) id: SubscriptionId,
@@ -201,6 +227,35 @@ impl ConsumerSet {
         metrics: Metrics,
         generation: u64,
     ) -> Result<ConsumerSetHandle, ConsumerError> {
+        let reliable = subscriptions.iter().any(|subscription| {
+            matches!(&subscription.delay_strategy, Some(DelayStrategy::TtlBuckets(plan)) if !plan.expires())
+        });
+        if reliable {
+            let mut ids = HashSet::with_capacity(subscriptions.len());
+            if subscriptions
+                .iter()
+                .any(|subscription| !ids.insert(&subscription.id))
+            {
+                return Err(ConsumerError::new(
+                    ConsumerErrorKind::InvalidSubscription,
+                    "reliable TTL requires unique subscription IDs",
+                ));
+            }
+        }
+        if subscriptions.iter().any(|subscription| {
+            matches!(&subscription.delay_strategy, Some(DelayStrategy::TtlBuckets(plan)) if !plan.expires())
+                && (subscription.early_ack || subscription.no_ack || match subscription.prefetch {
+                    PrefetchConfig::Fixed(value) => value == 0,
+                    PrefetchConfig::Adaptive { initial, min, max, target_buffer } => {
+                        min == 0 || max < min || initial < min || initial > max || target_buffer.is_zero()
+                    }
+                })
+        }) {
+            return Err(ConsumerError::new(
+                ConsumerErrorKind::InvalidSubscription,
+                "reliable TTL requires manual acknowledgement and valid nonzero prefetch",
+            ));
+        }
         let total_prefetch: u64 = subscriptions
             .iter()
             .map(|subscription| u64::from(subscription.prefetch.ceiling()))
@@ -234,7 +289,7 @@ impl ConsumerSet {
         let (close_tx, close_rx) = watch::channel(false);
         let close_completion: Arc<Mutex<Option<oneshot::Sender<()>>>> = Arc::new(Mutex::new(None));
 
-        tokio::spawn(run_actor(
+        let actor = run_actor(
             subscriptions,
             incoming_rx,
             control_rx,
@@ -246,7 +301,7 @@ impl ConsumerSet {
             error_rx.clone(),
             metrics.clone(),
             dispatch_notify.clone(),
-            close_rx,
+            close_rx.clone(),
             close_completion.clone(),
             // `pending_incoming` must absorb every delivery the pumps can
             // push for one full prefetch cycle: flat `COMMAND_CAPACITY` would
@@ -256,9 +311,19 @@ impl ConsumerSet {
                 .unwrap_or(usize::MAX)
                 .max(COMMAND_CAPACITY),
             qos_txs,
-        ));
+        );
+        let (finished_tx, finished_rx) = watch::channel(false);
+        tokio::spawn(async move {
+            actor.await;
+            let _ = finished_tx.send(true);
+        });
         for spec in sources {
-            spawn_source(spec, incoming_tx.clone());
+            spawn_source(
+                spec,
+                incoming_tx.clone(),
+                control_tx.clone(),
+                close_rx.clone(),
+            );
         }
 
         Ok(ConsumerSetHandle {
@@ -272,6 +337,7 @@ impl ConsumerSet {
             pending_error: Arc::new(Mutex::new(None)),
             close_tx: Arc::new(close_tx),
             close_completion,
+            close_finished: finished_rx,
         })
     }
 }
@@ -284,7 +350,10 @@ struct SourceSpec {
     consumer_tag: String,
     queue: String,
     no_ack: bool,
-    qos_rx: watch::Receiver<u16>,
+    qos_rx: watch::Receiver<Option<u16>>,
+    admission: Option<Arc<Semaphore>>,
+    lookahead_capacity: usize,
+    lookahead_bytes: u64,
 }
 
 /// Sets `QoS`, registers the consumer, and creates the per-subscription resize
@@ -294,8 +363,14 @@ struct SourceSpec {
 /// before the error propagates.
 async fn build_sources(
     subscriptions: &[Subscription],
-) -> Result<(HashMap<SubscriptionId, watch::Sender<u16>>, Vec<SourceSpec>), ConsumerError> {
-    let mut qos_txs: HashMap<SubscriptionId, watch::Sender<u16>> =
+) -> Result<
+    (
+        HashMap<SubscriptionId, watch::Sender<Option<u16>>>,
+        Vec<SourceSpec>,
+    ),
+    ConsumerError,
+> {
+    let mut qos_txs: HashMap<SubscriptionId, watch::Sender<Option<u16>>> =
         HashMap::with_capacity(subscriptions.len());
     let mut sources: Vec<SourceSpec> = Vec::with_capacity(subscriptions.len());
     for subscription in subscriptions {
@@ -323,7 +398,7 @@ async fn build_sources(
                 return Err(ConsumerError::from_transport(error));
             }
         };
-        let (qos_tx, qos_rx) = watch::channel(subscription.prefetch.initial_value());
+        let (qos_tx, qos_rx) = watch::channel(Some(subscription.prefetch.initial_value()));
         qos_txs.insert(subscription.id.clone(), qos_tx);
         sources.push(SourceSpec {
             id: subscription.id.clone(),
@@ -333,12 +408,25 @@ async fn build_sources(
             queue: subscription.queue.clone(),
             no_ack: subscription.no_ack,
             qos_rx,
+            admission: matches!(&subscription.delay_strategy, Some(DelayStrategy::TtlBuckets(plan)) if !plan.expires())
+                .then(|| Arc::new(Semaphore::new(usize::from(subscription.prefetch.ceiling())))),
+            lookahead_capacity: usize::from(subscription.prefetch.ceiling()),
+            lookahead_bytes: subscription.max_buffered_bytes,
         });
     }
     Ok((qos_txs, sources))
 }
 
-fn spawn_source(spec: SourceSpec, incoming_tx: mpsc::Sender<ConsumerCommand>) {
+fn spawn_source(
+    spec: SourceSpec,
+    incoming_tx: mpsc::Sender<ConsumerCommand>,
+    control_tx: mpsc::Sender<ControlCommand>,
+    mut close_rx: watch::Receiver<bool>,
+) {
+    if spec.admission.is_some() {
+        tokio::spawn(run_reliable_source(spec, incoming_tx, control_tx, close_rx));
+        return;
+    }
     let SourceSpec {
         id: subscription,
         mut stream,
@@ -347,6 +435,9 @@ fn spawn_source(spec: SourceSpec, incoming_tx: mpsc::Sender<ConsumerCommand>) {
         queue,
         no_ack,
         mut qos_rx,
+        admission,
+        lookahead_capacity: _,
+        lookahead_bytes: _,
     } = spec;
     tokio::spawn(async move {
         // A pending resize: the adaptive controller changed the window and
@@ -359,37 +450,37 @@ fn spawn_source(spec: SourceSpec, incoming_tx: mpsc::Sender<ConsumerCommand>) {
         // the resize arm instead — close terminates the pump through the
         // command channel.
         let mut actor_alive = true;
+        let mut permit = None;
         loop {
             tokio::select! {
-                result = stream.next() => {
+                changed = close_rx.changed() => {
+                    if changed.is_err() || *close_rx.borrow() { return; }
+                }
+                acquired = async { admission.as_ref().expect("guarded admission").clone().acquire_owned().await }, if admission.is_some() && permit.is_none() => {
+                    let Ok(acquired) = acquired else { return; };
+                    permit = Some(acquired);
+                }
+                result = stream.next(), if admission.is_none() || permit.is_some() => {
                     let Some(result) = result else {
                         let Some(value) = pending_qos.take() else {
                             // Unexpected stream termination: the subscription
                             // is dead (connection lost, channel closed).
                             // Surface one terminal error so `next()` unblocks
                             // instead of parking forever.
-                            let _ = incoming_tx
-                                .send(ConsumerCommand::Incoming {
-                                    subscription,
-                                    result: Err(TransportError::connection(
-                                        "consumer delivery stream ended",
-                                    )),
-                                })
-                                .await;
+                            report_source_error(&incoming_tx, &subscription, "consumer delivery stream ended").await;
                             return;
                         };
+                        if qos_rx.borrow().is_none() {
+                            return;
+                        }
                         // Deliberate cancellation: apply the new window and
                         // re-subscribe. In-flight deliveries were drained
                         // above; nothing is requeued or lost.
                         if let Err(error) = channel.set_qos(value).await {
-                            let _ = incoming_tx
-                                .send(ConsumerCommand::Incoming {
-                                    subscription: subscription.clone(),
-                                    result: Err(TransportError::connection(format!(
-                                        "adaptive prefetch resize set_qos failed: {error}"
-                                    ))),
-                                })
-                                .await;
+                            report_source_error(&incoming_tx, &subscription, format!("adaptive prefetch resize set_qos failed: {error}")).await;
+                            return;
+                        }
+                        if qos_rx.borrow().is_none() {
                             return;
                         }
                         match channel
@@ -403,14 +494,7 @@ fn spawn_source(spec: SourceSpec, incoming_tx: mpsc::Sender<ConsumerCommand>) {
                         {
                             Ok(new_stream) => stream = new_stream,
                             Err(error) => {
-                                let _ = incoming_tx
-                                    .send(ConsumerCommand::Incoming {
-                                        subscription,
-                                        result: Err(TransportError::connection(format!(
-                                            "adaptive prefetch re-consume failed: {error}"
-                                        ))),
-                                    })
-                                    .await;
+                                report_source_error(&incoming_tx, &subscription, format!("adaptive prefetch re-consume failed: {error}")).await;
                                 return;
                             }
                         }
@@ -420,6 +504,7 @@ fn spawn_source(spec: SourceSpec, incoming_tx: mpsc::Sender<ConsumerCommand>) {
                         .send(ConsumerCommand::Incoming {
                             subscription: subscription.clone(),
                             result,
+                            permit: permit.take(),
                         })
                         .await
                         .is_err()
@@ -432,19 +517,20 @@ fn spawn_source(spec: SourceSpec, incoming_tx: mpsc::Sender<ConsumerCommand>) {
                         actor_alive = false;
                         continue;
                     }
-                    let value = *qos_rx.borrow();
+                    let value = *qos_rx.borrow_and_update();
+                    let Some(value) = value else {
+                        if pending_qos.is_none()
+                            && let Err(error) = channel.cancel(&consumer_tag).await
+                        {
+                            report_source_error(&incoming_tx, &subscription, format!("subscription pause cancel failed: {error}")).await;
+                        }
+                        return;
+                    };
                     if pending_qos.is_none() {
                         // First resize request of the cycle: stop the broker
                         // from dispatching further deliveries to the old tag.
                         if let Err(error) = channel.cancel(&consumer_tag).await {
-                            let _ = incoming_tx
-                                .send(ConsumerCommand::Incoming {
-                                    subscription: subscription.clone(),
-                                    result: Err(TransportError::connection(format!(
-                                        "adaptive prefetch cancel failed: {error}"
-                                    ))),
-                                })
-                                .await;
+                            report_source_error(&incoming_tx, &subscription, format!("adaptive prefetch cancel failed: {error}")).await;
                             return;
                         }
                     }
@@ -453,6 +539,320 @@ fn spawn_source(spec: SourceSpec, incoming_tx: mpsc::Sender<ConsumerCommand>) {
             }
         }
     });
+}
+
+async fn run_reliable_source(
+    spec: SourceSpec,
+    incoming_tx: mpsc::Sender<ConsumerCommand>,
+    control_tx: mpsc::Sender<ControlCommand>,
+    mut close_rx: watch::Receiver<bool>,
+) {
+    let SourceSpec {
+        id: subscription,
+        mut stream,
+        channel,
+        consumer_tag,
+        queue,
+        no_ack,
+        mut qos_rx,
+        admission,
+        lookahead_capacity,
+        lookahead_bytes,
+    } = spec;
+    let admission = admission.expect("reliable source has admission");
+    let mut buffered = VecDeque::<(crate::transport::Delivery, u64)>::new();
+    let mut buffered_bytes = 0_u64;
+    let mut metadata_bytes = 0_u64;
+    let metadata_limit = lookahead_bytes.max(LOOKAHEAD_METADATA_FLOOR);
+    let mut permit = None;
+    let mut pending_qos = None;
+    let mut stream_ended = false;
+    let mut actor_alive = true;
+
+    loop {
+        if stream_ended && buffered.is_empty() {
+            let Some(value) = pending_qos.take() else {
+                return;
+            };
+            let Some(new_stream) = resize_reliable_source(
+                &channel,
+                ConsumerRequest {
+                    queue: queue.clone(),
+                    consumer_tag: consumer_tag.clone(),
+                    exclusive: false,
+                    no_ack,
+                },
+                &qos_rx,
+                &control_tx,
+                &mut close_rx,
+                value,
+            )
+            .await
+            else {
+                return;
+            };
+            stream = new_stream;
+            stream_ended = false;
+            continue;
+        }
+
+        tokio::select! {
+            biased;
+            changed = close_rx.changed() => {
+                if changed.is_err() || *close_rx.borrow() { return; }
+            }
+            changed = qos_rx.changed(), if actor_alive => {
+                if changed.is_err() { actor_alive = false; continue; }
+                let value = *qos_rx.borrow_and_update();
+                if !update_reliable_qos(&channel, &consumer_tag, &control_tx, &mut close_rx, &mut pending_qos, value).await {
+                    return;
+                }
+            }
+            acquired = admission.clone().acquire_owned(), if permit.is_none() => {
+                let Ok(acquired) = acquired else { return; };
+                permit = Some(acquired);
+            }
+            slot = incoming_tx.reserve(), if permit.is_some() && !buffered.is_empty() => {
+                let Ok(slot) = slot else { return; };
+                let (delivery, metadata) = buffered.pop_front().expect("guarded buffered delivery");
+                buffered_bytes = buffered_bytes.saturating_sub(u64::try_from(delivery.payload.len()).unwrap_or(u64::MAX));
+                metadata_bytes = metadata_bytes.saturating_sub(metadata);
+                slot.send(ConsumerCommand::Incoming {
+                    subscription: subscription.clone(), result: Ok(delivery), permit: permit.take(),
+                });
+            }
+            result = stream.next(), if !stream_ended => match result {
+                Some(Ok(delivery)) => {
+                    let bytes = u64::try_from(delivery.payload.len()).unwrap_or(u64::MAX);
+                    let metadata = lookahead_metadata_size(&delivery, metadata_limit.saturating_sub(metadata_bytes));
+                    if buffered.len() >= lookahead_capacity || bytes > lookahead_bytes.saturating_sub(buffered_bytes) || metadata.is_none() {
+                        pause_reliable_overflow(&channel, &consumer_tag, &control_tx, &mut close_rx, subscription.clone(), delivery.delivery_tag).await;
+                        return;
+                    }
+                    buffered_bytes += bytes;
+                    let metadata = metadata.expect("checked metadata budget");
+                    metadata_bytes += metadata;
+                    buffered.push_back((delivery, metadata));
+                }
+                Some(Err(error)) => {
+                    report_reliable_source_error(&control_tx, error.to_string()).await;
+                    return;
+                }
+                None if pending_qos.is_some() => { stream_ended = true; }
+                None => {
+                    report_reliable_source_error(&control_tx, "consumer delivery stream ended").await;
+                    return;
+                }
+            }
+        }
+    }
+}
+
+async fn update_reliable_qos(
+    channel: &Arc<dyn ConsumerChannel>,
+    consumer_tag: &str,
+    control_tx: &mpsc::Sender<ControlCommand>,
+    close_rx: &mut watch::Receiver<bool>,
+    pending_qos: &mut Option<u16>,
+    value: Option<u16>,
+) -> bool {
+    if pending_qos.is_none() {
+        match cancel_reliable_source(channel, consumer_tag, close_rx).await {
+            Some(Ok(())) => {}
+            Some(Err(error)) => {
+                let operation = if value.is_some() {
+                    "adaptive prefetch"
+                } else {
+                    "subscription pause"
+                };
+                report_reliable_source_error(
+                    control_tx,
+                    format!("{operation} cancel failed: {error}"),
+                )
+                .await;
+                return false;
+            }
+            None => return false,
+        }
+    }
+    if let Some(value) = value {
+        *pending_qos = Some(value);
+        true
+    } else {
+        false
+    }
+}
+
+async fn pause_reliable_overflow(
+    channel: &Arc<dyn ConsumerChannel>,
+    consumer_tag: &str,
+    control_tx: &mpsc::Sender<ControlCommand>,
+    close_rx: &mut watch::Receiver<bool>,
+    subscription: SubscriptionId,
+    delivery_tag: u64,
+) {
+    let sent = tokio::select! {
+        _ = close_rx.changed() => return,
+        result = control_tx.send(ControlCommand::SourceCapacity {
+            subscription,
+            delivery_tag,
+        }) => result.is_ok(),
+    };
+    if sent && let Some(Err(error)) = cancel_reliable_source(channel, consumer_tag, close_rx).await
+    {
+        report_reliable_source_error(
+            control_tx,
+            format!("subscription pause cancel failed: {error}"),
+        )
+        .await;
+    }
+}
+
+async fn cancel_reliable_source(
+    channel: &Arc<dyn ConsumerChannel>,
+    consumer_tag: &str,
+    close_rx: &mut watch::Receiver<bool>,
+) -> Option<crate::transport::TransportResult<()>> {
+    tokio::select! {
+        biased;
+        _ = close_rx.changed() => None,
+        result = channel.cancel(consumer_tag) => Some(result),
+    }
+}
+
+fn lookahead_metadata_size(delivery: &crate::transport::Delivery, limit: u64) -> Option<u64> {
+    let mut remaining = limit;
+    charge_metadata(&mut remaining, delivery.exchange.capacity())?;
+    charge_metadata(&mut remaining, delivery.routing_key.capacity())?;
+    for text in [&delivery.message_id, &delivery.correlation_id]
+        .into_iter()
+        .flatten()
+    {
+        charge_metadata(&mut remaining, text.capacity())?;
+    }
+    charge_header_table(&delivery.headers, &mut remaining, 0)?;
+    Some(limit - remaining)
+}
+
+fn charge_metadata(remaining: &mut u64, bytes: usize) -> Option<()> {
+    *remaining = remaining.checked_sub(u64::try_from(bytes).unwrap_or(u64::MAX))?;
+    Some(())
+}
+
+fn charge_header_table(
+    headers: &crate::transport::Headers,
+    remaining: &mut u64,
+    depth: usize,
+) -> Option<()> {
+    if depth > MAX_LOOKAHEAD_HEADER_DEPTH {
+        return None;
+    }
+    for (key, value) in headers {
+        charge_metadata(remaining, key.capacity().saturating_add(128))?;
+        charge_header_value(value, remaining, depth + 1)?;
+    }
+    Some(())
+}
+
+fn charge_header_value(
+    value: &crate::transport::HeaderValue,
+    remaining: &mut u64,
+    depth: usize,
+) -> Option<()> {
+    use crate::transport::HeaderValue;
+    if depth > MAX_LOOKAHEAD_HEADER_DEPTH {
+        return None;
+    }
+    charge_metadata(remaining, std::mem::size_of::<HeaderValue>())?;
+    match value {
+        HeaderValue::Binary(bytes) => charge_metadata(remaining, bytes.len())?,
+        HeaderValue::Array(values) => {
+            charge_metadata(
+                remaining,
+                values
+                    .capacity()
+                    .saturating_mul(std::mem::size_of::<HeaderValue>()),
+            )?;
+            for value in values {
+                charge_header_value(value, remaining, depth + 1)?;
+            }
+        }
+        HeaderValue::Table(headers) => charge_header_table(headers, remaining, depth + 1)?,
+        HeaderValue::Void
+        | HeaderValue::Boolean(_)
+        | HeaderValue::Integer(_)
+        | HeaderValue::Double(_)
+        | HeaderValue::Decimal { .. } => {}
+    }
+    Some(())
+}
+
+async fn resize_reliable_source(
+    channel: &Arc<dyn ConsumerChannel>,
+    request: ConsumerRequest,
+    qos_rx: &watch::Receiver<Option<u16>>,
+    control_tx: &mpsc::Sender<ControlCommand>,
+    close_rx: &mut watch::Receiver<bool>,
+    value: u16,
+) -> Option<Box<dyn DeliveryStream>> {
+    if qos_rx.borrow().is_none() {
+        return None;
+    }
+    let qos = tokio::select! {
+        _ = close_rx.changed() => return None,
+        result = channel.set_qos(value) => result,
+    };
+    if let Err(error) = qos {
+        report_reliable_source_error(
+            control_tx,
+            format!("adaptive prefetch resize set_qos failed: {error}"),
+        )
+        .await;
+        return None;
+    }
+    if qos_rx.borrow().is_none() {
+        return None;
+    }
+    let result = tokio::select! {
+        _ = close_rx.changed() => return None,
+        result = channel.consume(request) => result,
+    };
+    match result {
+        Ok(stream) => Some(stream),
+        Err(error) => {
+            report_reliable_source_error(
+                control_tx,
+                format!("adaptive prefetch re-consume failed: {error}"),
+            )
+            .await;
+            None
+        }
+    }
+}
+
+async fn report_reliable_source_error(
+    control_tx: &mpsc::Sender<ControlCommand>,
+    message: impl Into<String>,
+) {
+    let _ = control_tx
+        .send(ControlCommand::SourceError {
+            error: ConsumerError::new(ConsumerErrorKind::Transport, message),
+        })
+        .await;
+}
+
+async fn report_source_error(
+    incoming_tx: &mpsc::Sender<ConsumerCommand>,
+    subscription: &SubscriptionId,
+    message: impl Into<String>,
+) {
+    let _ = incoming_tx
+        .send(ConsumerCommand::Incoming {
+            subscription: subscription.clone(),
+            result: Err(TransportError::connection(message)),
+            permit: None,
+        })
+        .await;
 }
 
 async fn close_subscription_channels(subscriptions: &[Subscription]) {
@@ -490,6 +890,7 @@ pub struct ConsumerSetHandle {
     pending_error: Arc<Mutex<Option<ConsumerError>>>,
     close_tx: Arc<watch::Sender<bool>>,
     close_completion: Arc<Mutex<Option<oneshot::Sender<()>>>>,
+    close_finished: watch::Receiver<bool>,
 }
 
 impl ConsumerSetHandle {
@@ -533,6 +934,19 @@ impl ConsumerSetHandle {
         let (completed, receiver) = oneshot::channel();
         self.control
             .send(ControlCommand::GetPrefetchStats { completed })
+            .await
+            .map_err(|_| ConsumerError::closed())?;
+        receiver.await.map_err(|_| ConsumerError::closed())
+    }
+
+    /// Returns current process-local pause incidents without consuming them.
+    ///
+    /// # Errors
+    /// Returns a typed error when the consumer is closed.
+    pub async fn paused_subscriptions(&self) -> Result<Vec<PausedSubscription>, ConsumerError> {
+        let (completed, receiver) = oneshot::channel();
+        self.control
+            .send(ControlCommand::GetPausedSubscriptions { completed })
             .await
             .map_err(|_| ConsumerError::closed())?;
         receiver.await.map_err(|_| ConsumerError::closed())
@@ -741,6 +1155,20 @@ impl ConsumerSetHandle {
         let _ = self.close_tx.send(true);
         completion.await.map_err(|_| ConsumerError::closed())
     }
+
+    pub(crate) async fn close_and_wait(&self) -> Result<(), ConsumerError> {
+        if !self.closed.swap(true, Ordering::AcqRel) {
+            let _ = self.close_tx.send(true);
+        }
+        let mut finished = self.close_finished.clone();
+        while !*finished.borrow_and_update() {
+            finished
+                .changed()
+                .await
+                .map_err(|_| ConsumerError::closed())?;
+        }
+        Ok(())
+    }
 }
 
 #[cfg(test)]
@@ -782,6 +1210,179 @@ mod tests {
         }
     }
 
+    #[test]
+    fn reliable_lookahead_bounds_nested_metadata_and_depth() {
+        use crate::transport::HeaderValue;
+        let mut headers = BTreeMap::new();
+        headers.insert(
+            "nested".to_owned(),
+            HeaderValue::Array(vec![HeaderValue::Binary(Bytes::from_static(
+                b"large-value",
+            ))]),
+        );
+        let mut delivery = TransportDelivery {
+            delivery_tag: 1,
+            exchange: String::new(),
+            routing_key: String::new(),
+            redelivered: false,
+            message_id: None,
+            correlation_id: None,
+            headers: Arc::new(headers),
+            payload: Bytes::new(),
+        };
+        assert!(lookahead_metadata_size(&delivery, 8).is_none());
+        assert!(lookahead_metadata_size(&delivery, 4096).is_some());
+        let mut nested = HeaderValue::Void;
+        for _ in 0..=MAX_LOOKAHEAD_HEADER_DEPTH {
+            nested = HeaderValue::Array(vec![nested]);
+        }
+        Arc::make_mut(&mut delivery.headers).insert("nested".to_owned(), nested);
+        assert!(lookahead_metadata_size(&delivery, 1_000_000).is_none());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn reliable_source_reports_errors_when_incoming_channel_is_full() {
+        let transport = MockTransport::default();
+        transport.keep_delivery_stream_open();
+        let connection = transport.connect(&test_broker()).await.unwrap();
+        let channel: Arc<dyn ConsumerChannel> =
+            Arc::from(connection.open_consumer().await.unwrap());
+        let stream = channel
+            .consume(ConsumerRequest {
+                queue: "jobs".to_owned(),
+                consumer_tag: "rabbit-rs.jobs".to_owned(),
+                exclusive: false,
+                no_ack: false,
+            })
+            .await
+            .unwrap();
+        let admission = Arc::new(Semaphore::new(1));
+        let _held = admission.clone().acquire_owned().await.unwrap();
+        let (incoming_tx, _incoming_rx) = mpsc::channel(1);
+        assert!(
+            incoming_tx
+                .try_send(ConsumerCommand::Incoming {
+                    subscription: SubscriptionId::new("jobs"),
+                    result: Err(TransportError::connection("occupy channel")),
+                    permit: None,
+                })
+                .is_ok()
+        );
+        let (control_tx, mut control_rx) = mpsc::channel(1);
+        let (_close_tx, close_rx) = watch::channel(false);
+        let (_qos_tx, qos_rx) = watch::channel(Some(1));
+        transport.push_delivery(Ok(TransportDelivery {
+            delivery_tag: 1,
+            exchange: String::new(),
+            routing_key: "jobs".to_owned(),
+            redelivered: false,
+            message_id: None,
+            correlation_id: None,
+            headers: Arc::new(BTreeMap::new()),
+            payload: Bytes::from_static(b"held"),
+        }));
+        transport.push_delivery(Err(TransportError::connection("source failure")));
+        tokio::spawn(run_reliable_source(
+            SourceSpec {
+                id: SubscriptionId::new("jobs"),
+                stream,
+                channel,
+                consumer_tag: "rabbit-rs.jobs".to_owned(),
+                queue: "jobs".to_owned(),
+                no_ack: false,
+                qos_rx,
+                admission: Some(admission),
+                lookahead_capacity: 1,
+                lookahead_bytes: 64,
+            },
+            incoming_tx,
+            control_tx,
+            close_rx,
+        ));
+        let command = tokio::time::timeout(Duration::from_millis(10), control_rx.recv())
+            .await
+            .unwrap();
+        assert!(matches!(command, Some(ControlCommand::SourceError { .. })));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn reliable_resize_stops_stalled_qos_and_consume_on_close() {
+        for gate_qos in [true, false] {
+            let transport = MockTransport::default();
+            let connection = transport.connect(&test_broker()).await.unwrap();
+            let channel: Arc<dyn ConsumerChannel> =
+                Arc::from(connection.open_consumer().await.unwrap());
+            let gate = if gate_qos {
+                transport.push_qos_gate()
+            } else {
+                transport.push_consume_gate()
+            };
+            let (close_tx, mut close_rx) = watch::channel(false);
+            let (_qos_tx, qos_rx) = watch::channel(Some(1));
+            let (control_tx, _control_rx) = mpsc::channel(1);
+            let task = tokio::spawn(async move {
+                resize_reliable_source(
+                    &channel,
+                    ConsumerRequest {
+                        queue: "jobs".to_owned(),
+                        consumer_tag: "rabbit-rs.jobs".to_owned(),
+                        exclusive: false,
+                        no_ack: false,
+                    },
+                    &qos_rx,
+                    &control_tx,
+                    &mut close_rx,
+                    1,
+                )
+                .await
+            });
+            gate.wait_entered().await;
+            close_tx.send(true).unwrap();
+            assert!(task.await.unwrap().is_none());
+            assert!(!gate.release(), "stalled transport future must be dropped");
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn internal_close_waits_for_actor_after_cancelled_waiter() {
+        let transport = MockTransport::default();
+        let gate = transport.push_close_channel_gate();
+        let channel = transport
+            .connect(&test_broker())
+            .await
+            .expect("connection")
+            .open_consumer()
+            .await
+            .expect("consumer channel");
+        let subscription = Subscription::new(
+            "jobs",
+            crate::pool::ConnectionKey::from_bytes([7; 32]),
+            "jobs",
+            Arc::from(channel),
+        );
+        let consumer = ConsumerSet::spawn_with_metrics(vec![subscription], Metrics::default())
+            .await
+            .expect("consumer set");
+        let first = tokio::spawn({
+            let consumer = consumer.clone();
+            async move { consumer.close_and_wait().await }
+        });
+        gate.wait_entered().await;
+        assert!(
+            tokio::time::timeout(Duration::from_millis(1), consumer.close_and_wait())
+                .await
+                .is_err()
+        );
+        first.abort();
+        assert!(
+            tokio::time::timeout(Duration::from_millis(1), consumer.close_and_wait())
+                .await
+                .is_err()
+        );
+        let _ = gate.release();
+        consumer.close_and_wait().await.expect("actor finished");
+    }
+
     /// Dropping the handle is the only close path an embedder can forget to
     /// await, so its close signal must survive a saturated command channel:
     /// the actor and its broker subscriptions must not leak (audit F-16).
@@ -814,6 +1415,7 @@ mod tests {
                 .try_send(ConsumerCommand::Incoming {
                     subscription: subscription.clone(),
                     result: Ok(delivery()),
+                    permit: None,
                 })
                 .expect("channel saturated before the actor is polled");
         }
@@ -823,7 +1425,7 @@ mod tests {
         let dispatch_notify = Arc::new(Notify::new());
         let (close_tx, close_rx) = watch::channel(false);
         let close_completion: Arc<Mutex<Option<oneshot::Sender<()>>>> = Arc::new(Mutex::new(None));
-        let actor = tokio::spawn(run_actor(
+        let actor_future = run_actor(
             vec![Subscription::new(
                 "jobs",
                 crate::pool::ConnectionKey::from_bytes([7; 32]),
@@ -842,7 +1444,12 @@ mod tests {
             close_completion.clone(),
             COMMAND_CAPACITY,
             HashMap::new(),
-        ));
+        );
+        let (finished_tx, finished_rx) = watch::channel(false);
+        let actor = tokio::spawn(async move {
+            actor_future.await;
+            let _ = finished_tx.send(true);
+        });
 
         let handle = ConsumerSetHandle {
             control: control_tx,
@@ -855,6 +1462,7 @@ mod tests {
             pending_error: Arc::new(Mutex::new(None)),
             close_tx: Arc::new(close_tx),
             close_completion,
+            close_finished: finished_rx,
         };
         // In a current-thread runtime the actor is not polled until the test
         // awaits, so the channel is still saturated when `Drop` runs.

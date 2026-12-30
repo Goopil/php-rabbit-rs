@@ -70,6 +70,13 @@ In the Laravel connection configuration, `mandatory` is derived from `safety` an
 
 Publications carrying the `x-delay` header (delay plugin mode) are **never mandatory** on the wire, even in safe mode: the `rabbitmq_delayed_message_exchange` plugin returns every mandatory delayed publish as unroutable (`basic.return`), so mandatory routing is suppressed for plugin-routed delayed messages. In safe mode the broker still confirms acceptance, but that confirmation does **not** establish that a destination binding will exist when the delay expires. A missing or removed binding can therefore cause the delayed message not to reach its destination. Provision and maintain the bindings described in [Topology — Delay routing](../packages/laravel-queue/docs/reference.md#delay-routing), including the bindings for custom route exchanges. TTL bucket publications carry no `x-delay` header and their initial enqueue remains mandatory in safe mode; the later dead-letter transfer and bucket lifecycle are not covered by that confirmation. Experiments have not established eventual delivery when the destination binding is temporarily absent, even with an at-least-once dead-letter policy. See the [broker evidence](audit/2026-11-25-real-broker-evidence.md).
 
+The optional `ttl_reliable` mode requests bounded quorum buckets with
+at-least-once dead-letter transfer and no queue expiry. It depends on compatible
+effective broker policies, a bounded queue lifecycle and operator intervention;
+it does not prove delivery to a particular destination queue. See
+[Reliable TTL prerequisites and recovery](../packages/laravel-queue/docs/reference.md#reliable-ttl-prerequisites-and-recovery)
+and the limited [broker follow-up](audit/2026-12-20-reliable-ttl-acceptance.md).
+
 ### Connection recovery
 
 Rabbit RS handles connection loss automatically. The connection states are `Disconnected`, `Connecting`, `Ready`, `Recovering`, `FailedPermanent`, and `Closed`:
@@ -137,6 +144,11 @@ Closing a consumer (or its pool) flushes pending and queued acknowledgements to 
 ### Oversized deliveries
 
 Deliveries whose size alone exceeds `max_buffered_bytes` are settled terminally using the poison policy: `basic.reject(requeue=false)` toward the dead-letter exchange when one is configured, otherwise an explicit acknowledge with a typed settlement error. In `no_ack` mode the broker has already auto-acked the delivery at hand-off, so no wire settlement is issued for it — a wire ack or reject would hit an unknown delivery tag (`PRECONDITION_FAILED` 406), close the channel, and redeliver the same message in a churn loop; the terminal outcome is recorded as the typed settlement error only. They are never requeued and never parked indefinitely. Operators should align the broker's `max_message_size` with consumer `max_buffered_bytes` so oversized payloads are rejected at publish time; the consumer-side terminal path is the last line of defense.
+
+In `ttl_reliable` mode, an oversized delivery encountered by the bounded source
+lookahead pauses that subscription with `SourceCapacity` instead. The delivery
+remains unacknowledged while the channel is open; the operator must correct the
+limit or message handling and control the worker restart.
 
 ### Replay buffer
 

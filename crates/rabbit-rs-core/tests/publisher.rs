@@ -161,6 +161,7 @@ mod helper {
             ],
             max_buckets: 8,
             queue_expiry_margin: Duration::from_mins(1),
+            reliable: None,
         }
     }
 
@@ -174,6 +175,7 @@ mod helper {
             ],
             max_buckets: 8,
             queue_expiry_margin: Duration::from_mins(1),
+            reliable: None,
         }
     }
 }
@@ -1945,6 +1947,7 @@ fn ttl_rejects_more_than_the_configured_maximum_buckets() {
         ],
         max_buckets: 2,
         queue_expiry_margin: Duration::from_mins(1),
+        reliable: None,
     };
 
     assert!(TtlBucketPlan::compile(&invalid).is_err());

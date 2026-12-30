@@ -20,4 +20,4 @@ pub use delivery::{
 };
 pub use prefetch::PrefetchStat;
 pub use scheduler::{SubscriptionId, SubscriptionPolicy, WeightedFairScheduler};
-pub use set::{ConsumerSet, ConsumerSetHandle, Subscription};
+pub use set::{ConsumerSet, ConsumerSetHandle, PauseReason, PausedSubscription, Subscription};

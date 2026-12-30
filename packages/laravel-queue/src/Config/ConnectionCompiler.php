@@ -113,6 +113,21 @@ final class ConnectionCompiler
             'routes' => $routes,
         ];
 
+        if ($native['delay']['mode'] === 'ttl_reliable') {
+            if ($publisher['safety'] !== 'safe') {
+                self::invalid($path.'.safety', 'must be safe for ttl_reliable mode');
+            }
+            foreach ($worker['subscriptions'] as $subscription) {
+                $subscriptionPath = $path.'.subscriptions.'.$subscription['name'];
+                if ($subscription['no_ack']) {
+                    self::invalid($subscriptionPath.self::PATH_NO_ACK, 'ttl_reliable requires manual consumer acknowledgements');
+                }
+                if ($subscription['early_ack']) {
+                    self::invalid($subscriptionPath.'.early_ack', 'ttl_reliable requires manual consumer acknowledgements');
+                }
+            }
+        }
+
         // Auto resolves against the broker here — not in the connector — so
         // every compile site (doctor, status, topology, the depth sampler,
         // runtime apps re-deriving a pool from raw config) lands on the same
@@ -610,18 +625,18 @@ final class ConnectionCompiler
     }
 
     /**
-     * @return array{mode: string, buckets: list<int>, max_buckets: int, queue_expiry_margin: int}
+     * @return array{mode: string, buckets: list<int>, max_buckets: int, queue_expiry_margin: int, reliable?: array{max_messages: int, max_bytes: int, destinations: list<array{exchange: string, routing_key: string}>}}
      */
     private static function delay(mixed $delay, string $path): array
     {
         if (! is_array($delay)) {
             self::invalid($path, self::MSG_MUST_BE_ARRAY);
         }
-        self::rejectUnknownKeys($delay, ['mode', 'buckets', 'max_buckets', 'queue_expiry_margin'], $path);
+        self::rejectUnknownKeys($delay, ['mode', 'buckets', 'max_buckets', 'queue_expiry_margin', 'reliable'], $path);
 
         $mode = $delay['mode'] ?? 'auto';
-        if (! is_string($mode) || ! in_array($mode, ['auto', 'plugin', 'ttl'], true)) {
-            self::invalid($path.self::PATH_MODE, 'must be auto, plugin, or ttl');
+        if (! is_string($mode) || ! in_array($mode, ['auto', 'plugin', 'ttl', 'ttl_reliable'], true)) {
+            self::invalid($path.self::PATH_MODE, 'must be auto, plugin, ttl, or ttl_reliable');
         }
 
         $buckets = $delay['buckets'] ?? [1, 5, 30, 120];
@@ -630,7 +645,7 @@ final class ConnectionCompiler
         }
         $normalizedBuckets = [];
         foreach ($buckets as $index => $bucket) {
-            $normalizedBuckets[] = self::positiveInt($bucket, $path.'.buckets.'.$index);
+            $normalizedBuckets[] = self::positiveInt($bucket, $path.'.buckets.'.$index, $mode === 'ttl_reliable' ? 4_294_967 : null);
         }
 
         $maxBuckets = self::positiveInt($delay['max_buckets'] ?? 8, $path.'.max_buckets');
@@ -638,12 +653,73 @@ final class ConnectionCompiler
             self::invalid($path.'.buckets', "bucket count exceeds configured maximum {$maxBuckets}");
         }
 
-        return [
+        $compiled = [
             'mode' => $mode,
             'buckets' => $normalizedBuckets,
             'max_buckets' => $maxBuckets,
             'queue_expiry_margin' => self::positiveInt($delay['queue_expiry_margin'] ?? 60, $path.'.queue_expiry_margin'),
         ];
+
+        if ($mode === 'ttl_reliable') {
+            $compiled['reliable'] = self::reliableDelay($delay['reliable'] ?? null, $path.'.reliable');
+        } elseif (array_key_exists('reliable', $delay)) {
+            self::invalid($path.'.reliable', 'is only valid for ttl_reliable mode');
+        }
+
+        return $compiled;
+    }
+
+    /**
+     * @return array{max_messages: int, max_bytes: int, destinations: list<array{exchange: string, routing_key: string}>}
+     */
+    private static function reliableDelay(mixed $reliable, string $path): array
+    {
+        if (! is_array($reliable)) {
+            self::invalid($path, self::MSG_MUST_BE_ARRAY);
+        }
+        self::rejectUnknownKeys($reliable, ['max_messages', 'max_bytes', 'destinations'], $path);
+        $maxMessages = self::reliableLimit($reliable['max_messages'] ?? null, $path.'.max_messages');
+        $maxBytes = self::reliableLimit($reliable['max_bytes'] ?? null, $path.'.max_bytes');
+        $entries = $reliable['destinations'] ?? null;
+        if (! is_array($entries) || ! array_is_list($entries) || count($entries) < 1 || count($entries) > 128) {
+            self::invalid($path.'.destinations', 'must be a list of 1 to 128 destinations');
+        }
+
+        $destinations = [];
+        foreach ($entries as $index => $entry) {
+            $entryPath = $path.'.destinations.'.$index;
+            if (! is_array($entry)) {
+                self::invalid($entryPath, self::MSG_MUST_BE_ARRAY);
+            }
+            self::rejectUnknownKeys($entry, ['exchange', 'routing_key'], $entryPath);
+            $destination = [];
+            foreach (['exchange', 'routing_key'] as $field) {
+                $value = self::string($entry[$field] ?? null, $entryPath.'.'.$field, true);
+                if (strlen($value) > 255 || str_contains($value, "\0") || preg_match('//u', $value) !== 1) {
+                    self::invalid($entryPath.'.'.$field, 'must be valid UTF-8, at most 255 bytes, without NUL');
+                }
+                $destination[$field] = $value;
+            }
+            if (in_array($destination, $destinations, true)) {
+                self::invalid($entryPath, 'duplicate destination');
+            }
+            $destinations[] = $destination;
+        }
+
+        return ['max_messages' => $maxMessages, 'max_bytes' => $maxBytes, 'destinations' => $destinations];
+    }
+
+    private static function reliableLimit(mixed $value, string $path): int
+    {
+        if (is_string($value) && preg_match('/^\d+$/', $value) === 1) {
+            $digits = ltrim($value, '0');
+            $limit = (string) PHP_INT_MAX;
+            if (strlen($digits) > strlen($limit) || (strlen($digits) === strlen($limit) && strcmp($digits, $limit) > 0)) {
+                self::invalid($path, 'exceeds the supported integer range');
+            }
+        }
+
+        return self::positiveInt($value, $path);
     }
 
     /**

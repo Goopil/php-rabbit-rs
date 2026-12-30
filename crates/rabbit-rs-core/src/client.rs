@@ -8,7 +8,7 @@ use std::{
 use tokio::sync::Mutex as AsyncMutex;
 
 use crate::{
-    config::{SafetyMode, ValidatedConfig, WorkerProfile},
+    config::{DelayMode, SafetyMode, ValidatedConfig, WorkerProfile},
     consumer::{ConsumerError, ConsumerHandle},
     metrics::{Metrics, MetricsSnapshot},
     pool::{RecoveryCoordinator, RecoveryCoordinatorConfig, RecoveryCoordinatorHandle},
@@ -85,6 +85,9 @@ fn clear_route_destinations(
     queue: &str,
 ) -> Vec<Destination> {
     let mut destinations = vec![Destination::new(queue, queue)];
+    if config.delay().mode == DelayMode::TtlReliable {
+        destinations.push(Destination::new("", queue));
+    }
     for route in config.routes().values() {
         if route.broker != broker {
             continue;
@@ -98,6 +101,31 @@ fn clear_route_destinations(
         }
     }
     destinations
+}
+
+pub(crate) fn validate_retry_destinations(
+    config: &ValidatedConfig,
+    worker: &WorkerProfile,
+) -> Result<(), ClientError> {
+    if config.delay().mode != DelayMode::TtlReliable {
+        return Ok(());
+    }
+    let DelayStrategy::TtlBuckets(plan) = DelayStrategy::compile(config) else {
+        unreachable!("validated reliable TTL configuration uses buckets");
+    };
+    for subscription in &worker.subscriptions {
+        let queue = &subscription.queue;
+        if queue.is_empty() || !plan.allows_destination(&Destination::new("", queue.as_str())) {
+            return Err(ClientError::new(
+                ClientErrorKind::Configuration,
+                format!(
+                    "workers.{}.subscriptions.{}.queue: reliable TTL retry destination must be listed in delay.reliable.destinations",
+                    worker.name, subscription.name
+                ),
+            ));
+        }
+    }
+    Ok(())
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -529,7 +557,10 @@ impl ClientPool {
     pub async fn consumer(&self, profile: &str) -> Result<ConsumerHandle, ClientError> {
         let generation = self.open_generation()?;
         let worker = match self.config.worker(profile) {
-            Some(worker) => worker.clone(),
+            Some(worker) => {
+                validate_retry_destinations(&self.config, worker)?;
+                worker.clone()
+            }
             None if profile.starts_with(crate::config::AUTO_PROFILE_PREFIX) => {
                 self.synthesized_worker(profile)?
             }
@@ -588,15 +619,20 @@ impl ClientPool {
                 let coordinator = self.coordinator(broker).await?;
                 let profile_ref = &profile_owned;
                 let consumer = self
-                    .wait_for_coordinator_ready(&coordinator, true, || async {
-                        match coordinator.consumer(profile_ref).await {
-                            Ok(consumer) => Some(consumer),
-                            Err(error) => {
-                                *lock(error_slot) = Some(error.to_string());
-                                None
+                    .wait_for_coordinator_ready(
+                        &coordinator,
+                        true,
+                        self.config.delay().mode == DelayMode::TtlReliable,
+                        || async {
+                            match coordinator.consumer(profile_ref).await {
+                                Ok(consumer) => Some(consumer),
+                                Err(error) => {
+                                    *lock(error_slot) = Some(error.to_string());
+                                    None
+                                }
                             }
-                        }
-                    })
+                        },
+                    )
                     .await?;
                 sources.push(consumer);
             }
@@ -628,6 +664,7 @@ impl ClientPool {
             .config
             .synthesize_auto_profile(profile)
             .map_err(|error| ClientError::new(ClientErrorKind::Configuration, error.to_string()))?;
+        validate_retry_destinations(&self.config, &worker)?;
         let mut requested = lock(&self.requested_profiles);
         let synthesized = requested
             .values()
@@ -739,17 +776,16 @@ impl ClientPool {
     /// destination queues).
     ///
     /// A bucket that is already gone — swept, GC'd by its `x-expires`, or
-    /// never declared — has nothing to purge: the broker answers the purge
-    /// with the missing-topology verdict (`NOT_FOUND`/`PRECONDITION_FAILED`,
-    /// the permanent-protocol classification) and the bucket is skipped
-    /// instead of failing the clear. Every other failure propagates: a dead
-    /// connection or a refused purge fails the clear.
+    /// never declared — has nothing to purge. In `ttl_reliable` mode, only a
+    /// typed `NOT_FOUND` (404) is skipped; other protocol errors propagate.
+    /// Legacy TTL mode retains its historical behavior of skipping all
+    /// protocol errors. Connection and authentication failures propagate.
     ///
     /// # Errors
     ///
     /// Returns a typed error for an unknown broker, connection failure,
-    /// channel failure, or a main-queue/bucket purge failure that is not the
-    /// missing-queue verdict above.
+    /// channel failure, or a main-queue/bucket purge failure not skipped by
+    /// the policy above.
     pub async fn clear_route(&self, broker: &str, queue: &str) -> Result<(), ClientError> {
         self.purge_queue(broker, queue).await?;
 
@@ -772,9 +808,12 @@ impl ClientPool {
                 let channel = self.admin_channel(broker).await?;
                 match channel.purge_queue(&spec.name).await {
                     Ok(()) => {}
-                    // The bucket was already swept, GC'd by its `x-expires`,
-                    // or never declared: nothing to purge.
-                    Err(error) if error.kind() == TransportErrorKind::Protocol => {}
+                    // Legacy TTL keeps its historical protocol-error policy;
+                    // reliable mode skips only a proven missing queue.
+                    Err(error)
+                        if error.kind() == TransportErrorKind::Protocol
+                            && (self.config.delay().mode != DelayMode::TtlReliable
+                                || error.protocol_code() == Some(404)) => {}
                     Err(error) => return Err(ClientError::transport(&error)),
                 }
             }
@@ -971,7 +1010,7 @@ impl ClientPool {
             // the state), so a stable Ready cannot be treated as "wait for a
             // transition" — that parks against a healthy connection until the
             // deadline. Retrying under the same wait_timeout keeps the bound.
-            self.wait_for_coordinator_ready(&coordinator, true, || async {
+            self.wait_for_coordinator_ready(&coordinator, true, false, || async {
                 match coordinator.admin_channel().await {
                     Ok(channel) => Some(channel),
                     Err(error) => {
@@ -997,8 +1036,8 @@ impl ClientPool {
     /// Loops: bail when the client closed, try the operation, then handle the
     /// coordinator's state — `FailedPermanent` and `Closed` are terminal, on
     /// `Ready` the resource may appear at any moment (`spin_on_ready` retries
-    /// with a yield so the acquisition deadline stays enforceable while a
-    /// recovery generation completes), and any other state can only produce
+    /// with a yield; reliable consumers first await publisher adoption), and
+    /// any other state can only produce
     /// the resource through a transition: wait for the coordinator to leave
     /// what was just observed so the deadline — and other tasks — can make
     /// progress.
@@ -1006,6 +1045,7 @@ impl ClientPool {
         &self,
         coordinator: &RecoveryCoordinatorHandle,
         spin_on_ready: bool,
+        wait_for_adoption: bool,
         try_op: F,
     ) -> Result<T, ClientError>
     where
@@ -1029,6 +1069,11 @@ impl ClientPool {
                     return Err(ClientError::closed());
                 }
                 crate::recovery::ConnectionState::Ready { .. } if spin_on_ready => {
+                    if wait_for_adoption
+                        && coordinator.wait_for_publisher_adoption().await.is_none()
+                    {
+                        return Err(ClientError::closed());
+                    }
                     tokio::task::yield_now().await;
                 }
                 observed => {

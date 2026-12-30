@@ -13,8 +13,8 @@ use std::sync::{
 use futures_util::stream::{FuturesUnordered, StreamExt};
 
 use super::{
-    ConsumerError, ConsumerErrorKind, Delivery, DeliveryTokenInner, PrefetchStat, SettlementError,
-    SettlementErrorKind,
+    ConsumerError, ConsumerErrorKind, Delivery, DeliveryTokenInner, PausedSubscription,
+    PrefetchStat, SettlementError, SettlementErrorKind,
     actor::ControlCommand,
     set::{ConsumerSetHandle, map_try_send_error},
 };
@@ -172,6 +172,18 @@ impl ConsumerHandle {
             stats.extend(source.prefetch_stats().await?);
         }
         Ok(stats)
+    }
+
+    /// Returns current process-local pause incidents across the sources.
+    ///
+    /// # Errors
+    /// Returns a typed error if a source is closed.
+    pub async fn paused_subscriptions(&self) -> Result<Vec<PausedSubscription>, ConsumerError> {
+        let mut incidents = Vec::new();
+        for source in &self.inner.sources {
+            incidents.extend(source.paused_subscriptions().await?);
+        }
+        Ok(incidents)
     }
 
     /// Fire-and-forget batch settlement routed to the set that produced the

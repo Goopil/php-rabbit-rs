@@ -12,8 +12,8 @@ use rabbit_rs_core::pool::ConnectionKey;
 use rabbit_rs_core::{
     client::ClientPool,
     config::{
-        Config, ConsumerConfigSection, DelayConfig, DelayMode, PublisherConfigSection, RouteConfig,
-        SafetyMode, TopologyMode,
+        Config, ConsumerConfigSection, DelayConfig, DelayMode, PublisherConfigSection,
+        ReliableDelayConfig, ReliableDelayDestination, RouteConfig, SafetyMode, TopologyMode,
     },
     consumer::SettlementErrorKind,
     pool::connection_actor::ConnectionActor,
@@ -38,6 +38,270 @@ use rabbit_rs_core::{
 use tokio::{sync::watch, time::Instant};
 
 mod common;
+
+fn reliable_delay(queue: &str) -> DelayConfig {
+    DelayConfig {
+        mode: DelayMode::TtlReliable,
+        buckets: vec![Duration::from_secs(1)],
+        reliable: Some(ReliableDelayConfig {
+            max_messages: 100,
+            max_bytes: 10_000,
+            destinations: vec![ReliableDelayDestination {
+                exchange: String::new(),
+                routing_key: queue.to_owned(),
+            }],
+        }),
+        ..DelayConfig::default()
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn reliable_consumer_refuses_new_generation_until_publisher_adopts_it() {
+    let transport = Arc::new(MockTransport::default());
+    let coordinator = RecoveryCoordinator::spawn(
+        &helper::dyn_transport(&transport),
+        helper::coordinator_config(helper::config_with_delay(
+            reliable_delay("jobs"),
+            BTreeMap::new(),
+        )),
+    );
+    helper::wait_for_state(&coordinator, |state| {
+        matches!(state, ConnectionState::Ready { generation: 1 })
+    })
+    .await;
+    let _consumer = loop {
+        if let Ok(consumer) = coordinator.consumer("main").await {
+            break consumer;
+        }
+        tokio::task::yield_now().await;
+    };
+    let gate = transport.push_open_publisher_gate();
+    transport.push_connect_result(Ok(()));
+    coordinator
+        .connection_lost(TransportError::connection("test loss"))
+        .await
+        .unwrap();
+    tokio::time::timeout(Duration::from_secs(30), gate.wait_entered())
+        .await
+        .unwrap();
+    let result = tokio::time::timeout(Duration::from_millis(1), coordinator.consumer("main"))
+        .await
+        .expect("consumer acquisition must refuse promptly");
+    assert!(result.is_err());
+    let _ = gate.release();
+    coordinator.close().await.unwrap();
+}
+
+#[tokio::test(start_paused = true)]
+async fn reliable_retry_never_republishes_old_delivery_after_recovery() {
+    let transport = Arc::new(MockTransport::default());
+    transport.keep_delivery_stream_open();
+    let coordinator = RecoveryCoordinator::spawn(
+        &helper::dyn_transport(&transport),
+        helper::coordinator_config(helper::config_with_delay(
+            reliable_delay("jobs"),
+            BTreeMap::new(),
+        )),
+    );
+    helper::wait_for_state(&coordinator, |state| {
+        matches!(state, ConnectionState::Ready { generation: 1 })
+    })
+    .await;
+    let consumer = loop {
+        if let Ok(consumer) = coordinator.consumer("main").await {
+            break consumer;
+        }
+        tokio::task::yield_now().await;
+    };
+    transport.push_delivery(Ok(helper::delivery(99, b"job")));
+    transport.push_confirmation(Ok(PublishConfirmation::Nack(None)));
+    transport.push_confirmation(Ok(PublishConfirmation::Ack(None)));
+    let item = consumer.next().await.expect("delivery");
+    item.release(Duration::from_secs(1)).await.unwrap();
+    for _ in 0..100 {
+        tokio::task::yield_now().await;
+        if !consumer.drain_errors().is_empty() {
+            break;
+        }
+    }
+    assert_eq!(
+        transport
+            .operations()
+            .iter()
+            .filter(|op| matches!(op, TransportOperation::Publish(_)))
+            .count(),
+        1
+    );
+    let gate = transport.push_open_consumer_gate();
+    transport.push_connect_result(Ok(()));
+    coordinator
+        .connection_lost(TransportError::connection("test loss"))
+        .await
+        .unwrap();
+    tokio::time::timeout(Duration::from_secs(30), gate.wait_entered())
+        .await
+        .expect("new consumer open");
+    tokio::time::advance(Duration::from_secs(2)).await;
+    for _ in 0..50 {
+        tokio::task::yield_now().await;
+    }
+    assert_eq!(
+        transport
+            .operations()
+            .iter()
+            .filter(|op| matches!(op, TransportOperation::Publish(_)))
+            .count(),
+        1,
+        "retired delivery must not be republished"
+    );
+    assert!(!transport.operations().iter().any(|op| matches!(
+        op,
+        TransportOperation::Ack {
+            delivery_tag: 99,
+            ..
+        }
+    )));
+    let _ = gate.release();
+    coordinator.close().await.unwrap();
+}
+
+#[tokio::test(start_paused = true)]
+async fn reliable_consumer_rejects_unlisted_explicit_and_automatic_profiles_before_connecting() {
+    let transport = Arc::new(MockTransport::default());
+    let config = helper::config_with_delay(reliable_delay("allowed"), BTreeMap::new());
+    let pool = ClientPool::new(config, transport.clone());
+    for profile in ["main", "__auto__.unlisted"] {
+        let Err(error) = pool.consumer(profile).await else {
+            panic!("unlisted profile must fail");
+        };
+        assert_eq!(
+            error.kind(),
+            rabbit_rs_core::client::ClientErrorKind::Configuration
+        );
+        assert!(error.to_string().contains("delay.reliable.destinations"));
+    }
+    assert!(
+        transport.operations().is_empty(),
+        "must fail before broker I/O"
+    );
+    let consumer = pool
+        .consumer("__auto__.allowed")
+        .await
+        .expect("listed auto profile");
+    consumer.close().await.unwrap();
+    pool.close().await.unwrap();
+}
+
+#[tokio::test(start_paused = true)]
+async fn reliable_consumer_release_targets_its_queue_via_default_exchange() {
+    let transport = Arc::new(MockTransport::default());
+    transport.keep_delivery_stream_open();
+    let pool = ClientPool::new(
+        helper::config_with_delay(reliable_delay("jobs"), BTreeMap::new()),
+        transport.clone(),
+    );
+    transport.push_confirmation(Ok(PublishConfirmation::Ack(None)));
+    pool.publish_batch(vec![(
+        "primary".into(),
+        helper::publish_request("warm", Instant::now() + Duration::from_secs(10)),
+    )])
+    .await
+    .expect("publisher ready");
+    transport.push_delivery(Ok(helper::delivery(1, b"job")));
+    transport.push_confirmation(Ok(PublishConfirmation::Ack(None)));
+    let consumer = pool.consumer("main").await.expect("consumer");
+    let item = consumer.next().await.expect("delivery");
+    item.release(Duration::from_secs(1)).await.expect("release");
+    for _ in 0..100 {
+        tokio::task::yield_now().await;
+    }
+    assert!(
+        transport.operations().iter().any(|op| matches!(op,
+            TransportOperation::DeclareQueue(spec)
+                if spec.name.starts_with("rabbit-rs.delay.")
+                    && spec.dead_letter_exchange.as_deref() == Some("")
+                    && spec.dead_letter_routing_key.as_deref() == Some("jobs")
+        )),
+        "retry must target the source queue via the default exchange"
+    );
+    assert!(
+        transport.operations().iter().any(|op| matches!(
+            op,
+            TransportOperation::Ack {
+                delivery_tag: 1,
+                ..
+            }
+        )),
+        "confirmed retry must ACK the original"
+    );
+    consumer.close().await.unwrap();
+    pool.close().await.unwrap();
+}
+
+#[tokio::test(start_paused = true)]
+async fn reliable_consumer_waits_until_publisher_is_available() {
+    let transport = Arc::new(MockTransport::default());
+    let gate = transport.push_declare_queue_gate();
+    let config = helper::config_with_delay(reliable_delay("jobs"), BTreeMap::new());
+    let coordinator = RecoveryCoordinator::spawn(
+        &helper::dyn_transport(&transport),
+        helper::coordinator_config(config),
+    );
+    helper::wait_for_state(&coordinator, |state| {
+        matches!(state, ConnectionState::Ready { .. })
+    })
+    .await;
+    gate.wait_entered().await;
+    let raced = tokio::time::timeout(Duration::from_millis(1), coordinator.consumer("main"))
+        .await
+        .expect("must refuse without waiting for the topology lock");
+    assert!(
+        raced.is_err(),
+        "consumer must not be exposed before publisher exists"
+    );
+    assert!(
+        !transport
+            .operations()
+            .iter()
+            .any(|op| matches!(op, TransportOperation::Consume(_)))
+    );
+    let _ = gate.release();
+    for _ in 0..100 {
+        tokio::task::yield_now().await;
+        if let Ok(consumer) = coordinator.consumer("main").await {
+            consumer.close().await.unwrap();
+            coordinator.close().await.unwrap();
+            return;
+        }
+    }
+    panic!("consumer did not become ready after the publisher");
+}
+
+#[tokio::test(start_paused = true)]
+async fn reliable_coordinator_does_not_consume_unlisted_requested_profiles() {
+    let transport = Arc::new(MockTransport::default());
+    let config = helper::config_with_delay(reliable_delay("allowed"), BTreeMap::new());
+    let coordinator = RecoveryCoordinator::spawn(
+        &helper::dyn_transport(&transport),
+        helper::coordinator_config(config),
+    );
+    tokio::time::timeout(
+        Duration::from_secs(1),
+        helper::wait_for_state(&coordinator, |state| {
+            matches!(state, ConnectionState::FailedPermanent { .. })
+        }),
+    )
+    .await
+    .expect("invalid requested profile must fail permanently");
+    assert!(
+        !transport
+            .operations()
+            .iter()
+            .any(|op| matches!(op, TransportOperation::Consume(_))),
+        "an unlisted requested profile must not consume"
+    );
+    coordinator.close().await.unwrap();
+}
 
 mod helper {
     use super::*;
@@ -181,6 +445,7 @@ mod helper {
             buckets: vec![Duration::from_secs(1)],
             max_buckets: 8,
             queue_expiry_margin: margin,
+            reliable: None,
         }
     }
 
