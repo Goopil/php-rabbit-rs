@@ -830,8 +830,18 @@ impl Config {
             if route.exchange.is_empty() || route.broker != broker {
                 continue;
             }
-            let expanded = route.routing_key.replace("{queue}", queue);
-            if !is_valid_short_string(&expanded) {
+            // Length of the expanded key without materializing it: every
+            // `{queue}` occurrence contributes the queue name instead of the
+            // template, and the template bytes it replaces cannot exceed the
+            // template length, so the subtraction cannot underflow.
+            let template_len = "{queue}".len();
+            let occurrences = route.routing_key.matches("{queue}").count();
+            let expanded_len =
+                route.routing_key.len() - template_len * occurrences + queue.len() * occurrences;
+            if expanded_len > u8::MAX as usize
+                || route.routing_key.as_bytes().contains(&0)
+                || queue.as_bytes().contains(&0)
+            {
                 return Err(ConfigError::new(
                     format!("routes.{name}.routing_key"),
                     "the expanded binding key must contain at most 255 UTF-8 bytes and no NUL: \
@@ -914,8 +924,11 @@ impl Config {
     /// and permanently fail the shared pool. The path stays bounded so the
     /// diagnostic never echoes the oversized name.
     fn validate_generated_consumer_tag(worker_name: &str, name: &str) -> Result<(), ConfigError> {
-        let tag = format!("rabbit-rs.{name}");
-        if is_valid_short_string(&tag) {
+        // `rabbit-rs.` is ASCII, so the tag overflows or contains NUL only
+        // through the name; the check stays allocation-free because it runs
+        // for every subscription of every validated configuration.
+        const TAG_PREFIX: &str = "rabbit-rs.";
+        if u8::try_from(name.len() + TAG_PREFIX.len()).is_ok() && !name.as_bytes().contains(&0) {
             return Ok(());
         }
         Err(ConfigError::new(
