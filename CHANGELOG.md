@@ -6,11 +6,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 Releases `v0.0.1` and `v0.0.2` predate this changelog; their tags remain available in the repository.
 
-## [0.4.0] - 2026-12-20
-
-### Added
-
-- PHP 8.6 CI certification across the Laravel 12/13, PHPT and FPM matrices, the analysis/Octane/integration jobs and the nightly Octane runtimes (8.2 on all four servers, 8.6 on FrankenPHP) (#395).
+## [Unreleased]
 
 ### Fixed
 
@@ -19,6 +15,15 @@ Releases `v0.0.1` and `v0.0.2` predate this changelog; their tags remain availab
   route binding keys, route exchange names and dead-letter destinations;
   overlong inputs no longer panic and invalid derived names no longer
   permanently fail a shared broker connection.
+
+## [0.4.0] - 2026-12-20
+
+### Added
+
+- PHP 8.6 CI certification across the Laravel 12/13, PHPT and FPM matrices, the analysis/Octane/integration jobs and the nightly Octane runtimes (8.2 on all four servers, 8.6 on FrankenPHP) (#395).
+
+### Fixed
+
 - Clarify how native and Laravel `auto` delay modes differ and the limits of
   delayed-publication confirmations.
 - Update benchmark and runtime-test Composer lockfiles to resolve newly
