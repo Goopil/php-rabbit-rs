@@ -38,12 +38,12 @@ jobs:
           components: llvm-tools-preview
 
       - name: Install cargo-nextest
-        uses: taiki-e/install-action@b1bff72f9b577aab3eca17ec2d85fb5926c2c457
+        uses: taiki-e/install-action@f3a5dec8ce3745cc672898b7480dc5425573cb87
         with:
           tool: cargo-nextest
 
       - name: Install cargo-llvm-cov
-        uses: taiki-e/install-action@b1bff72f9b577aab3eca17ec2d85fb5926c2c457
+        uses: taiki-e/install-action@f3a5dec8ce3745cc672898b7480dc5425573cb87
         with:
           tool: cargo-llvm-cov
 
@@ -53,7 +53,7 @@ jobs:
           cargo llvm-cov nextest --workspace --all-targets --no-fail-fast --profile ci --lcov --output-path target/coverage/rust.lcov
 
       - name: Upload LCOV to Codecov
-        uses: codecov/codecov-action@303a32d7a59b442fa8d48b6a1cc6825c09c847a5
+        uses: codecov/codecov-action@84b928902c8a96b3233d9019a0c1384c2a593d32
         with:
           files: target/coverage/rust.lcov
           flags: rust
@@ -61,7 +61,7 @@ jobs:
           fail_ci_if_error: false
 
       - name: Upload JUnit to Codecov
-        uses: codecov/codecov-action@303a32d7a59b442fa8d48b6a1cc6825c09c847a5
+        uses: codecov/codecov-action@84b928902c8a96b3233d9019a0c1384c2a593d32
         with:
           files: target/nextest/junit.xml
           flags: rust-tests
@@ -89,7 +89,7 @@ jobs:
           components: llvm-tools-preview
 
       - name: Setup PHP 8.4
-        uses: shivammathur/setup-php@eb7c497e18156a6bbabfef1d3a82760b9eda3962
+        uses: shivammathur/setup-php@c91f2a269170e088f7ac26baf75b2ed61772ce8a
         with:
           php-version: "8.4"
           coverage: none
@@ -102,7 +102,7 @@ jobs:
         run: ./scripts/coverage-php-ext.sh
 
       - name: Upload LCOV to Codecov
-        uses: codecov/codecov-action@303a32d7a59b442fa8d48b6a1cc6825c09c847a5
+        uses: codecov/codecov-action@84b928902c8a96b3233d9019a0c1384c2a593d32
         with:
           files: target/coverage/php-ext.lcov
           flags: php-ext
@@ -128,7 +128,7 @@ jobs:
         uses: ./.github/actions/rust-setup
 
       - name: Setup PHP 8.4
-        uses: shivammathur/setup-php@eb7c497e18156a6bbabfef1d3a82760b9eda3962
+        uses: shivammathur/setup-php@c91f2a269170e088f7ac26baf75b2ed61772ce8a
         with:
           php-version: "8.4"
           coverage: pcov
@@ -160,7 +160,7 @@ jobs:
           composer test --working-dir=benchmarks
 
       - name: Upload Clover to Codecov
-        uses: codecov/codecov-action@303a32d7a59b442fa8d48b6a1cc6825c09c847a5
+        uses: codecov/codecov-action@84b928902c8a96b3233d9019a0c1384c2a593d32
         with:
           files: packages/laravel-queue/build/clover.xml
           flags: laravel
@@ -168,7 +168,7 @@ jobs:
           fail_ci_if_error: false
 
       - name: Upload JUnit to Codecov
-        uses: codecov/codecov-action@303a32d7a59b442fa8d48b6a1cc6825c09c847a5
+        uses: codecov/codecov-action@84b928902c8a96b3233d9019a0c1384c2a593d32
         with:
           files: packages/laravel-queue/build/junit.xml
           flags: laravel-tests
@@ -177,7 +177,7 @@ jobs:
           fail_ci_if_error: false
 
       - name: Upload Integration Clover to Codecov
-        uses: codecov/codecov-action@303a32d7a59b442fa8d48b6a1cc6825c09c847a5
+        uses: codecov/codecov-action@84b928902c8a96b3233d9019a0c1384c2a593d32
         with:
           files: packages/laravel-queue/build/clover-integration.xml
           flags: laravel-integration
@@ -185,7 +185,7 @@ jobs:
           fail_ci_if_error: false
 
       - name: Upload Integration JUnit to Codecov
-        uses: codecov/codecov-action@303a32d7a59b442fa8d48b6a1cc6825c09c847a5
+        uses: codecov/codecov-action@84b928902c8a96b3233d9019a0c1384c2a593d32
         with:
           files: packages/laravel-queue/build/junit-integration.xml
           flags: laravel-integration-tests
