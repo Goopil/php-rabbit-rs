@@ -92,20 +92,6 @@ impl TtlBucketPlan {
     /// Returns a permanent error for an empty, zero or oversized bucket set.
     pub fn compile(config: &DelayConfig) -> Result<Self, DelayError> {
         Config::validate_delay(config).map_err(|error| DelayError::new(error.to_string()))?;
-        if config.buckets.is_empty() {
-            return Err(DelayError::new("at least one TTL bucket is required"));
-        }
-        if config.buckets.len() > config.max_buckets {
-            return Err(DelayError::new(format!(
-                "TTL bucket count {} exceeds configured maximum {}",
-                config.buckets.len(),
-                config.max_buckets
-            )));
-        }
-        if config.buckets.contains(&Duration::ZERO) {
-            return Err(DelayError::new("TTL buckets must be greater than zero"));
-        }
-
         let mut buckets = config.buckets.clone();
         buckets.sort_unstable();
         buckets.dedup();

@@ -53,6 +53,38 @@ fn direct_reliable_bucket_compilation_rejects_missing_settings() {
 }
 
 #[test]
+fn direct_bucket_compilation_rejects_invalid_bucket_lists() {
+    use std::time::Duration;
+
+    for buckets in [
+        vec![],
+        vec![Duration::ZERO],
+        vec![Duration::from_secs(1); 9],
+    ] {
+        let delay = DelayConfig {
+            mode: DelayMode::Ttl,
+            buckets,
+            max_buckets: 8,
+            ..DelayConfig::default()
+        };
+        assert!(TtlBucketPlan::compile(&delay).is_err());
+    }
+}
+
+#[test]
+fn validated_strategy_matches_direct_bucket_compilation() {
+    for mut delay in [json!({"mode": "ttl"}), reliable()] {
+        delay["buckets"] = json!([5, 1, 5]);
+        let validated = config(delay).validate().unwrap();
+        let direct = TtlBucketPlan::compile(validated.delay()).unwrap();
+        assert_eq!(
+            DelayStrategy::compile(&validated),
+            DelayStrategy::TtlBuckets(direct)
+        );
+    }
+}
+
+#[test]
 fn reliable_queue_is_bounded_versioned_and_never_expires() {
     let validated = config(reliable()).validate().unwrap();
     let route = DelayRouter::route(
