@@ -11,7 +11,10 @@ This test deliberately deletes its own queue and message to induce the event;
 it is ignored by default and must only run against a disposable broker.
 
 On 2026-12-30 the same isolated broker scenario passed after introducing a
-bounded source lookahead. The separate controlled-close retention test also
+bounded source lookahead. On 2026-12-31 it passed again with cancellation
+reported as a local `SourceUnavailable` pause instead of an exception; this
+requires an operator-controlled worker replacement and does not demonstrate
+automatic resubscription. The separate controlled-close retention test also
 passed and confirmed a second subscription can process and acknowledge work
 while the first remains paused.
 

@@ -10,9 +10,9 @@
 
 **Progress, 2026-12-30:** A candidate implements the opt-in route, bounded buckets, consumer pause, observable incident and operator recovery guidance. Focused tests and single-node broker experiments cover cancellation at full prefetch, retention and controlled redelivery, with one PHP extension and supervisor alert experiment. The pause remains process-local; `rabbit-rs:work` does not hold a slot after its child exits, so deployment requires explicit external supervision. Final integration checks and independent review remain pending; see `docs/audit/2026-12-20-reliable-ttl-acceptance.md` for evidence and limits. The checkboxes below retain the original acceptance criteria and do not assert completion.
 
-**Review blocker:** After a broker consumer cancellation or source error, verify that refetching the consumer recreates its source even if the connection generation did not change. The current source task exits after reporting the error, while the coordinator may reuse a consumer set that is still marked open. Add a regression and correct the lifecycle before considering this branch ready to merge.
+**Source failure handling, 2026-12-31:** A source stream error or broker cancellation now pauses only that subscription with a non-evictable `SourceUnavailable` incident and alert. It does not throw a connection exception that would make Laravel destroy a consumer with another active pause. Other subscriptions can continue; an operator must replace the worker after addressing the failure. Automatic resubscription on the same connection is not implemented.
 
-**Operator diagnostics:** Review also found that permanent release failures can be reported only as a generic `Publish` pause, with no actionable cause or stable message identity in the pause event. Preserve useful sanitized diagnostics without exposing credentials before declaring the recovery procedure complete.
+**Operator diagnostics, 2026-12-31:** Pauses expose a fixed, sanitized cause and a SHA-256 hash when the producer supplied a nonempty message ID. The fallback ID for messages without one is not stable across redelivery. Logs remain best-effort and operator supervision remains required.
 
 ## Global constraints
 

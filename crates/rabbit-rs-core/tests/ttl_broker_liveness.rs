@@ -10,7 +10,7 @@ use std::{
 use bytes::Bytes;
 use rabbit_rs_core::{
     config::{DelayConfig, DelayMode, Endpoint, ReliableDelayConfig, ReliableDelayDestination},
-    consumer::{ConsumerSet, Subscription},
+    consumer::{ConsumerSet, PauseReason, Subscription},
     metrics::Metrics,
     pool::ConnectionKey,
     topology::delay::{DelayStrategy, TtlBucketPlan},
@@ -128,11 +128,18 @@ async fn reliable_full_prefetch_observes_real_broker_consumer_cancel() {
         .unwrap();
     assert_eq!(held.payload.as_ref(), b"liveness-test");
     publisher.delete_queue(&queue).await.unwrap();
-    let result = tokio::time::timeout(Duration::from_secs(3), consumer.next()).await;
-    assert!(
-        matches!(result, Ok(Err(_))),
-        "broker cancellation was hidden while prefetch was full"
-    );
+    let incidents = tokio::time::timeout(Duration::from_secs(3), async {
+        loop {
+            let incidents = consumer.paused_subscriptions().await.unwrap();
+            if !incidents.is_empty() {
+                break incidents;
+            }
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("broker cancellation was hidden while prefetch was full");
+    assert_eq!(incidents[0].kind, PauseReason::SourceUnavailable);
 }
 
 #[tokio::test]

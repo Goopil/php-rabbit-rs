@@ -196,6 +196,58 @@ fn reliable_strategy() -> DelayStrategy {
 }
 
 #[tokio::test(start_paused = true)]
+async fn reliable_source_error_preserves_an_existing_pause() {
+    let affected = MockTransport::default();
+    let other = MockTransport::default();
+    let healthy = MockTransport::default();
+    affected.push_delivery(Ok(delivery_with_attempts(1, "1")));
+    let strategy = reliable_strategy();
+    let first = subscription(&affected, "jobs", connection_key("jobs", "/"))
+        .await
+        .delay_strategy(strategy.clone());
+    let second = subscription(&other, "other", connection_key("other", "/"))
+        .await
+        .channel_id(2)
+        .delay_strategy(strategy.clone());
+    let third = subscription(&healthy, "healthy", connection_key("healthy", "/"))
+        .await
+        .channel_id(3)
+        .delay_strategy(strategy);
+    let consumer = ConsumerSet::spawn_with_metrics(vec![first, second, third], Metrics::default())
+        .await
+        .unwrap();
+    let delivery = consumer.next().await.unwrap();
+    delivery.release(Duration::from_secs(1)).await.unwrap();
+    for _ in 0..100 {
+        if !consumer.paused_subscriptions().await.unwrap().is_empty() {
+            break;
+        }
+        tokio::task::yield_now().await;
+    }
+    assert_eq!(consumer.paused_subscriptions().await.unwrap().len(), 1);
+    other.push_delivery(Err(TransportError::connection("other source closed")));
+    for _ in 0..100 {
+        if consumer.paused_subscriptions().await.unwrap().len() == 2 {
+            break;
+        }
+        tokio::task::yield_now().await;
+    }
+    let incidents = consumer.paused_subscriptions().await.unwrap();
+    assert_eq!(incidents.len(), 2);
+    assert!(
+        incidents
+            .iter()
+            .any(|incident| incident.subscription.as_str() == "other")
+    );
+    healthy.push_delivery(Ok(delivery_with_attempts(2, "1")));
+    let next = consumer.next().await.unwrap();
+    assert_eq!(next.subscription.as_str(), "healthy");
+    next.ack().await.unwrap();
+    assert_eq!(delivery.state(), DeliveryState::Pending);
+    consumer.close().await.unwrap();
+}
+
+#[tokio::test(start_paused = true)]
 async fn reliable_full_prefetch_still_reports_source_failure() {
     let transport = MockTransport::default();
     let gate = transport.push_ack_gate();
@@ -214,10 +266,16 @@ async fn reliable_full_prefetch_still_reports_source_failure() {
     gate.wait_entered().await;
     transport.push_delivery(Err(TransportError::connection("source closed")));
 
-    let result = tokio::time::timeout(Duration::from_millis(10), consumer.next()).await;
-    assert!(
-        matches!(result, Ok(Err(_))),
-        "source failure must surface with no free permit"
+    for _ in 0..100 {
+        if !consumer.paused_subscriptions().await.unwrap().is_empty() {
+            break;
+        }
+        tokio::task::yield_now().await;
+    }
+    assert_eq!(
+        consumer.paused_subscriptions().await.unwrap().len(),
+        1,
+        "source failure must surface as a pause with no free permit"
     );
 }
 
@@ -249,9 +307,15 @@ async fn reliable_source_failure_is_not_hidden_behind_multiple_deliveries() {
     }
     transport.push_delivery(Err(TransportError::connection("source closed")));
 
-    let result = tokio::time::timeout(Duration::from_millis(10), consumer.next()).await;
-    assert!(
-        matches!(result, Ok(Err(_))),
+    for _ in 0..100 {
+        if !consumer.paused_subscriptions().await.unwrap().is_empty() {
+            break;
+        }
+        tokio::task::yield_now().await;
+    }
+    assert_eq!(
+        consumer.paused_subscriptions().await.unwrap().len(),
+        1,
         "source failure must not be hidden by queued deliveries"
     );
 }

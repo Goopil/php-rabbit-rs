@@ -36,6 +36,8 @@ const MAX_LOOKAHEAD_HEADER_DEPTH: usize = 32;
 /// Reason a reliable TTL subscription is paused.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum PauseReason {
+    /// The reliable consumer source ended or reported an error.
+    SourceUnavailable,
     /// The delayed publication failed or exhausted its retry budget.
     Publish,
     /// No publisher is available for the delayed release.
@@ -51,6 +53,10 @@ pub struct PausedSubscription {
     pub subscription: SubscriptionId,
     /// The failure category, without broker response text.
     pub kind: PauseReason,
+    /// Fixed, sanitized reason for operator diagnosis.
+    pub cause: super::PauseCause,
+    /// Hash of a nonempty producer-provided message ID, if present.
+    pub message_id_sha256: Option<String>,
     /// Delivery tag, scoped to this consumer generation.
     pub delivery_tag: u64,
     /// Connection generation that owns the delivery tag.
@@ -584,6 +590,7 @@ async fn run_reliable_source(
                 },
                 &qos_rx,
                 &control_tx,
+                &subscription,
                 &mut close_rx,
                 value,
             )
@@ -604,7 +611,7 @@ async fn run_reliable_source(
             changed = qos_rx.changed(), if actor_alive => {
                 if changed.is_err() { actor_alive = false; continue; }
                 let value = *qos_rx.borrow_and_update();
-                if !update_reliable_qos(&channel, &consumer_tag, &control_tx, &mut close_rx, &mut pending_qos, value).await {
+                if !update_reliable_qos(&channel, &consumer_tag, &control_tx, &subscription, &mut close_rx, &mut pending_qos, value).await {
                     return;
                 }
             }
@@ -634,13 +641,9 @@ async fn run_reliable_source(
                     metadata_bytes += metadata;
                     buffered.push_back((delivery, metadata));
                 }
-                Some(Err(error)) => {
-                    report_reliable_source_error(&control_tx, error.to_string()).await;
-                    return;
-                }
                 None if pending_qos.is_some() => { stream_ended = true; }
-                None => {
-                    report_reliable_source_error(&control_tx, "consumer delivery stream ended").await;
+                Some(Err(_)) | None => {
+                    report_reliable_source_error(&control_tx, &subscription).await;
                     return;
                 }
             }
@@ -652,6 +655,7 @@ async fn update_reliable_qos(
     channel: &Arc<dyn ConsumerChannel>,
     consumer_tag: &str,
     control_tx: &mpsc::Sender<ControlCommand>,
+    subscription: &SubscriptionId,
     close_rx: &mut watch::Receiver<bool>,
     pending_qos: &mut Option<u16>,
     value: Option<u16>,
@@ -659,17 +663,8 @@ async fn update_reliable_qos(
     if pending_qos.is_none() {
         match cancel_reliable_source(channel, consumer_tag, close_rx).await {
             Some(Ok(())) => {}
-            Some(Err(error)) => {
-                let operation = if value.is_some() {
-                    "adaptive prefetch"
-                } else {
-                    "subscription pause"
-                };
-                report_reliable_source_error(
-                    control_tx,
-                    format!("{operation} cancel failed: {error}"),
-                )
-                .await;
+            Some(Err(_)) => {
+                report_reliable_source_error(control_tx, subscription).await;
                 return false;
             }
             None => return false,
@@ -694,17 +689,12 @@ async fn pause_reliable_overflow(
     let sent = tokio::select! {
         _ = close_rx.changed() => return,
         result = control_tx.send(ControlCommand::SourceCapacity {
-            subscription,
+            subscription: subscription.clone(),
             delivery_tag,
         }) => result.is_ok(),
     };
-    if sent && let Some(Err(error)) = cancel_reliable_source(channel, consumer_tag, close_rx).await
-    {
-        report_reliable_source_error(
-            control_tx,
-            format!("subscription pause cancel failed: {error}"),
-        )
-        .await;
+    if sent && let Some(Err(_)) = cancel_reliable_source(channel, consumer_tag, close_rx).await {
+        report_reliable_source_error(control_tx, &subscription).await;
     }
 }
 
@@ -792,6 +782,7 @@ async fn resize_reliable_source(
     request: ConsumerRequest,
     qos_rx: &watch::Receiver<Option<u16>>,
     control_tx: &mpsc::Sender<ControlCommand>,
+    subscription: &SubscriptionId,
     close_rx: &mut watch::Receiver<bool>,
     value: u16,
 ) -> Option<Box<dyn DeliveryStream>> {
@@ -802,12 +793,8 @@ async fn resize_reliable_source(
         _ = close_rx.changed() => return None,
         result = channel.set_qos(value) => result,
     };
-    if let Err(error) = qos {
-        report_reliable_source_error(
-            control_tx,
-            format!("adaptive prefetch resize set_qos failed: {error}"),
-        )
-        .await;
+    if qos.is_err() {
+        report_reliable_source_error(control_tx, subscription).await;
         return None;
     }
     if qos_rx.borrow().is_none() {
@@ -817,26 +804,21 @@ async fn resize_reliable_source(
         _ = close_rx.changed() => return None,
         result = channel.consume(request) => result,
     };
-    match result {
-        Ok(stream) => Some(stream),
-        Err(error) => {
-            report_reliable_source_error(
-                control_tx,
-                format!("adaptive prefetch re-consume failed: {error}"),
-            )
-            .await;
-            None
-        }
+    if let Ok(stream) = result {
+        Some(stream)
+    } else {
+        report_reliable_source_error(control_tx, subscription).await;
+        None
     }
 }
 
 async fn report_reliable_source_error(
     control_tx: &mpsc::Sender<ControlCommand>,
-    message: impl Into<String>,
+    subscription: &SubscriptionId,
 ) {
     let _ = control_tx
-        .send(ControlCommand::SourceError {
-            error: ConsumerError::new(ConsumerErrorKind::Transport, message),
+        .send(ControlCommand::SourceUnavailable {
+            subscription: subscription.clone(),
         })
         .await;
 }
@@ -1241,6 +1223,64 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
+    async fn reliable_source_operation_failures_report_the_affected_subscription() {
+        for failure in ["cancel", "qos", "consume"] {
+            let transport = MockTransport::default();
+            let connection = transport.connect(&test_broker()).await.unwrap();
+            let channel: Arc<dyn ConsumerChannel> =
+                Arc::from(connection.open_consumer().await.unwrap());
+            if failure == "consume" {
+                transport.push_consumer_result(Ok(()));
+            }
+            transport.push_consumer_result(Err(TransportError::connection("broker detail")));
+            let (_close_tx, mut close_rx) = watch::channel(false);
+            let (_qos_tx, qos_rx) = watch::channel(Some(1));
+            let (control_tx, mut control_rx) = mpsc::channel(1);
+            let subscription = SubscriptionId::new("jobs");
+            if failure == "cancel" {
+                let mut pending_qos = None;
+                assert!(
+                    !update_reliable_qos(
+                        &channel,
+                        "rabbit-rs.jobs",
+                        &control_tx,
+                        &subscription,
+                        &mut close_rx,
+                        &mut pending_qos,
+                        Some(1)
+                    )
+                    .await
+                );
+            } else {
+                let request = ConsumerRequest {
+                    queue: "jobs".to_owned(),
+                    consumer_tag: "rabbit-rs.jobs".to_owned(),
+                    exclusive: false,
+                    no_ack: false,
+                };
+                assert!(
+                    resize_reliable_source(
+                        &channel,
+                        request,
+                        &qos_rx,
+                        &control_tx,
+                        &subscription,
+                        &mut close_rx,
+                        1
+                    )
+                    .await
+                    .is_none()
+                );
+            }
+            assert!(
+                matches!(control_rx.recv().await,
+                Some(ControlCommand::SourceUnavailable { subscription: id }) if id == subscription),
+                "{failure} failure must report the correct source"
+            );
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
     async fn reliable_source_reports_errors_when_incoming_channel_is_full() {
         let transport = MockTransport::default();
         transport.keep_delivery_stream_open();
@@ -1302,7 +1342,10 @@ mod tests {
         let command = tokio::time::timeout(Duration::from_millis(10), control_rx.recv())
             .await
             .unwrap();
-        assert!(matches!(command, Some(ControlCommand::SourceError { .. })));
+        assert!(matches!(
+            command,
+            Some(ControlCommand::SourceUnavailable { .. })
+        ));
     }
 
     #[tokio::test(start_paused = true)]
@@ -1331,6 +1374,7 @@ mod tests {
                     },
                     &qos_rx,
                     &control_tx,
+                    &SubscriptionId::new("jobs"),
                     &mut close_rx,
                     1,
                 )

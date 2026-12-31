@@ -13,8 +13,8 @@ use rabbit_rs_core::{
         SchedulerConfig, SubscriptionConfig, TopologyMode, WorkerProfile,
     },
     consumer::{
-        ConsumerErrorKind, ConsumerSet, DeliveryState, PauseReason, Subscription, SubscriptionId,
-        SubscriptionPolicy,
+        ConsumerErrorKind, ConsumerSet, DeliveryState, PauseCause, PauseReason, Subscription,
+        SubscriptionId, SubscriptionPolicy,
     },
     metrics::Metrics,
     pool::ConnectionKey,
@@ -1351,6 +1351,9 @@ async fn reliable_delayed_release_over_largest_bucket_does_not_ack_original() {
         tokio::task::yield_now().await;
     }
     assert!(!consumer.drain_errors().is_empty());
+    let incidents = consumer.paused_subscriptions().await.unwrap();
+    assert_eq!(incidents[0].cause, PauseCause::DelayNotSupported);
+    assert_eq!(incidents[0].message_id_sha256, None);
     assert_eq!(item.state(), DeliveryState::Pending);
     assert!(!transport.operations().iter().any(|op| matches!(
         op,
@@ -1441,9 +1444,59 @@ async fn reliable_delay_disallowed_release_keeps_original_pending() {
 }
 
 #[tokio::test(start_paused = true)]
+async fn reliable_release_after_source_pause_reports_its_sanitized_cause() {
+    let transport = MockTransport::default();
+    transport.push_delivery(Ok(delivery_with_properties(
+        23,
+        b"job",
+        "amqp://secret:password@host/\nprivate",
+        "",
+    )));
+    let strategy = reliable_jobs_strategy();
+    let publisher = publisher_with_strategy(&transport, Some(strategy.clone())).await;
+    let subscription = subscription(&transport, "jobs", connection_key("jobs", "/"), 4)
+        .await
+        .delayed_publisher(publisher, Destination::new("not-allowed", "jobs"))
+        .delay_strategy(strategy);
+    let consumer = ConsumerSet::spawn_with_metrics(vec![subscription], Metrics::default())
+        .await
+        .unwrap();
+    let item = consumer.next().await.unwrap();
+    transport.push_delivery(Err(TransportError::connection("secret broker error")));
+    for _ in 0..30 {
+        tokio::task::yield_now().await;
+    }
+    let incidents = consumer.paused_subscriptions().await.unwrap();
+    assert_eq!(incidents.len(), 1);
+    assert_eq!(incidents[0].kind, PauseReason::SourceUnavailable);
+
+    item.release(Duration::from_secs(5)).await.unwrap();
+    for _ in 0..30 {
+        tokio::task::yield_now().await;
+    }
+    assert_eq!(item.state(), DeliveryState::Pending);
+    assert_eq!(consumer.paused_subscriptions().await.unwrap(), incidents);
+    let errors = consumer.drain_errors();
+    assert_eq!(errors.len(), 1);
+    assert!(errors[0].message.contains("DestinationNotAllowed"));
+    assert!(
+        errors[0]
+            .message
+            .contains("981d1505a417fe780a228a845c3c8e78ea0fa54420ff30bea49fb4c9625e27fa")
+    );
+    assert!(!errors[0].message.contains("secret"));
+    assert!(!errors[0].message.contains('\n'));
+}
+
+#[tokio::test(start_paused = true)]
 async fn reliable_permanent_release_failure_pauses_affected_subscription() {
     let transport = MockTransport::default();
-    transport.push_delivery(Ok(delivery(23, b"job")));
+    transport.push_delivery(Ok(delivery_with_properties(
+        23,
+        b"job",
+        "amqp://secret:password@host/\nprivate",
+        "",
+    )));
     let strategy = reliable_jobs_strategy();
     let publisher = publisher_with_strategy(&transport, Some(strategy.clone())).await;
     let subscription = subscription(&transport, "jobs", connection_key("jobs", "/"), 4)
@@ -1464,7 +1517,14 @@ async fn reliable_permanent_release_failure_pauses_affected_subscription() {
     assert_eq!(incidents[0].subscription.as_str(), "jobs");
     assert_eq!(incidents[0].delivery_tag, 23);
     assert_eq!(incidents[0].kind, PauseReason::Publish);
-    let _ = consumer.drain_errors();
+    assert_eq!(incidents[0].cause, PauseCause::DestinationNotAllowed);
+    assert_eq!(
+        incidents[0].message_id_sha256.as_deref(),
+        Some("981d1505a417fe780a228a845c3c8e78ea0fa54420ff30bea49fb4c9625e27fa")
+    );
+    assert!(!format!("{incidents:?}").contains("secret"));
+    let errors = consumer.drain_errors();
+    assert!(!format!("{errors:?}").contains("secret"));
     assert_eq!(consumer.paused_subscriptions().await.unwrap(), incidents);
     assert_eq!(
         item.ack().await.unwrap_err().kind(),

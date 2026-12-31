@@ -963,16 +963,31 @@ dead-letter transfers. Do not purge or delete buckets to recover an incident.
 On a permanent delayed-release failure, or after five unsuccessful transient
 publication attempts, the affected subscription is paused in its worker and
 the original remains unacknowledged. A full source lookahead can also pause
-that subscription with `SourceCapacity`; other subscriptions and already
-dispatched jobs may continue. The owning native consumer exposes the current
+that subscription with `SourceCapacity`. A source stream failure or broker
+cancellation pauses its subscription with `SourceUnavailable`; recovery from
+that incident requires a controlled worker replacement, even when the broker
+connection remains open. For this incident the delivery tag is `0` because no
+single delivery caused it. Other subscriptions and already dispatched jobs may
+continue. The owning native consumer exposes the current
 incident via `getPausedSubscriptions()`; this is process-local and is not
-available from a separate `rabbit-rs:status` invocation.
+available from a separate `rabbit-rs:status` invocation. The incident includes
+a fixed `cause` code, such as `DelayNotSupported`, `DestinationNotAllowed`,
+`PublisherNack` or `PublisherTimeout`, to help identify corrective action.
+When a producer supplied a nonempty message ID, `message_id_sha256` contains
+its hash; this field is absent for synthesized IDs and source incidents.
+Stable identification across restarts depends on the producer
+supplying the same unique ID. Hashes of predictable IDs can be guessed.
+If an already dispatched job's settlement fails after its source is lost,
+the settlement error may still surface as a connection exception and Laravel
+may stop the worker. Supervision must hold it stopped until intervention, as
+described below; a local pause cannot survive process exit.
 
 Set `RABBIT_RS_LOG=error` or a more verbose level and collect the worker's
 stderr. `rabbit-rs:work` relays validated pause records while its child is
 alive. The alert includes a worker index, PID, hashed subscription name,
-generation and channel-scoped delivery tag; a hash of a predictable name is
-not secret, and the tag is not a stable message ID. Logging and stderr are
+generation, channel-scoped delivery tag, cause and optional message ID hash;
+a hash of a predictable name or ID is not secret, and the tag is not a stable
+message ID. Logging and stderr are
 best effort and unauthenticated: monitor the collector as well as the worker.
 
 The pause does not survive an unexpected worker or supervisor restart.

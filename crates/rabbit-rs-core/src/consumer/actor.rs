@@ -17,7 +17,7 @@ use tokio::{
 
 use super::{
     AttemptsResolver, ConsumerError, ConsumerErrorKind, Delivery, DeliveryState, MessageId,
-    SubscriptionId, WeightedFairScheduler,
+    PauseCause, SubscriptionId, WeightedFairScheduler,
     delivery::{DeliveryIdentity, DeliveryToken, DeliveryTokenInner, Settlement, SettlementError},
     prefetch::{AdaptivePrefetch, PREFETCH_TICK, PrefetchStat},
     set::{PauseReason, PausedSubscription, Subscription},
@@ -128,8 +128,8 @@ pub(crate) enum ControlCommand {
     GetPausedSubscriptions {
         completed: oneshot::Sender<Vec<PausedSubscription>>,
     },
-    SourceError {
-        error: ConsumerError,
+    SourceUnavailable {
+        subscription: SubscriptionId,
     },
     SourceCapacity {
         subscription: SubscriptionId,
@@ -501,6 +501,10 @@ impl ActorState {
                         generation,
                         channel_id,
                         delivery_tag: delivery.delivery_tag,
+                        message_id_provided: delivery
+                            .message_id
+                            .as_ref()
+                            .is_some_and(|id| !id.is_empty()),
                     },
                     message_id,
                     delivery.correlation_id.clone(),
@@ -540,6 +544,10 @@ impl ActorState {
                     generation,
                     channel_id,
                     delivery_tag: delivery.delivery_tag,
+                    message_id_provided: delivery
+                        .message_id
+                        .as_ref()
+                        .is_some_and(|id| !id.is_empty()),
                 },
                 message_id.clone(),
                 delivery.correlation_id.clone(),
@@ -945,9 +953,8 @@ pub(crate) async fn run_actor(
                 Ok(ControlCommand::GetPausedSubscriptions { completed }) => {
                     let _ = completed.send(state.paused_subscriptions.values().cloned().collect());
                 }
-                Ok(ControlCommand::SourceError { error }) => {
-                    state.record_source_error(error);
-                    state.dispatch();
+                Ok(ControlCommand::SourceUnavailable { subscription }) => {
+                    pause_source_unavailable(&mut state, &subscription);
                 }
                 Ok(ControlCommand::SourceCapacity {
                     subscription,
@@ -994,9 +1001,8 @@ pub(crate) async fn run_actor(
                 Some(ControlCommand::GetPausedSubscriptions { completed }) => {
                     let _ = completed.send(state.paused_subscriptions.values().cloned().collect());
                 }
-                Some(ControlCommand::SourceError { error }) => {
-                    state.record_source_error(error);
-                    state.dispatch();
+                Some(ControlCommand::SourceUnavailable { subscription }) => {
+                    pause_source_unavailable(&mut state, &subscription);
                 }
                 Some(ControlCommand::SourceCapacity { subscription, delivery_tag }) => {
                     pause_source_capacity(&mut state, &subscription, delivery_tag);
@@ -1050,7 +1056,7 @@ pub(crate) async fn run_actor(
                     && attempts + 1 < RELIABLE_RELEASE_MAX_ATTEMPTS
                 {
                     state.record_settlement_error(settlement_error(
-                        &settlement_result.token, error.kind(), error.to_string(),
+                        &settlement_result.token, error.kind(), format!("reliable delayed release retry: {:?}", error.pause_cause()),
                     ));
                     let token = settlement_result.token;
                     token.state.store(DeliveryState::Pending as u8, std::sync::atomic::Ordering::Release);
@@ -1073,22 +1079,24 @@ pub(crate) async fn run_actor(
                     let token = settlement_result.token;
                     token.state.store(DeliveryState::Pending as u8, std::sync::atomic::Ordering::Release);
                     let subscription = token.subscription.clone();
-                    if let std::collections::hash_map::Entry::Vacant(entry) = state.paused_subscriptions.entry(subscription.clone()) {
-                        let incident = PausedSubscription {
-                            subscription: subscription.clone(),
-                            kind: if error.kind() == ConsumerErrorKind::MissingPublisher { PauseReason::MissingPublisher } else { PauseReason::Publish },
-                            delivery_tag: token.delivery_tag,
-                            generation: token.generation,
-                        };
-                        crate::log::error("ttl_pause", pause_log_message(&incident));
-                        entry.insert(incident);
-                    }
+                    let incident = PausedSubscription {
+                        subscription: subscription.clone(),
+                        kind: if error.kind() == ConsumerErrorKind::MissingPublisher { PauseReason::MissingPublisher } else { PauseReason::Publish },
+                        cause: error.pause_cause(),
+                        message_id_sha256: token.message_id_provided.then(|| sha256_hex(token.message_id.as_str())),
+                        delivery_tag: token.delivery_tag,
+                        generation: token.generation,
+                    };
+                    crate::log::error("ttl_pause", pause_log_message(&incident));
+                    let message = format!("reliable delayed release paused: {:?}; message_id_sha256={}",
+                        incident.cause, incident.message_id_sha256.as_deref().unwrap_or("none"));
+                    state.paused_subscriptions.entry(subscription.clone()).or_insert(incident);
                     state.scheduler.mark_empty(&subscription);
                     if let Some(qos_tx) = state.qos_txs.get(&subscription) {
                         let _ = qos_tx.send(None);
                     }
                     state.record_settlement_error(settlement_error(
-                        &token, error.kind(), "reliable delayed release paused; operator intervention required",
+                        &token, error.kind(), message,
                     ));
                     state.paused_tokens.push(token);
                     state.try_drain_pending();
@@ -1357,21 +1365,48 @@ pub(crate) async fn run_actor(
 }
 
 fn pause_source_capacity(state: &mut ActorState, subscription: &SubscriptionId, delivery_tag: u64) {
+    pause_source(
+        state,
+        subscription,
+        delivery_tag,
+        PauseReason::SourceCapacity,
+        PauseCause::SourceCapacity,
+    );
+}
+
+fn pause_source_unavailable(state: &mut ActorState, subscription: &SubscriptionId) {
+    pause_source(
+        state,
+        subscription,
+        0,
+        PauseReason::SourceUnavailable,
+        PauseCause::SourceUnavailable,
+    );
+}
+
+fn pause_source(
+    state: &mut ActorState,
+    subscription: &SubscriptionId,
+    delivery_tag: u64,
+    kind: PauseReason,
+    cause: PauseCause,
+) {
     let Some(runtime) = state.subscriptions.get(subscription) else {
         return;
     };
     let incident = PausedSubscription {
         subscription: subscription.clone(),
-        kind: PauseReason::SourceCapacity,
+        kind,
+        cause,
+        message_id_sha256: None,
         delivery_tag,
         generation: runtime.generation,
     };
-    if let std::collections::hash_map::Entry::Vacant(entry) =
-        state.paused_subscriptions.entry(subscription.clone())
-    {
-        crate::log::error("ttl_pause", pause_log_message(&incident));
-        entry.insert(incident);
-    }
+    crate::log::error("ttl_pause", pause_log_message(&incident));
+    state
+        .paused_subscriptions
+        .entry(subscription.clone())
+        .or_insert(incident);
     state.scheduler.mark_empty(subscription);
     if let Some(qos_tx) = state.qos_txs.get(subscription) {
         let _ = qos_tx.send(None);
@@ -1914,7 +1949,7 @@ async fn close_set(state: &mut ActorState, control_rx: &mut mpsc::Receiver<Contr
             }
             ControlCommand::GetPrefetchStats { .. }
             | ControlCommand::GetPausedSubscriptions { .. }
-            | ControlCommand::SourceError { .. }
+            | ControlCommand::SourceUnavailable { .. }
             | ControlCommand::SourceCapacity { .. } => {}
         }
     }
@@ -2250,21 +2285,25 @@ async fn delayed_release(
             ConsumerErrorKind::MissingPublisher,
             "delayed release requires a publisher",
         )
+        .with_pause_cause(PauseCause::MissingPublisher)
     })?;
     let destination = destination.ok_or_else(|| {
         ConsumerError::new(
             ConsumerErrorKind::MissingPublisher,
             "delayed release requires a destination",
         )
+        .with_pause_cause(PauseCause::MissingDestination)
     })?;
     let strategy = delay_strategy.ok_or_else(|| {
         ConsumerError::new(
             ConsumerErrorKind::MissingPublisher,
             "delayed release requires a resolved delay strategy",
         )
+        .with_pause_cause(PauseCause::MissingDelayStrategy)
     })?;
     let delay_ms = i64::try_from(delay.as_millis()).map_err(|_| {
         ConsumerError::new(ConsumerErrorKind::Publish, "delay exceeds supported range")
+            .with_pause_cause(PauseCause::DelayNotSupported)
     })?;
     if let DelayStrategy::TtlBuckets(plan) = strategy
         && !plan.allows_destination(destination)
@@ -2272,7 +2311,8 @@ async fn delayed_release(
         return Err(ConsumerError::new(
             ConsumerErrorKind::Publish,
             "destination is not allowed for reliable TTL delay",
-        ));
+        )
+        .with_pause_cause(PauseCause::DestinationNotAllowed));
     }
     // Validation only: the publication carries the ORIGINAL destination and
     // the raw delay, and the publisher actor performs the (single) delayed
@@ -2290,7 +2330,7 @@ async fn delayed_release(
         } else {
             ConsumerErrorKind::InvalidDelay
         };
-        ConsumerError::new(kind, error.to_string())
+        ConsumerError::new(kind, error.to_string()).with_pause_cause(PauseCause::DelayNotSupported)
     })?;
     let mut properties = MessageProperties::new(token.message_id.as_str());
     properties.correlation_id = token.correlation_id.as_ref().map(|s| Arc::from(s.as_str()));
@@ -2315,7 +2355,8 @@ async fn delayed_release(
         return Err(ConsumerError::new(
             ConsumerErrorKind::Publish,
             "delayed release was not confirmed",
-        ));
+        )
+        .with_pause_cause(PauseCause::PublisherReturned));
     }
     channel
         .ack(delivery_tag, false)
@@ -2328,20 +2369,26 @@ fn transport_error(error: &crate::transport::TransportError) -> ConsumerError {
 }
 
 fn pause_log_message(incident: &PausedSubscription) -> String {
-    let digest = sha2::Sha256::digest(incident.subscription.as_str().as_bytes());
-    let digest = digest
+    let digest = sha256_hex(incident.subscription.as_str());
+    format!(
+        "version=2 pid={} subscription_sha256={digest} generation={} delivery_tag={} kind={:?} cause={:?} message_id_sha256={}",
+        std::process::id(),
+        incident.generation,
+        incident.delivery_tag,
+        incident.kind,
+        incident.cause,
+        incident.message_id_sha256.as_deref().unwrap_or("none"),
+    )
+}
+
+fn sha256_hex(value: &str) -> String {
+    let digest = sha2::Sha256::digest(value.as_bytes());
+    digest
         .iter()
         .fold(String::with_capacity(64), |mut hex, byte| {
             write!(hex, "{byte:02x}").expect("writing to String is infallible");
             hex
-        });
-    format!(
-        "version=1 pid={} subscription_sha256={digest} generation={} delivery_tag={} kind={:?}",
-        std::process::id(),
-        incident.generation,
-        incident.delivery_tag,
-        incident.kind
-    )
+        })
 }
 
 /// Fires the terminal poison channel operation: `reject(requeue=false)` so the
@@ -2385,15 +2432,25 @@ fn poison_settlement_message(
 }
 
 fn publish_error(error: &crate::publisher::PublishError) -> ConsumerError {
+    use crate::publisher::PublishErrorKind;
+    let cause = match error.kind() {
+        PublishErrorKind::Backpressure => PauseCause::PublisherBackpressure,
+        PublishErrorKind::Nack => PauseCause::PublisherNack,
+        PublishErrorKind::Timeout => PauseCause::PublisherTimeout,
+        PublishErrorKind::Unconfirmed => PauseCause::PublisherUnconfirmed,
+        PublishErrorKind::Transport => PauseCause::PublisherTransport,
+        PublishErrorKind::Closed => PauseCause::PublisherClosed,
+        PublishErrorKind::InvalidRequest => PauseCause::PublisherInvalidRequest,
+    };
     if matches!(
         error.kind(),
         crate::publisher::PublishErrorKind::Backpressure
             | crate::publisher::PublishErrorKind::Nack
             | crate::publisher::PublishErrorKind::Timeout
     ) {
-        ConsumerError::retryable_publish(error.to_string())
+        ConsumerError::retryable_publish(error.to_string()).with_pause_cause(cause)
     } else {
-        ConsumerError::new(ConsumerErrorKind::Publish, error.to_string())
+        ConsumerError::new(ConsumerErrorKind::Publish, error.to_string()).with_pause_cause(cause)
     }
 }
 
@@ -2525,6 +2582,8 @@ mod tests {
         let incident = PausedSubscription {
             subscription: SubscriptionId::new("secret\ncredential"),
             kind: PauseReason::Publish,
+            cause: PauseCause::PublisherNack,
+            message_id_sha256: None,
             delivery_tag: 12,
             generation: 4,
         };
@@ -2616,6 +2675,8 @@ mod tests {
             PausedSubscription {
                 subscription: id.clone(),
                 kind: PauseReason::SourceCapacity,
+                cause: PauseCause::SourceCapacity,
+                message_id_sha256: None,
                 delivery_tag: 9,
                 generation: 1,
             },
