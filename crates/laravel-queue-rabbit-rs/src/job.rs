@@ -1,10 +1,8 @@
 //! Reserved-job state: settlement authority over one delivery.
-//!
-//! Settlement bodies (renew/delete/release → `Reservation`) are pinned by the
-//! settlement tests.
 
 use std::time::Duration;
 
+use laravel::queue::Reservation;
 use rabbit_rs_core::consumer::{ConsumerHandle, Delivery};
 
 /// A job the driver reserved for a worker.
@@ -17,9 +15,7 @@ pub struct RabbitRsJob {
     queue: String,
     payload: String,
     attempts: u32,
-    #[expect(dead_code, reason = "settlement task wires renew/delete/release next")]
     delivery: Delivery,
-    #[expect(dead_code, reason = "settlement task wires renew/delete/release next")]
     consumer: ConsumerHandle,
 }
 
@@ -46,17 +42,16 @@ impl RabbitRsJob {
             consumer,
         }
     }
+}
 
-    /// The settlement authority for the delivery.
-    #[expect(dead_code, reason = "settlement task wires renew/delete/release next")]
-    pub(crate) fn consumer(&self) -> &ConsumerHandle {
-        &self.consumer
-    }
-
-    /// The underlying delivery token for settlement calls.
-    #[expect(dead_code, reason = "settlement task wires renew/delete/release next")]
-    pub(crate) fn delivery(&self) -> &Delivery {
-        &self.delivery
+/// Maps a settlement attempt onto the framework's reservation contract: an
+/// accepted settlement (`ack`/`release`/`reject`) keeps the job held, while a
+/// stale-generation, already-settled, or closed token means the framework no
+/// longer owns the job — the broker will redeliver it.
+fn settle(result: Result<(), rabbit_rs_core::consumer::SettlementErrorKind>) -> Reservation {
+    match result {
+        Ok(()) => Reservation::Held,
+        Err(_) => Reservation::Lost,
     }
 }
 
@@ -73,20 +68,21 @@ impl laravel::queue::ReservedJob for RabbitRsJob {
         self.attempts
     }
 
-    // Settlement stubs until the settlement task; async stays per the trait
-    // contract.
-    #[allow(clippy::unused_async, clippy::unused_async_trait_impl)]
-    async fn renew(&self) -> laravel::Result<laravel::queue::Reservation> {
-        Ok(laravel::queue::Reservation::Lost)
+    async fn renew(&self) -> laravel::Result<Reservation> {
+        // The lease is core's reserved window; the framework's heartbeat
+        // renew only asks whether the reservation is still ours.
+        Ok(if self.consumer.is_closed() {
+            Reservation::Lost
+        } else {
+            Reservation::Held
+        })
     }
 
-    #[allow(clippy::unused_async, clippy::unused_async_trait_impl)]
-    async fn delete(&self) -> laravel::Result<laravel::queue::Reservation> {
-        Ok(laravel::queue::Reservation::Lost)
+    async fn delete(&self) -> laravel::Result<Reservation> {
+        Ok(settle(self.delivery.try_ack()))
     }
 
-    #[allow(clippy::unused_async, clippy::unused_async_trait_impl)]
-    async fn release(&self, _delay: Duration) -> laravel::Result<laravel::queue::Reservation> {
-        Ok(laravel::queue::Reservation::Lost)
+    async fn release(&self, delay: Duration) -> laravel::Result<Reservation> {
+        Ok(settle(self.delivery.try_release(delay)))
     }
 }

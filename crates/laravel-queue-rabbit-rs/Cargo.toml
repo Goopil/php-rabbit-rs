@@ -9,6 +9,10 @@ description = "RabbitMQ queue driver for Laravel Rust, powered by Rabbit RS"
 # Workspace-internal crate until the first crates.io publish.
 publish = false
 
+[features]
+# Mirrors core's gate: exposes broker-fault injection for integration tests.
+test-support = []
+
 [dependencies]
 rabbit-rs-core = { path = "../rabbit-rs-core" }
 laravel-rust = "0.7"
@@ -22,6 +26,8 @@ serde_json = "1"
 
 [dev-dependencies]
 rabbit-rs-core = { path = "../rabbit-rs-core", features = ["test-support"] }
+# Enables this crate's own `test-support` feature for integration tests.
+laravel-queue-rabbit-rs = { path = ".", features = ["test-support"] }
 tokio = { version = "1", features = ["macros", "rt", "test-util"] }
 
 [lints]

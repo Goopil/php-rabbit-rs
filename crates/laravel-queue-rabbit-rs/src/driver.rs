@@ -68,6 +68,23 @@ impl RabbitRsDriver {
         let _ = self.pool.close().await;
     }
 
+    /// Test constructor: injects a broker connection loss into the pool.
+    ///
+    /// # Errors
+    ///
+    /// Fails when the broker is unknown to the pool.
+    #[cfg(feature = "test-support")]
+    #[doc(hidden)]
+    pub async fn simulate_connection_loss(
+        &self,
+        error: rabbit_rs_core::transport::TransportError,
+    ) -> Result<(), rabbit_rs_core::client::ClientError> {
+        let broker = &self.config.worker_profiles()[0].subscriptions[0].broker;
+        self.pool
+            .simulate_connection_loss_for_tests(broker, error)
+            .await
+    }
+
     /// Resolves the publish destination and broker for a queue.
     ///
     /// Queues beyond the configured default publish through the AMQP default
