@@ -92,10 +92,11 @@ git tag vX.Y.Z && git push origin vX.Y.Z
 1. `create-release` — gates: prerelease rejection, Cargo version ↔ tag,
    `EXTENSION_CONSTRAINT` ↔ Cargo version, Packagist secret presence,
    release notes extraction, then creates the **draft** release.
-2. `build-linux` — 45 matrix cells (PHP 8.2–8.6 × arch × libc × TS; the 8.6
+2. `build-linux` — 40 Linux matrix cells (PHP 8.2–8.6 × 2 arches × 2 libcs
+   × 2 thread-safety modes; the 8.6
    NTS cells pin the dedicated `php:8.6-nts*` images — see Phase 1),
    compiled inside digest-pinned `php:X` images, attested.
-3. `build-macos` — arm64 NTS cells.
+3. `build-macos` — 5 arm64 NTS cells (PHP 8.2–8.6).
 4. `publish-release` — uploads the assets (ZIP + SHA256 + SBOM per cell —
    135 files at the current shape) and flips the draft to published
    (`--latest`).
