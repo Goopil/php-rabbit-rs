@@ -18,7 +18,7 @@ on:
   workflow_dispatch:
     inputs:
       version:
-        description: "Release tag to package (e.g. v0.3.12)"
+        description: "Release tag to package (e.g. v0.3.12). Rebuilt with this revision's matrix: the PHP 8.6 cells fail loudly on a pre-8.6 release (no assets there); fail-fast: false keeps the other cells green."
         required: true
 
 concurrency:
@@ -81,14 +81,17 @@ jobs:
           echo "base=${image}" >> "$GITHUB_OUTPUT"
 
           # Floating tags for the current release line, immutable tags for
-          # reproducible builds. The musl cells publish the -alpine variants.
+          # reproducible builds. glibc cells publish the unsuffixed tags and
+          # musl cells the -alpine variants — one libc per unsuffixed tag, or
+          # whichever libc job pushes last would silently retag it.
           {
             echo "tags<<TAGS_EOF"
-            echo "${IMAGE}:latest-php${PHP}"
-            echo "${IMAGE}:${TAG}-php${PHP}"
             if [[ "${LIBC}" == "musl" ]]; then
               echo "${IMAGE}:latest-php${PHP}-alpine"
               echo "${IMAGE}:${TAG}-php${PHP}-alpine"
+            else
+              echo "${IMAGE}:latest-php${PHP}"
+              echo "${IMAGE}:${TAG}-php${PHP}"
             fi
             echo "TAGS_EOF"
           } >> "$GITHUB_OUTPUT"
