@@ -156,8 +156,7 @@ impl laravel::queue::Driver for RabbitRsDriver {
             .first()
             .map(|worker| worker.name.clone())
             .ok_or_else(|| DriverError::settings("queue", "no consumer profile configured"))?;
-        let handle = self.reserve.handle(&self.pool, &profile).await?;
-        let delivery = handle.next().await.map_err(DriverError::from)?;
+        let (delivery, handle) = self.reserve.next_delivery(&self.pool, &profile).await?;
         if std::str::from_utf8(&delivery.payload).is_err() {
             return Err(crate::reserve::poison_payload(&delivery).into());
         }

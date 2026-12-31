@@ -105,3 +105,45 @@ async fn reserve_errors_when_consumer_closed() {
         .expect_err("a closed pool must fail the reserve");
     assert_ne!(error.to_string(), "");
 }
+
+#[tokio::test(start_paused = true)]
+async fn reserve_reopens_after_a_recovery_generation_change() {
+    let (driver, transport) = driver().await;
+    transport.keep_delivery_stream_open();
+    transport.push_delivery(Ok(scripted_delivery(1, br#"{"n":1}"#, 1)));
+
+    let first = driver
+        .reserve(&["jobs".to_owned()])
+        .await
+        .expect("first reserve succeeds")
+        .expect("a job is available");
+    assert_eq!(first.payload(), r#"{"n":1}"#);
+    drop(first);
+
+    // The broker connection dies and recovery spawns a new generation; the
+    // cached consumer's set is closed by the coordinator. Give the recovery
+    // clock a few ticks, then let the bounded reserve do the waiting.
+    driver
+        .simulate_connection_loss(rabbit_rs_core::transport::TransportError::connection(
+            "socket reset",
+        ))
+        .await
+        .expect("loss reported");
+    for _ in 0..20 {
+        tokio::time::advance(Duration::from_millis(100)).await;
+        tokio::task::yield_now().await;
+    }
+
+    // A delivery arrives on the new generation; the second reserve must
+    // re-open the consumer instead of failing on the closed one.
+    transport.push_delivery(Ok(scripted_delivery(2, br#"{"n":2}"#, 1)));
+    let second = tokio::time::timeout(
+        Duration::from_secs(30),
+        driver.reserve(&["jobs".to_owned()]),
+    )
+    .await
+    .expect("reserve resolves after recovery")
+    .expect("second reserve succeeds")
+    .expect("a job is available");
+    assert_eq!(second.payload(), r#"{"n":2}"#);
+}
