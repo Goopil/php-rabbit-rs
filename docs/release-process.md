@@ -51,11 +51,13 @@ Then:
   and the hardcoded counts in `release.yml` `verify-release` change
   together — four files, one shape. Digest pins for new PHP versions come
   from `docker buildx imagetools inspect php:<tag>` (glibc → `php:X-cli`,
-  musl → `php:X-alpine`); the `*` case arm fails loudly on a new cell by
+  musl → `php:X-alpine`; 8.6+ → the dedicated `php:X-nts[-alpine]` tags —
+  for 8.6 the default `cli`/`fpm`/`apache` tags alias the ZTS build,
+  docker-library/php #1722); the `*` case arm fails loudly on a new cell by
   design. Verify a candidate base image is truly NTS before pinning:
-  `docker run --rm <pin> php -r 'echo PHP_ZTS ? "ZTS" : "NTS";'` — on
-  2026-12-20 every upstream `8.6` tag aliased a ZTS build mislabeled as
-  cli, deferring the 8.6 distribution to a dedicated release (refs #395).
+  `docker run --rm <pin> php -r 'echo PHP_ZTS ? "ZTS" : "NTS";'` — the
+  2026-12-20 "every upstream 8.6 tag is ZTS" finding deferred the 8.6
+  distribution until the dedicated `-nts` tags shipped (refs #395).
 - Replicate the three gates locally before tagging:
 
   ```bash
@@ -90,12 +92,12 @@ git tag vX.Y.Z && git push origin vX.Y.Z
 1. `create-release` — gates: prerelease rejection, Cargo version ↔ tag,
    `EXTENSION_CONSTRAINT` ↔ Cargo version, Packagist secret presence,
    release notes extraction, then creates the **draft** release.
-2. `build-linux` — 36 matrix cells (PHP 8.2–8.5 × arch × libc × TS; 8.6
-   distribution deferred — see Phase 1), compiled inside digest-pinned
-   `php:X` images, attested.
+2. `build-linux` — 45 matrix cells (PHP 8.2–8.6 × arch × libc × TS; the 8.6
+   NTS cells pin the dedicated `php:8.6-nts*` images — see Phase 1),
+   compiled inside digest-pinned `php:X` images, attested.
 3. `build-macos` — arm64 NTS cells.
 4. `publish-release` — uploads the assets (ZIP + SHA256 + SBOM per cell —
-   108 files at the current shape) and flips the draft to published
+   135 files at the current shape) and flips the draft to published
    (`--latest`).
 5. `verify-release` — asserts asset counts and naming against
    `pie-matrix.json` (`validate-distribution.sh`).
@@ -109,8 +111,9 @@ git tag vX.Y.Z && git push origin vX.Y.Z
    secrets).
 
 In parallel, `install-images.yml` (trigger: release published) builds and
-publishes the ghcr install images: `latest-phpA.B`, `-alpine` variants and
-version-pinned `vX.Y.Z-phpA.B[-alpine]` tags, multi-arch.
+publishes the ghcr install images: `latest-phpA.B` (glibc),
+`latest-phpA.B-alpine` (musl) and version-pinned `vX.Y.Z-phpA.B[-alpine]`
+tags, multi-arch — one libc per unsuffixed tag.
 
 Typical end-to-end duration: 40–60 minutes.
 
@@ -120,14 +123,15 @@ Typical end-to-end duration: 40–60 minutes.
   (`gh run watch <id> --exit-status`).
 - Spot-check: release page shows the full asset set; `php --ri rabbit_rs`
   on an install cell reports X.Y.Z; ghcr has the new tags.
-- Close or annotate tracking issues (#395 stays open: the 8.6
-  distribution follows in a dedicated release once upstream ships real NTS
-  images).
+- Close or annotate tracking issues (#395 closes with the dedicated 8.6
+  release — the 45-cell pipeline is already on main; the same prep commit
+  flips the README 8.6 claims).
 - The README/doc examples refreshed in Phase 1 go stale for the *next*
   release by design; refresh them in the next release's prep commit.
 - A digest pin proves immutability, not thread safety: run the Phase 1
-  `PHP_ZTS` check inside the pinned image before tagging (the 8.6 Docker
-  Hub images are ZTS mislabeled as cli).
+  `PHP_ZTS` check inside the pinned image before tagging (for 8.6, the
+  default `cli`/`fpm` tags resolve to the ZTS build — pin the
+  `8.6-nts*` tags and keep the check).
 
 ## RC path (prereleases)
 
