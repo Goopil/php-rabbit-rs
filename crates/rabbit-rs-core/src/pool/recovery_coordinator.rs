@@ -918,13 +918,20 @@ async fn establish_requested_profile(
         .delay_strategy(delay_strategy.clone());
 
         if let Some(publisher) = &pub_handle {
-            sub = sub.delayed_publisher(
-                publisher.clone(),
-                crate::publisher::Destination::new(
-                    sub_config.queue.clone(),
-                    sub_config.queue.clone(),
+            // The delayed release republishes through the route the queue's
+            // publishes use (exchange + `{queue}`-templated routing key),
+            // falling back to the AMQP default exchange for the empty-routes
+            // rule. Republishing to an exchange named like the queue made
+            // every release delay unroutable for default-exchange topologies,
+            // and the failed settlement acked-and-dropped the job.
+            let destination = match context.config.routes().get(&sub_config.queue) {
+                Some(route) => crate::publisher::Destination::new(
+                    route.exchange.clone(),
+                    route.routing_key.replace("{queue}", &sub_config.queue),
                 ),
-            );
+                None => crate::publisher::Destination::new(String::new(), sub_config.queue.clone()),
+            };
+            sub = sub.delayed_publisher(publisher.clone(), destination);
         }
 
         subscriptions.push(sub);
