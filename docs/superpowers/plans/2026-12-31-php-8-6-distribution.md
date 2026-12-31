@@ -44,13 +44,13 @@
 - Consumes: existing artifact-suffix template in `release/pie-matrix.json`.
 - Produces: `EXPECTED_MATRIX_ARCHIVE_COUNT=45`, 45-entry matrix, 135-asset expectation, `Linux glibc x86_64 PHP 8.6` + `Linux glibc x86_64 PHP 8.6 (zts)` verify cells referencing the pinned digests.
 
-- [ ] **Step 1: Write the failing test first** — in `test_validate_distribution.py`, add `"8.6"` to the product tuple (`("8.2", "8.3", "8.4", "8.5", "8.6")`) and to the darwin list (`("8.2", "8.3", "8.4", "8.5", "8.6")`)
-- [ ] **Step 2: Run it to verify it fails**
+- [x] **Step 1: Write the failing test first** — in `test_validate_distribution.py`, add `"8.6"` to the product tuple (`("8.2", "8.3", "8.4", "8.5", "8.6")`) and to the darwin list (`("8.2", "8.3", "8.4", "8.5", "8.6")`)
+- [x] **Step 2: Run it to verify it fails**
 
 Run: `python3 -m unittest scripts.tests.test_validate_distribution -v 2>&1 | head -20` (from repo root; also `python3 -m unittest discover -s scripts/tests -v` if module path fails)
 Expected: `test_current_metadata_covers_the_release_matrix` FAILS (matrix has 36 entries, expected 45)
 
-- [ ] **Step 3: Implement**
+- [x] **Step 3: Implement**
 
 1. `release.yml` build-linux: replace the deferral comment (lines ~98-99) with a short note that 8.6 NTS pins the dedicated `php:8.6-nts` tags (cli/fpm are ZTS aliases for 8.6 — see docker-library/php #1722) and extend `php: ["8.2", "8.3", "8.4", "8.5", "8.6"]`.
 2. Add the four case arms after each 8.5 sibling (keep the existing grouping order), using the four digests from Global Constraints.
@@ -61,12 +61,12 @@ Expected: `test_current_metadata_covers_the_release_matrix` FAILS (matrix has 36
 7. `validate-distribution.sh`: `EXPECTED_MATRIX_ARCHIVE_COUNT=45`, header/inventory comments 108 → 135, 36 → 45; grep the file for every remaining `108`/`36` and fix each.
 8. `grep -rn "8\.6 distribution deferred\|8\.5\]" .github/workflows/release.yml` must return nothing stale.
 
-- [ ] **Step 4: Run tests to verify they pass**
+- [x] **Step 4: Run tests to verify they pass**
 
 Run: `python3 -m unittest discover -s scripts/tests -v 2>&1 | tail -5`
 Expected: all tests PASS, including `test_current_metadata_covers_the_release_matrix`
 
-- [ ] **Step 5: Commit**
+- [x] **Step 5: Commit**
 
 ```bash
 git add .github/workflows/release.yml release/pie-matrix.json scripts/validate-distribution.sh scripts/tests/test_validate_distribution.py
@@ -82,13 +82,13 @@ git commit -m "ci(release): Build PHP 8.6 distribution cells (45-cell matrix)"
 - Consumes: digest pins from Global Constraints (NTS glibc + NTS musl only — the images COPY over NTS bases).
 - Produces: `latest-php8.6`, `latest-php8.6-alpine`, `{TAG}-php8.6[-alpine]` image tags.
 
-- [ ] **Step 1: Implement** — extend the matrix `php:` with `"8.6"`; add case arms `"8.6-glibc"` → `php@sha256:81ac9db1…` and `"8.6-musl"` → `php@sha256:1ab51fb2…` (matching the `${PHP}-${LIBC}` key style); update the header comment example if it names 8.5.
-- [ ] **Step 2: Verify** — `grep -n '"8.6-glibc"\|"8.6-musl"\|"8.6"' .github/workflows/install-images.yml` shows the matrix value and both arms; assert neither arm uses the `8.6-cli`-derived digest (`a0db6ef9…` is the ZTS index — its presence in install-images.yml is a bug).
+- [x] **Step 1: Implement** — extend the matrix `php:` with `"8.6"`; add case arms `"8.6-glibc"` → `php@sha256:81ac9db1…` and `"8.6-musl"` → `php@sha256:1ab51fb2…` (matching the `${PHP}-${LIBC}` key style); update the header comment example if it names 8.5.
+- [x] **Step 2: Verify** — `grep -n '"8.6-glibc"\|"8.6-musl"\|"8.6"' .github/workflows/install-images.yml` shows the matrix value and both arms; assert neither arm uses the `8.6-cli`-derived digest (`a0db6ef9…` is the ZTS index — its presence in install-images.yml is a bug).
 
 Run: `grep -n "a0db6ef9" .github/workflows/install-images.yml | wc -l`
 Expected: `0`
 
-- [ ] **Step 3: Commit**
+- [x] **Step 3: Commit**
 
 ```bash
 git add .github/workflows/install-images.yml
@@ -104,10 +104,10 @@ git commit -m "ci(install-images): Publish PHP 8.6 install image variants"
 **Interfaces:**
 - Produces: the formula generator includes `php8.6-arm64-darwin-bsdlibc` URLs at release time.
 
-- [ ] **Step 1: Locate the PHP version list** — `grep -n "8\.4\|8\.5\|PHP_VERSIONS\|for php" scripts/update-homebrew-formula.sh`
-- [ ] **Step 2: Add 8.6** following the existing pattern (same artifact suffix shape)
-- [ ] **Step 3: Verify** — `bash -n scripts/update-homebrew-formula.sh` (syntax); run the script with `--version 0.5.0` against a scratch checkout and confirm the generated formula contains a `php8.6` URL block (use the script's own dry-run/flags if any; otherwise generate to a temp dir and inspect)
-- [ ] **Step 4: Commit**
+- [x] **Step 1: Locate the PHP version list** — `grep -n "8\.4\|8\.5\|PHP_VERSIONS\|for php" scripts/update-homebrew-formula.sh`
+- [x] **Step 2: Add 8.6** following the existing pattern (same artifact suffix shape)
+- [x] **Step 3: Verify** — `bash -n scripts/update-homebrew-formula.sh` (syntax); run the script with `--version 0.5.0` against a scratch checkout and confirm the generated formula contains a `php8.6` URL block (use the script's own dry-run/flags if any; otherwise generate to a temp dir and inspect)
+- [x] **Step 4: Commit**
 
 ```bash
 git add scripts/update-homebrew-formula.sh .github/workflows/homebrew-formula-test.yml
@@ -122,9 +122,9 @@ git commit -m "build(homebrew): Include PHP 8.6 darwin artifacts in the formula"
 **Interfaces:**
 - Consumes: the 45-cell matrix and verify cells from Task 1 (numbers must match exactly).
 
-- [ ] **Step 1: Implement** — "36 pre-compiled release artifacts" → "45"; "32 Linux cells (PHP 8.2, 8.3, 8.4, and 8.5 × …)" → "40 Linux cells (PHP 8.2–8.6 × …)"; "4 macOS arm64 cells (8.2–8.5, NTS)" → "5 macOS arm64 cells (8.2–8.6, NTS)"; "108 assets: 36 ZIPs, 36 SHA256 files, and 36 SBOM files" → "135 assets: 45 ZIPs, 45 SHA256 files, and 45 SBOM files"; add functional-coverage rows for 8.6 mirroring the 8.5 row pattern: glibc x86_64 → "Release `verify-pie-install` cell and the per-commit integration job (Linux x86_64 runs PHP 8.6)"; arm64/musl → "Nightly functional matrix Docker cell and the release PIE install smoke"; darwin arm64 → "Build-only (shares the 8.4 macOS ARM64 functional cell)". Update the ZTS paragraph ("PHP 8.4 and 8.5" → add 8.6 where the ZTS verify cell now covers it).
-- [ ] **Step 2: Verify** — `grep -n "36\b\|108\b" docs/reference.md | head` shows no stale distribution counts in the PIE sections (other contexts may legitimately contain 36/108 — check each hit); run the docs-coherence checks if runnable locally (`grep -rn "docs" .github/workflows/ci.yml | head` to find the job's command).
-- [ ] **Step 3: Commit**
+- [x] **Step 1: Implement** — "36 pre-compiled release artifacts" → "45"; "32 Linux cells (PHP 8.2, 8.3, 8.4, and 8.5 × …)" → "40 Linux cells (PHP 8.2–8.6 × …)"; "4 macOS arm64 cells (8.2–8.5, NTS)" → "5 macOS arm64 cells (8.2–8.6, NTS)"; "108 assets: 36 ZIPs, 36 SHA256 files, and 36 SBOM files" → "135 assets: 45 ZIPs, 45 SHA256 files, and 45 SBOM files"; add functional-coverage rows for 8.6 mirroring the 8.5 row pattern: glibc x86_64 → "Release `verify-pie-install` cell and the per-commit integration job (Linux x86_64 runs PHP 8.6)"; arm64/musl → "Nightly functional matrix Docker cell and the release PIE install smoke"; darwin arm64 → "Build-only (shares the 8.4 macOS ARM64 functional cell)". Update the ZTS paragraph ("PHP 8.4 and 8.5" → add 8.6 where the ZTS verify cell now covers it).
+- [x] **Step 2: Verify** — `grep -n "36\b\|108\b" docs/reference.md | head` shows no stale distribution counts in the PIE sections (other contexts may legitimately contain 36/108 — check each hit); run the docs-coherence checks if runnable locally (`grep -rn "docs" .github/workflows/ci.yml | head` to find the job's command).
+- [x] **Step 3: Commit**
 
 ```bash
 git add docs/reference.md
@@ -133,6 +133,6 @@ git commit -m "docs(reference): Update the distribution matrix for PHP 8.6 (45 c
 
 ### Task 5: Full quality gate + PR
 
-- [ ] **Step 1: Run the gate** — `rtk ./scripts/check.sh` (fmt + clippy + nextest + composer validate; nothing Rust-side changed, it must stay green)
-- [ ] **Step 2: Push + open PR** to `main`, referencing #395 (Refs, not Fixes — the issue closes at the dedicated release). PR body: What & why (unblock per the #395 refresh), Tests (unittest output, grep verifications, gate), Checklist.
+- [x] **Step 1: Run the gate** — `rtk ./scripts/check.sh` (fmt + clippy + nextest + composer validate; nothing Rust-side changed, it must stay green)
+- [x] **Step 2: Push + open PR** to `main`, referencing #395 (Refs, not Fixes — the issue closes at the dedicated release). PR body: What & why (unblock per the #395 refresh), Tests (unittest output, grep verifications, gate), Checklist.
 - [ ] **Step 3: Watch CI** — the release workflow itself only runs on tags; the PR validates the YAML via the standard CI and the unit tests.
