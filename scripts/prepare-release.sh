@@ -53,21 +53,25 @@ cmd_infer() {
 }
 
 emit_bullets() {
-    # $1 = section name (Added|Fixed|Changed), $2 = "heading" to print the
-    # heading too (missing section), empty to print bullets only.
+    # Sets the global EMITTED: bullets for a section (with heading when
+    # $2 = "heading"), each block ending in one blank line. Empty when the
+    # section has no pending bullets. A global variable, not stdout, so no
+    # command substitution strips the trailing newlines.
     local section="$1" with_heading="$2"
     local bullets_var="_bullets_${section}"
-    local count
+    local count item out=""
     eval "count=\${#${bullets_var}[@]}"
+    EMITTED=""
     ((count > 0)) || return 0
     if [[ -n "${with_heading}" ]]; then
-        printf '### %s\n\n' "${section}"
+        out+="### ${section}"$'\n\n'
     fi
-    local item
     eval "set -- \"\${${bullets_var}[@]}\""
     for item in "$@"; do
-        printf -- '- %s\n' "${item}"
+        out+="- ${item}"$'\n'
     done
+    out+=$'\n'
+    EMITTED="${out}"
 }
 
 cmd_changelog() {
@@ -109,9 +113,10 @@ cmd_changelog() {
     while IFS= read -r line; do
         if [[ "${line}" == '###'* || "${line}" == '##'* ]]; then
             case "${cur}" in
-                Added) merged+="$(emit_bullets Added "")" ;;
-                Fixed) merged+="$(emit_bullets Fixed "")" ;;
-                Changed) merged+="$(emit_bullets Changed "")" ;;
+                Added|Fixed|Changed)
+                    emit_bullets "${cur}" ""
+                    merged+="${EMITTED}"
+                    ;;
             esac
             case "${line}" in
                 '### Added') seen_added=1 ;;
@@ -128,15 +133,29 @@ cmd_changelog() {
         merged+="${line}"$'\n'
     done <<<"${body}"
     case "${cur}" in
-        Added) merged+="$(emit_bullets Added "")" ;;
-        Fixed) merged+="$(emit_bullets Fixed "")" ;;
-        Changed) merged+="$(emit_bullets Changed "")" ;;
+        Added|Fixed|Changed)
+            emit_bullets "${cur}" ""
+            merged+="${EMITTED}"
+            ;;
     esac
-    ((seen_added)) || merged+="$(emit_bullets Added heading)"
-    ((seen_fixed)) || merged+="$(emit_bullets Fixed heading)"
-    ((seen_changed)) || merged+="$(emit_bullets Changed heading)"
+    if ((!seen_added)); then
+        [[ "${merged}" == *$'\n\n' ]] || merged+=$'\n'
+        emit_bullets Added heading
+        merged+="${EMITTED}"
+    fi
+    if ((!seen_fixed)); then
+        [[ "${merged}" == *$'\n\n' ]] || merged+=$'\n'
+        emit_bullets Fixed heading
+        merged+="${EMITTED}"
+    fi
+    if ((!seen_changed)); then
+        [[ "${merged}" == *$'\n\n' ]] || merged+=$'\n'
+        emit_bullets Changed heading
+        merged+="${EMITTED}"
+    fi
     if ((!seen_kl)); then
-        merged+=$'\n### Known limitations\n\n- TODO: fill before merge.\n'
+        [[ "${merged}" == *$'\n\n' ]] || merged+=$'\n'
+        merged+="### Known limitations"$'\n\n'"- TODO: fill before merge."$'\n\n'
     fi
 
     local out="" skipped=0
@@ -325,7 +344,8 @@ cmd_prepare() {
             cmd_bump "${current}" "${version}"
             cargo update -w
             cmd_gates "${version}"
-            echo "changes left uncommitted for review; run: rtk ./scripts/check.sh"
+            rtk ./scripts/check.sh
+            echo "quality gate passed; changes left uncommitted for review"
             ;;
         --ci)
             cmd_changelog "${version}" "${date}" "${subjects}"

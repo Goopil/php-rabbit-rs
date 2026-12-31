@@ -34,5 +34,5 @@ wait_for_run() {
 }
 
 wait_for_run "release.yml" "${TAG}"
-wait_for_run "install-images.yml" "main"
+wait_for_run "install-images.yml" "${TAG}"
 ok "release ${TAG} pipeline is green (distribution + install images)"

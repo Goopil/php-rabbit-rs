@@ -1,6 +1,7 @@
 """Tests for scripts/prepare-release.sh subcommands."""
 
 from pathlib import Path
+import os
 import shutil
 import subprocess
 import tempfile
@@ -100,6 +101,17 @@ class ChangelogTest(unittest.TestCase):
         result = self.run_changelog(FIXTURE_CHANGELOG, "0.5.0", "fix: only a fix (#999)\n")
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertNotIn("### Added", self.section("0.5.0"))
+
+    def test_appended_bullets_keep_section_headings_on_their_own_line(self):
+        result = self.run_changelog(
+            FIXTURE_CHANGELOG, "0.5.0",
+            "feat: New pool API (#450)\nfix(core): Buffer outcomes (#999)\n",
+        )
+        self.assertEqual(result.returncode, 0, result.stderr)
+        out = self.section("0.5.0")
+        self.assertNotIn(")###", out)
+        self.assertRegex(out, r"(?m)^- Buffer outcomes \(#999\)$")
+        self.assertRegex(out, r"(?m)^### Added$")
 
 
 FIXTURE_CONSTRAINT = "^0.4.0"
@@ -213,14 +225,14 @@ class PrepareModeTest(PrepareFixtureMixin):
         self.addCleanup(tmp.cleanup)
         repo = Path(tmp.name)
         root = self.make_fixture()
-        for rel in ("Cargo.toml", "packages", "docs", "README.md"):
-            (root / rel)
         shutil.copytree(root, repo, dirs_exist_ok=True)
         (repo / "CHANGELOG.md").write_text(FIXTURE_CHANGELOG)
         def git(*args):
             subprocess.run(["git", "-c", "commit.gpgsign=false", *args], cwd=repo, check=True,
                            capture_output=True, text=True)
         git("init", "-q", "-b", "main")
+        git("config", "user.name", "test")
+        git("config", "user.email", "test@example.com")
         git("add", "-A")
         git("commit", "-qm", "base")
         git("tag", "v0.4.0")
@@ -257,8 +269,63 @@ class PrepareModeTest(PrepareFixtureMixin):
         self.assertNotEqual(result.returncode, 0)
         self.assertIn("--version", result.stdout + result.stderr)
 
+    def make_stub_bin(self):
+        """rtk/cargo shims so --no-pr runs hermetically; calls land in $STUB_LOG."""
+        bin_dir = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, bin_dir, ignore_errors=True)
+        (bin_dir / "rtk").write_text(
+            '#!/bin/sh\nprintf \'rtk %s\\n\' "$*" >> "$STUB_LOG"\nexit ${RTK_EXIT:-0}\n')
+        (bin_dir / "cargo").write_text(
+            '#!/bin/sh\nprintf \'cargo %s\\n\' "$*" >> "$STUB_LOG"\nexit 0\n')
+        for name in ("rtk", "cargo"):
+            (bin_dir / name).chmod(0o755)
+        return bin_dir
+
+    def run_prepare_env(self, repo, env_extra, *args):
+        env = dict(os.environ)
+        env.update(env_extra)
+        return subprocess.run(
+            ["bash", str(SCRIPT), *args],
+            text=True, capture_output=True, check=False, cwd=repo, env=env,
+        )
+
+    def make_stub_log(self):
+        log = Path(tempfile.mkdtemp()) / "stub.log"
+        self.addCleanup(shutil.rmtree, log.parent, ignore_errors=True)
+        return log
+
+    def test_no_pr_runs_edits_gates_and_quality_gate(self):
+        repo = self.make_git_repo()
+        log = self.make_stub_log()
+        bin_dir = self.make_stub_bin()
+        result = self.run_prepare_env(
+            repo,
+            {"PATH": f"{bin_dir}:{os.environ['PATH']}", "STUB_LOG": str(log)},
+            "--no-pr",
+        )
+        self.assertEqual(result.returncode, 0, result.stderr)
+        stub_calls = log.read_text()
+        self.assertIn("rtk ./scripts/check.sh", stub_calls)
+        self.assertIn("cargo update -w", stub_calls)
+        self.assertIn('version = "0.5.0"', (repo / "Cargo.toml").read_text())
+        self.assertFalse(self.is_clean(repo))  # edits left uncommitted for review
+
+    def test_no_pr_fails_when_quality_gate_fails(self):
+        repo = self.make_git_repo()
+        log = self.make_stub_log()
+        bin_dir = self.make_stub_bin()
+        result = self.run_prepare_env(
+            repo,
+            {"PATH": f"{bin_dir}:{os.environ['PATH']}", "STUB_LOG": str(log),
+             "RTK_EXIT": "1"},
+            "--no-pr",
+        )
+        self.assertNotEqual(result.returncode, 0)
+
 
 class ReleasePrWorkflowTest(unittest.TestCase):
+    CHECKOUT_PIN = "actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1"
+
     def test_dispatch_workflow_runs_prepare_and_opens_pr(self):
         workflow = (ROOT / ".github/workflows/release-pr.yml").read_text()
         self.assertIn("workflow_dispatch", workflow)
@@ -271,8 +338,14 @@ class ReleasePrWorkflowTest(unittest.TestCase):
         self.assertIn("release-pr", workflow)
         self.assertIn("concurrency", workflow)
 
+    def test_checkout_is_sha_pinned_like_the_other_workflows(self):
+        workflow = (ROOT / ".github/workflows/release-pr.yml").read_text()
+        self.assertIn("uses: " + self.CHECKOUT_PIN, workflow)
+
 
 class ReleaseTagWorkflowTest(unittest.TestCase):
+    CHECKOUT_PIN = "actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1"
+
     def test_tag_workflow_detects_release_merge_and_verifies_safety(self):
         workflow = (ROOT / ".github/workflows/release-tag.yml").read_text()
         self.assertIn("push:", workflow)
@@ -283,8 +356,26 @@ class ReleaseTagWorkflowTest(unittest.TestCase):
         self.assertIn("grep '^version'", workflow)          # Review Focus #5
         self.assertIn("scripts/prepare-release.sh _notes_complete", workflow)
         self.assertIn("git tag", workflow)
-        self.assertIn("git push origin", workflow)
         self.assertIn("fetch-depth: 0", workflow)
+
+    def test_tag_is_pushed_with_the_pat_so_release_yml_fires(self):
+        workflow = (ROOT / ".github/workflows/release-tag.yml").read_text()
+        # GITHUB_TOKEN pushes do not trigger other workflows (recursion guard):
+        # the tag push must use MIRROR_TOKEN or release.yml never starts.
+        self.assertIn("MIRROR_TOKEN", workflow)
+        self.assertIn("x-access-token:${MIRROR_TOKEN}@", workflow)
+        self.assertNotIn('git push origin "v${VERSION}"', workflow)
+
+    def test_checkout_is_sha_pinned_like_the_other_workflows(self):
+        workflow = (ROOT / ".github/workflows/release-tag.yml").read_text()
+        self.assertIn("uses: " + self.CHECKOUT_PIN, workflow)
+
+
+class WatchReleaseScriptTest(unittest.TestCase):
+    def test_install_images_run_is_watched_by_tag_not_main(self):
+        script = (ROOT / "scripts/watch-release.sh").read_text()
+        self.assertIn('wait_for_run "install-images.yml" "${TAG}"', script)
+        self.assertNotIn('"install-images.yml" "main"', script)
 
 
 if __name__ == "__main__":

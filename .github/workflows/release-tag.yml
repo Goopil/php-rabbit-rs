@@ -18,13 +18,14 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - name: Checkout (full history, tags needed by the safety checks)
-        uses: actions/checkout@v4
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
           fetch-depth: 0
 
       - name: Tag the release if this push is a release merge
         env:
           HEAD_MESSAGE: ${{ github.event.head_commit.message }}
+          MIRROR_TOKEN: ${{ secrets.MIRROR_TOKEN }}
         run: |
           readonly RELEASE_RE='^chore\(release\): Prepare ([0-9]+\.[0-9]+\.[0-9]+) distribution( #[0-9]+)?$'
           FIRST_LINE=$(head -n1 <<<"${HEAD_MESSAGE}")
@@ -62,8 +63,12 @@ jobs:
             exit 1
           fi
 
+          if [[ -z "${MIRROR_TOKEN}" ]]; then
+            echo "::error::MIRROR_TOKEN is not configured: a tag pushed with GITHUB_TOKEN does not trigger other workflows (recursion guard), so release.yml would never start. Push the tag manually: git tag v${VERSION} && git push origin v${VERSION}."
+            exit 1
+          fi
           bash scripts/prepare-release.sh _notes_complete "${VERSION}"
 
           git tag "v${VERSION}"
-          git push origin "v${VERSION}"
+          git push "https://x-access-token:${MIRROR_TOKEN}@github.com/${GITHUB_REPOSITORY}.git" "v${VERSION}"
           echo "OK: tagged v${VERSION} — release.yml takes over."
