@@ -963,7 +963,9 @@ dead-letter transfers. Do not purge or delete buckets to recover an incident.
 On a permanent delayed-release failure, or after five unsuccessful transient
 publication attempts, the affected subscription is paused in its worker and
 the original remains unacknowledged. A full source lookahead can also pause
-that subscription with `SourceCapacity`. A source stream failure or broker
+that subscription with `SourceCapacity`. The source also pauses with this
+reason when retained header metadata exceeds its budget or header nesting
+exceeds 32 levels. A source stream failure or broker
 cancellation pauses its subscription with `SourceUnavailable`; recovery from
 that incident requires a controlled worker replacement, even when the broker
 connection remains open. For this incident the delivery tag is `0` because no

@@ -44,6 +44,27 @@ fn reliable_mode_requires_bounded_explicit_configuration() {
 }
 
 #[test]
+fn reliable_auto_profile_enforces_expanded_binding_limits() {
+    let mut input = config(reliable());
+    input.routes.insert(
+        "events".to_owned(),
+        rabbit_rs_core::config::RouteConfig {
+            broker: "default".to_owned(),
+            exchange: "events".to_owned(),
+            routing_key: "events.{queue}".to_owned(),
+        },
+    );
+    let validated = input.validate().unwrap();
+    let worker = validated.synthesize_auto_profile("__auto__.jobs").unwrap();
+    assert!(!worker.subscriptions[0].early_ack);
+    assert!(!worker.subscriptions[0].no_ack);
+    let error = validated
+        .synthesize_auto_profile(&format!("__auto__.{}", "q".repeat(250)))
+        .unwrap_err();
+    assert!(error.path().starts_with("routes."));
+}
+
+#[test]
 fn direct_reliable_bucket_compilation_rejects_missing_settings() {
     let delay = DelayConfig {
         mode: DelayMode::TtlReliable,
