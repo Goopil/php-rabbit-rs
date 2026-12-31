@@ -23,7 +23,21 @@ gate is dead: delete the tag, fix, re-tag.
 
 ## Phase 1 — Prepare the distribution
 
-Do this on main (direct commit or PR; convention:
+**Automated path (default):** dispatch the **Release PR** workflow
+(`.github/workflows/release-pr.yml`). It runs
+`scripts/prepare-release.sh --ci`, which infers the version from
+conventional commits since the last tag (`feat` → minor, `fix` → patch,
+breaking → minor while 0.x), bumps the six spots below, updates
+`Cargo.lock`, generates the CHANGELOG section (folding `## [Unreleased]`
+and appending commit-derived bullets, deduplicated by PR number),
+refreshes the README docker tag, replicates the three gates and opens the
+PR. You edit the release notes in the PR — fill `### Known limitations`,
+the placeholder gates the tag — then squash-merge. The manual
+`--version X.Y.Z` override covers dedicated releases (e.g. the PHP 8.6
+distribution, refs #395). Locally, `scripts/prepare-release.sh --dry-run`
+previews the plan and `--no-pr` leaves the edits uncommitted.
+
+Do this on main (automated PR or direct commit; convention:
 `chore(release): Prepare X.Y.Z distribution`). Bump the version atomically
 in all six places — the pipeline rejects the tag on any mismatch:
 
@@ -38,11 +52,15 @@ in all six places — the pipeline rejects the tag on any mismatch:
 
 Then:
 
-- **CHANGELOG**: add `## [X.Y.Z] - YYYY-MM-DD` at the top of the version
+- **CHANGELOG**: `scripts/prepare-release.sh` generates the section from
+  the `## [Unreleased]` fold plus commit-derived bullets and appends the
+  compare-link. In the automated path you polish it in the PR; in the
+  manual path, add `## [X.Y.Z] - YYYY-MM-DD` at the top of the version
   sections. This section IS the release notes — `scripts/release-notes.sh`
   extracts it verbatim and `create-release` fails on a missing or empty
   entry. Use `### Added / Fixed / Changed` and a `### Known limitations`
-  subsection (house style since 0.3.15).
+  subsection (house style since 0.3.15); the tag workflow refuses to tag
+  while the Known-limitations placeholder is still in place.
 - **README**: refresh the version-pinned Docker tag example
   (`vX.Y.Z-phpA.B-alpine`) in the install-images paragraph.
 - If the asset matrix shape changed (new PHP version, new platform):
@@ -58,7 +76,8 @@ Then:
   `docker run --rm <pin> php -r 'echo PHP_ZTS ? "ZTS" : "NTS";'` — the
   2026-12-20 "every upstream 8.6 tag is ZTS" finding deferred the 8.6
   distribution until the dedicated `-nts` tags shipped (refs #395).
-- Replicate the three gates locally before tagging:
+- Replicate the three gates locally before tagging (the script's `_gates`
+  subcommand runs them; the manual snippets below are the same checks):
 
   ```bash
   CARGO_VERSION=$(grep '^version' Cargo.toml | head -1 | cut -d'"' -f2)
@@ -71,6 +90,14 @@ Then:
   (`packages/laravel-queue` Unit suite runs without the extension).
 
 ## Phase 2 — Tag
+
+**Automated path (default):** merging the release PR tags `main`
+automatically — `release-tag.yml` detects the
+`chore(release): Prepare X.Y.Z distribution` commit (squash suffix
+` (#NNN)` included), verifies Cargo.toml parity, tag absence, version
+ordering and note completeness, then pushes the tag.
+
+**Manual fallback** (when the workflow is red or you need full control):
 
 ```bash
 git tag vX.Y.Z && git push origin vX.Y.Z
@@ -120,8 +147,9 @@ Typical end-to-end duration: 40–60 minutes.
 
 ## Phase 4 — Human closeout
 
-- Watch `release.yml` and `install-images.yml` green
-  (`gh run watch <id> --exit-status`).
+- Watch `release.yml` and `install-images.yml` green with
+  `scripts/watch-release.sh X.Y.Z` (or
+  `gh run watch <id> --exit-status` manually).
 - Spot-check: release page shows the full asset set; `php --ri rabbit_rs`
   on an install cell reports X.Y.Z; ghcr has the new tags.
 - Close or annotate tracking issues (#395 closes with the dedicated 8.6
