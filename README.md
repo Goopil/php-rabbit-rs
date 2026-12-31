@@ -137,13 +137,18 @@ $pool->publish([
 $pool->flush();
 
 $consumer = $pool->consumer('default');
-$delivery = $consumer->next(5000);
-if ($delivery === null) {
-    fwrite(STDERR, "FAIL: no delivery within 5 s\n");
-    exit(1);
+while (true) {
+    $delivery = $consumer->next(5000);
+    if ($delivery === null) {
+        fwrite(STDERR, "FAIL: our message was not delivered within 5 s\n");
+        exit(1);
+    }
+    $payload = json_decode($delivery->payload(), true);
+    $delivery->ack();
+    if (($payload['smoke'] ?? null) === $id) {
+        break; // settled our own publication — not a leftover from an earlier run
+    }
 }
-$payload = json_decode($delivery->payload(), true);
-$delivery->ack();
 
 $consumer->close();
 $pool->close();
@@ -155,7 +160,7 @@ RABBIT_RS_HOSTS=127.0.0.1:5672 php rabbit-rs-smoke.php
 # OK: published, confirmed, consumed and acked (d66be13991e0e9b8393bf0e317c78141)
 ```
 
-**3. Laravel end to end** (driver installed): dispatch a job, drain it once, and look for `DONE` — that is the acknowledgement:
+**3. Laravel end to end** (driver installed): dispatch a job, drain it once, and look for `DONE` — the job ran and its ack was submitted. Settlement is asynchronous (`ack()` is fire-and-forget): at-least-once means a worker crash right after `DONE` can still cause a redelivery.
 
 ```bash
 php artisan tinker --execute="App\Jobs\ProcessOrder::dispatch(42)->onConnection('rabbit-rs');"
@@ -201,9 +206,9 @@ Three tiers, from strongest to weakest guarantee — don't infer one from anothe
 
 | Tier | PHP | Laravel | Platforms | Broker |
 |------|-----|---------|-----------|--------|
-| **Tested in CI** — full functional proof (broker publish/consume/ack, recovery scenarios) on every commit | 8.4, 8.5, 8.6 | 12, 13 | Linux x86_64/arm64 glibc; Linux musl (nightly Docker cells); macOS ARM64 (nightly) — NTS | RabbitMQ 4.2.9 |
+| **Tested in CI** — broker-level functional proof (scope varies by platform) | 8.4, 8.5, 8.6 | 12, 13 | Every commit: framework tests across the matrix; broker integration + recovery chaos on Linux x86_64 (PHP 8.6). Nightly: Docker smoke on glibc/musl, x86_64/arm64 (PHP 8.4). Manual dispatch only: macOS ARM64 smoke — non-blocking, no recovery | RabbitMQ 4.2.9 |
 | **Supported** — pre-compiled binaries shipped per release, load-smoked and attested; the runtime path is shared with a CI-proven sibling | 8.2–8.5 (NTS + ZTS on Linux, NTS on macOS) | 12, 13 | Linux x86_64/arm64 × glibc/musl; macOS ARM64 | RabbitMQ 4.2.9+ |
-| **Should work** — no binaries, untested by us | 8.2+ (source build) | 12, 13 (enforced by Composer) | anything the source builds on | any AMQP 0-9-1 broker |
+| **Should work** — no binaries, untested by us | 8.2+ (source build) | 12, 13 (enforced by Composer) | anything the source builds on | any AMQP 0-9-1 broker implementing the RabbitMQ extensions your config needs — the default safe mode requires publisher confirms |
 
 PHP 8.6 is CI-tested but its release artifacts ship once upstream publishes NTS 8.6 base images. What each shipped cell is proven for at the broker level (functional vs build-only) is detailed in the [distribution model](docs/reference.md#distribution-model).
 
