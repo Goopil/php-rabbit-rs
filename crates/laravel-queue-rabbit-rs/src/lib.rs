@@ -8,10 +8,12 @@
 pub mod driver;
 pub mod error;
 pub mod job;
+pub mod provider;
 pub mod reserve;
 pub mod settings;
 
 pub use driver::RabbitRsDriver;
 pub use error::DriverError;
 pub use job::RabbitRsJob;
+pub use provider::RabbitMqQueueServiceProvider;
 pub use settings::{RabbitMqSettings, TlsSettings};
