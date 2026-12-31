@@ -8,7 +8,7 @@
 [![Quality Gate](https://sonarcloud.io/api/project_badges/measure?project=Goopil_php-rabbit-rs&metric=alert_status)](https://sonarcloud.io/dashboard?id=Goopil_php-rabbit-rs)
 [![CodSpeed](https://img.shields.io/endpoint?url=https://codspeed.io/badge.json)](https://app.codspeed.io/Goopil/php-rabbit-rs?utm_source=badge)
 [![Packagist](https://img.shields.io/packagist/v/goopil/rabbit-rs-laravel)](https://packagist.org/packages/goopil/rabbit-rs-laravel)
-[![PHP](https://img.shields.io/badge/PHP-8.2%20%7C%208.3%20%7C%208.4%20%7C%208.5%20NTS%20%2B%20ZTS-informational)](https://www.php.net/supported-versions.php)
+[![PHP](https://img.shields.io/badge/PHP-8.2%20%7C%208.3%20%7C%208.4%20%7C%208.5%20%7C%208.6%20NTS%20%2B%20ZTS-informational)](https://www.php.net/supported-versions.php)
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](https://opensource.org/licenses/MIT)
 
 Rabbit RS is a RabbitMQ client for PHP backed by a native Rust extension, with an optional Laravel queue driver. Use the extension directly in any PHP application, or keep Laravel's standard queue API while Rabbit RS handles connections, publisher confirms, recovery, and long-running consumption.
@@ -86,7 +86,7 @@ Run this once after installing — it proves the extension, the broker, and the 
 php --ri rabbit_rs
 # rabbit_rs
 #
-# Version => 0.4.0
+# Version => 0.5.0
 ```
 
 **2. Publish one confirmed message, consume it, ack it** — save as `rabbit-rs-smoke.php`:
@@ -192,7 +192,7 @@ Anything else — wrong credentials surface as `ACCESS-REFUSED`, an unreachable 
 
 | Dimension | Support |
 |-----------|---------|
-| PHP | 8.2, 8.3, 8.4, and 8.5 — NTS and ZTS on Linux; NTS only on macOS (ZTS deferred) |
+| PHP | 8.2–8.6 — NTS and ZTS on Linux; NTS only on macOS (ZTS deferred) |
 | Laravel | 12 and 13 (for the Laravel queue driver) |
 | SAPIs | CLI, PHP-FPM, and Octane (FrankenPHP, RoadRunner, Open Swoole, Swoole) |
 | RabbitMQ | 4.2.9 or newer (the CI lab runs 4.2.9) |
@@ -209,10 +209,10 @@ Three tiers, from strongest to weakest guarantee — don't infer one from anothe
 | Tier | PHP | Laravel | Platforms | Broker |
 |------|-----|---------|-----------|--------|
 | **Tested in CI** — broker-level functional proof (scope varies by platform) | 8.4, 8.5, 8.6 | 12, 13 | Every commit: framework tests across the matrix; broker integration + recovery chaos on Linux x86_64 (PHP 8.6). Nightly: Docker smoke on glibc/musl, x86_64/arm64 (PHP 8.4). Manual dispatch only: macOS ARM64 smoke — non-blocking, no recovery | RabbitMQ 4.2.9 |
-| **Supported** — pre-compiled binaries shipped per release, load-smoked and attested; the runtime path is shared with a CI-proven sibling | 8.2–8.5 (NTS + ZTS on Linux, NTS on macOS) | 12, 13 | Linux x86_64/arm64 × glibc/musl; macOS ARM64 | RabbitMQ 4.2.9+ |
+| **Supported** — pre-compiled binaries shipped per release, load-smoked and attested; the runtime path is shared with a CI-proven sibling | 8.2–8.6 (NTS + ZTS on Linux, NTS on macOS) | 12, 13 | Linux x86_64/arm64 × glibc/musl; macOS ARM64 | RabbitMQ 4.2.9+ |
 | **Should work** — no binaries, untested by us | 8.2+ (source build) | 12, 13 (enforced by Composer) | anything the source builds on | any AMQP 0-9-1 broker implementing the RabbitMQ extensions your config needs — the default safe mode requires publisher confirms |
 
-PHP 8.6 is CI-tested but its release artifacts ship once upstream publishes NTS 8.6 base images. What each shipped cell is proven for at the broker level (functional vs build-only) is detailed in the [distribution model](docs/reference.md#distribution-model).
+PHP 8.6 ships pre-compiled release artifacts as of 0.5.0; its NTS cells pin the dedicated `php:8.6-nts*` base images (the default 8.6 `cli`/`fpm` tags alias the ZTS build). What each shipped cell is proven for at the broker level (functional vs build-only) is detailed in the [distribution model](docs/reference.md#distribution-model).
 
 ## Distribution channels
 
@@ -231,10 +231,10 @@ PIE selects the correct pre-compiled binary for your PHP version, architecture, 
 Docker (Linux) — copy the pre-compiled extension into your PHP image, no build tools, no PIE step:
 
 ```dockerfile
-COPY --from=ghcr.io/goopil/php-rabbit-rs:latest-php8.5 /usr/local/ /usr/local/
+COPY --from=ghcr.io/goopil/php-rabbit-rs:latest-php8.6 /usr/local/ /usr/local/
 ```
 
-Tags: `latest-php8.2` through `latest-php8.5`, `-alpine` variants (`libgcc` bundled), and version-pinned tags (`v0.4.0-php8.5-alpine`), published on each release by [install-images.yml](.github/workflows/install-images.yml). The images carry the NTS binary only: they COPY over `php:N-cli` bases, which are NTS. For ZTS (e.g. the official FrankenPHP images), install via PIE or download the Linux ZTS release assets directly (see [Octane notes](packages/laravel-queue/docs/octane.md)).
+Tags: `latest-php8.2` through `latest-php8.6`, `-alpine` variants (`libgcc` bundled), and version-pinned tags (`v0.5.0-php8.6-alpine`), published on each release by [install-images.yml](.github/workflows/install-images.yml). The images carry the NTS binary only: they COPY over NTS bases — `php:N-cli` for 8.2–8.5, the dedicated `php:N-nts` tags for 8.6 (whose default `cli`/`fpm` tags alias the ZTS build). For ZTS (e.g. the official FrankenPHP images), install via PIE or download the Linux ZTS release assets directly (see [Octane notes](packages/laravel-queue/docs/octane.md)).
 
 PECL, Debian/RPM/APK packages, Composer binary plugins, and full PHP images bundling the extension are explicitly out of scope for V1 — see [Installation](docs/reference.md#installation).
 
