@@ -678,16 +678,7 @@ impl Config {
             .sort_unstable_by(|left, right| left.name.cmp(&right.name));
 
         Self::validate_routes(&self.routes, self.topology_mode, &broker_names)?;
-        for worker in &self.workers {
-            for subscription in &worker.subscriptions {
-                Self::validate_route_binding(
-                    &self.routes,
-                    self.topology_mode,
-                    &subscription.queue,
-                    &subscription.broker,
-                )?;
-            }
-        }
+        Self::validate_route_bindings(&self.routes, self.topology_mode, &self.workers)?;
 
         Self::validate_dead_letter(self.dead_letter.as_ref(), self.topology_mode)?;
 
@@ -830,18 +821,8 @@ impl Config {
             if route.exchange.is_empty() || route.broker != broker {
                 continue;
             }
-            // Length of the expanded key without materializing it: every
-            // `{queue}` occurrence contributes the queue name instead of the
-            // template, and the template bytes it replaces cannot exceed the
-            // template length, so the subtraction cannot underflow.
-            let template_len = "{queue}".len();
             let occurrences = route.routing_key.matches("{queue}").count();
-            let expanded_len =
-                route.routing_key.len() - template_len * occurrences + queue.len() * occurrences;
-            if expanded_len > u8::MAX as usize
-                || route.routing_key.as_bytes().contains(&0)
-                || queue.as_bytes().contains(&0)
-            {
+            if Self::expanded_key_overflows(&route.routing_key, occurrences, queue) {
                 return Err(ConfigError::new(
                     format!("routes.{name}.routing_key"),
                     "the expanded binding key must contain at most 255 UTF-8 bytes and no NUL: \
@@ -851,6 +832,59 @@ impl Config {
             }
         }
         Ok(())
+    }
+
+    /// Config-wide variant of [`Self::validate_route_binding`]: routes are
+    /// the outer loop so the `{queue}` occurrence count — whose substring
+    /// search dominates the check — is computed once per route instead of
+    /// once per route and subscription pair.
+    fn validate_route_bindings(
+        routes: &BTreeMap<String, RouteConfig>,
+        topology_mode: TopologyMode,
+        workers: &[WorkerProfile],
+    ) -> Result<(), ConfigError> {
+        if topology_mode != TopologyMode::Declare {
+            return Ok(());
+        }
+        for (name, route) in routes {
+            if route.exchange.is_empty() {
+                continue;
+            }
+            let occurrences = route.routing_key.matches("{queue}").count();
+            for worker in workers {
+                for subscription in &worker.subscriptions {
+                    if subscription.broker != route.broker {
+                        continue;
+                    }
+                    if Self::expanded_key_overflows(
+                        &route.routing_key,
+                        occurrences,
+                        &subscription.queue,
+                    ) {
+                        return Err(ConfigError::new(
+                            format!("routes.{name}.routing_key"),
+                            "the expanded binding key must contain at most 255 UTF-8 bytes and no NUL: \
+                             the '{queue}' template resolves every hosted subscription queue name into \
+                             this route's binding key",
+                        ));
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Overflow test for a `{queue}`-expanded binding key, without
+    /// materializing the expansion: every occurrence contributes the queue
+    /// name instead of the template, and the template bytes it replaces
+    /// cannot exceed the template length, so the subtraction cannot
+    /// underflow.
+    fn expanded_key_overflows(routing_key: &str, occurrences: usize, queue: &str) -> bool {
+        let expanded_len =
+            routing_key.len() - "{queue}".len() * occurrences + queue.len() * occurrences;
+        expanded_len > u8::MAX as usize
+            || routing_key.as_bytes().contains(&0)
+            || queue.as_bytes().contains(&0)
     }
 
     /// Dead-letter destinations are declared (Declare) or verified (Verify)
