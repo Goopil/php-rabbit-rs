@@ -16,11 +16,19 @@ use tokio::time::Instant;
 use uuid::Uuid;
 
 use crate::error::DriverError;
+use crate::reserve::ReserveState;
+
+impl From<rabbit_rs_core::consumer::ConsumerError> for DriverError {
+    fn from(error: rabbit_rs_core::consumer::ConsumerError) -> Self {
+        Self::broker(error.to_string())
+    }
+}
 
 /// The `RabbitMQ` queue driver for Laravel Rust.
 pub struct RabbitRsDriver {
     pool: ClientPool,
     config: Arc<ValidatedConfig>,
+    reserve: ReserveState,
 }
 
 impl RabbitRsDriver {
@@ -33,6 +41,7 @@ impl RabbitRsDriver {
         Self {
             pool: ClientPool::production(Arc::clone(&config)),
             config,
+            reserve: ReserveState::default(),
         }
     }
 
@@ -50,6 +59,7 @@ impl RabbitRsDriver {
         Self {
             pool: ClientPool::new_for_tests(Arc::clone(&config), transport, publisher),
             config,
+            reserve: ReserveState::default(),
         }
     }
 
@@ -107,9 +117,21 @@ impl laravel::queue::Driver for RabbitRsDriver {
     }
 
     // Stubs until the reserve/clear tasks; async stays per the trait contract.
-    #[allow(clippy::unused_async, clippy::unused_async_trait_impl)]
     async fn reserve(&self, _queues: &[String]) -> laravel::Result<Option<Self::Job>> {
-        Err(DriverError::new("reserve", "not implemented yet").into())
+        // v0 consumes the single configured profile; the framework's queue
+        // list is advisory (the connection's own settings define the queues).
+        let profile = self
+            .config
+            .worker_profiles()
+            .first()
+            .map(|worker| worker.name.clone())
+            .ok_or_else(|| DriverError::settings("queue", "no consumer profile configured"))?;
+        let handle = self.reserve.handle(&self.pool, &profile).await?;
+        let delivery = handle.next().await.map_err(DriverError::from)?;
+        if std::str::from_utf8(&delivery.payload).is_err() {
+            return Err(crate::reserve::poison_payload(&delivery).into());
+        }
+        Ok(Some(crate::job::RabbitRsJob::new(delivery, handle)))
     }
 
     #[allow(clippy::unused_async, clippy::unused_async_trait_impl)]

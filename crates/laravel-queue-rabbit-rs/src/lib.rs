@@ -8,6 +8,7 @@
 pub mod driver;
 pub mod error;
 pub mod job;
+pub mod reserve;
 pub mod settings;
 
 pub use driver::RabbitRsDriver;
