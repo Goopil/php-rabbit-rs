@@ -21,7 +21,7 @@ readonly VERSION_RE='^[0-9]+\.[0-9]+\.[0-9]+$'
 readonly CONV_RE='^([a-z]+)(\([^)]*\))?(!)?:'
 
 cmd_infer() {
-    local current="$1" subjects="$2"
+    local current="$1" subjects="$2" bodies="${3:-}"
     if ! grep -qE "${VERSION_RE}" <<<"${current}"; then
         echo "FAIL: malformed current version '${current}' (expected X.Y.Z)" >&2
         exit 2
@@ -40,6 +40,10 @@ cmd_infer() {
             esac
         fi
     done < <(grep -E '^([a-z]+)(\([^)]*\))?(!)?:|^BREAKING CHANGE:' "${subjects}" || true)
+    # Breaking-change footers live in commit bodies, never in subjects.
+    if [[ -n "${bodies}" ]] && grep -q '^BREAKING CHANGE:' "${bodies}"; then
+        breaking=1
+    fi
     if ((breaking)); then
         minor=1
     fi
@@ -161,9 +165,11 @@ cmd_changelog() {
     local out="" skipped=0
     while IFS= read -r line; do
         if [[ "${line}" == '## [Unreleased]' ]]; then
+            # Keep the Unreleased heading on top and insert the new release
+            # right below it, so consecutive preparations stay newest-first.
+            out+='## [Unreleased]'$'\n\n'
             out+="## [${version}] - ${date}"$'\n'
             out+="${merged}"
-            out+="## [Unreleased]"$'\n'
             skipped=1
             continue
         fi
@@ -178,13 +184,19 @@ cmd_changelog() {
     done < "${changelog}"
     printf '%s' "${out}" > "${changelog}.tmp" && mv "${changelog}.tmp" "${changelog}"
 
-    local last
-    last=$(grep -nE '^\[[0-9]+\.[0-9]+\.[0-9]+\]: ' "${changelog}" | tail -1 | cut -d: -f1)
-    {
-        head -n "${last}" "${changelog}"
-        printf '[%s]: https://github.com/Goopil/php-rabbit-rs/compare/v%s...v%s\n' "${version}" "${prev_version}" "${version}"
-        tail -n "+$((last + 1))" "${changelog}" || true
-    } > "${changelog}.tmp" && mv "${changelog}.tmp" "${changelog}"
+    local base="https://github.com/Goopil/php-rabbit-rs/compare"
+    if grep -qE '^\[Unreleased\]: ' "${changelog}"; then
+        # Advance the Unreleased link and slot the new version link under it.
+        perl -pi -e "s{^\\[Unreleased\\]: .*}{[Unreleased]: ${base}/v${version}...HEAD\\n[${version}]: ${base}/v${prev_version}...v${version}}" "${changelog}"
+    else
+        local last
+        last=$(grep -nE '^\[[0-9]+\.[0-9]+\.[0-9]+\]: ' "${changelog}" | tail -1 | cut -d: -f1)
+        {
+            head -n "${last}" "${changelog}"
+            printf '[%s]: %s/v%s...v%s\n' "${version}" "${base}" "${prev_version}" "${version}"
+            tail -n "+$((last + 1))" "${changelog}" || true
+        } > "${changelog}.tmp" && mv "${changelog}.tmp" "${changelog}"
+    fi
     ok "CHANGELOG section [${version}] generated (previous: ${prev_version})"
 }
 
@@ -303,7 +315,7 @@ print_plan() {
 
 cmd_prepare() {
     local mode="$1" override="${2:-}"
-    local version date subjects tag current
+    local version="" date subjects tag current
     date=$(date +%F)
     need_file "Cargo.toml"
     need_file "CHANGELOG.md"
@@ -326,10 +338,13 @@ cmd_prepare() {
     fi
     tag=$(last_release_tag)
     [[ -n "${tag}" ]] || fail "no release tag found (need at least one vX.Y.Z tag)"
-    git log "${tag}..HEAD" --no-merges --format=%B > "${subjects}"
+    git log "${tag}..HEAD" --no-merges --format=%s > "${subjects}"
+    local bodies
+    bodies=$(mktemp "${TMPDIR:-/tmp}/prepare-release-bodies.XXXXXX")
+    git log "${tag}..HEAD" --no-merges --format=%B > "${bodies}"
     if [[ -z "${version}" ]]; then
         current=$(cargo_workspace_version)
-        version=$(cmd_infer "${current}" "${subjects}")
+        version=$(cmd_infer "${current}" "${subjects}" "${bodies}")
     fi
     echo "release plan: ${version} (from ${tag}, base version ${current:-inferred})"
     echo "commits considered:"
@@ -388,8 +403,8 @@ EOF
 main() {
     case "${1:-}" in
         _infer)
-            [[ $# -eq 3 ]] || usage
-            cmd_infer "$2" "$3"
+            [[ $# -eq 3 || $# -eq 4 ]] || usage
+            cmd_infer "$2" "$3" "${4:-}"
             ;;
         _changelog)
             [[ $# -eq 4 ]] || usage

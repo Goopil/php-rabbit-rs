@@ -47,6 +47,7 @@ class InferVersionTest(unittest.TestCase):
 FIXTURE_CHANGELOG = (
     "# Changelog\n\n## [Unreleased]\n\n### Fixed\n\n- Folded hand-written fix (#443).\n\n"
     "## [0.4.0] - 2026-12-20\n\n### Added\n\n- Old.\n\n"
+    "[Unreleased]: https://github.com/Goopil/php-rabbit-rs/compare/v0.4.0...HEAD\n"
     "[0.4.0]: https://github.com/Goopil/php-rabbit-rs/compare/v0.3.15...v0.4.0\n"
 )
 
@@ -101,6 +102,28 @@ class ChangelogTest(unittest.TestCase):
         result = self.run_changelog(FIXTURE_CHANGELOG, "0.5.0", "fix: only a fix (#999)\n")
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertNotIn("### Added", self.section("0.5.0"))
+
+    def test_missing_unreleased_heading_fails_loudly(self):
+        # Without the heading the fold would silently no-op: it must fail
+        # instead (the repo CHANGELOG regains '## [Unreleased]' at each
+        # release; a missing one means the tool ran against the wrong file).
+        no_unreleased = FIXTURE_CHANGELOG.replace("## [Unreleased]\n\n", "")
+        result = self.run_changelog(no_unreleased, "0.5.0", "feat: X (#1)\n")
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("## [Unreleased]", result.stderr)
+
+    def test_two_consecutive_preparations_keep_order_and_compare_base(self):
+        first = self.run_changelog(FIXTURE_CHANGELOG, "0.5.0", "feat: Pool API (#450)\n")
+        self.assertEqual(first.returncode, 0, first.stderr)
+        second = self.run_changelog(self.changelog_out, "0.6.0", "fix: Buffer outcomes (#999)\n")
+        self.assertEqual(second.returncode, 0, second.stderr)
+        out = self.changelog_out
+        # Newest first: Unreleased, then 0.6.0, then 0.5.0, then 0.4.0.
+        self.assertLess(out.index("## [Unreleased]"), out.index("## [0.6.0]"))
+        self.assertLess(out.index("## [0.6.0]"), out.index("## [0.5.0]"))
+        self.assertLess(out.index("## [0.5.0]"), out.index("## [0.4.0]"))
+        self.assertIn("[0.6.0]: https://github.com/Goopil/php-rabbit-rs/compare/v0.5.0...v0.6.0", out)
+        self.assertIn("[Unreleased]: https://github.com/Goopil/php-rabbit-rs/compare/v0.6.0...HEAD", out)
 
     def test_appended_bullets_keep_section_headings_on_their_own_line(self):
         result = self.run_changelog(
@@ -322,6 +345,22 @@ class PrepareModeTest(PrepareFixtureMixin):
         )
         self.assertNotEqual(result.returncode, 0)
 
+    def test_commit_body_conventional_lines_are_not_commit_subjects(self):
+        # A `feat:` line inside a commit BODY must not trigger a minor bump or
+        # a phantom bullet: only subjects classify (HeyDeer finding).
+        repo = self.make_git_repo(
+            post_tag_subjects=("docs: explain commit conventions\nfeat: Add a queue\n",))
+        result = self.run_prepare(repo, "--dry-run")
+        self.assertNotEqual(result.returncode, 0)  # docs-only subject: refuse
+        self.assertNotIn("- Add a queue", result.stdout)
+
+    def test_breaking_change_footer_in_body_bumps_minor(self):
+        repo = self.make_git_repo(
+            post_tag_subjects=("fix: something\n\nBREAKING CHANGE: pool API moved\n",))
+        result = self.run_prepare(repo, "--dry-run")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("0.5.0", result.stdout)
+
 
 class ReleasePrWorkflowTest(unittest.TestCase):
     CHECKOUT_PIN = "actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1"
@@ -351,12 +390,26 @@ class ReleaseTagWorkflowTest(unittest.TestCase):
         self.assertIn("push:", workflow)
         self.assertIn("main", workflow)
         self.assertIn(
-            "chore\\(release\\): Prepare ([0-9]+\\.[0-9]+\\.[0-9]+) distribution( #[0-9]+)?$",
+            "chore\\(release\\): Prepare ([0-9]+\\.[0-9]+\\.[0-9]+) distribution( \\([#][0-9]+\\))?$",
             workflow)
         self.assertIn("grep '^version'", workflow)          # Review Focus #5
         self.assertIn("scripts/prepare-release.sh _notes_complete", workflow)
         self.assertIn("git tag", workflow)
         self.assertIn("fetch-depth: 0", workflow)
+
+    def test_squash_merge_subject_with_parenthesized_pr_number_matches(self):
+        # GitHub squash subjects end with " (#NNN)" — literal parentheses
+        # around a hash-prefixed number.
+        pattern = (
+            r"^chore\(release\): Prepare ([0-9]+\.[0-9]+\.[0-9]+) distribution( \([#][0-9]+\))?$")
+        self.assertRegex("chore(release): Prepare 0.5.0 distribution (#453)", pattern)
+        self.assertRegex("chore(release): Prepare 0.5.0 distribution", pattern)
+
+    def test_tag_job_checkout_does_not_persist_github_token_credentials(self):
+        # A persisted GITHUB_TOKEN header would override the MIRROR_TOKEN push
+        # URL and re-trigger the recursion guard (release.yml never starts).
+        workflow = (ROOT / ".github/workflows/release-tag.yml").read_text()
+        self.assertIn("persist-credentials: false", workflow)
 
     def test_tag_is_pushed_with_the_pat_so_release_yml_fires(self):
         workflow = (ROOT / ".github/workflows/release-tag.yml").read_text()

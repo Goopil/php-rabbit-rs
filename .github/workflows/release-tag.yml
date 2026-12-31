@@ -21,13 +21,16 @@ jobs:
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
           fetch-depth: 0
+          # The tag push must authenticate with MIRROR_TOKEN only: a persisted
+          # GITHUB_TOKEN header would re-trigger the workflows recursion guard.
+          persist-credentials: false
 
       - name: Tag the release if this push is a release merge
         env:
           HEAD_MESSAGE: ${{ github.event.head_commit.message }}
           MIRROR_TOKEN: ${{ secrets.MIRROR_TOKEN }}
         run: |
-          readonly RELEASE_RE='^chore\(release\): Prepare ([0-9]+\.[0-9]+\.[0-9]+) distribution( #[0-9]+)?$'
+          readonly RELEASE_RE='^chore\(release\): Prepare ([0-9]+\.[0-9]+\.[0-9]+) distribution( \([#][0-9]+\))?$'
           FIRST_LINE=$(head -n1 <<<"${HEAD_MESSAGE}")
           if ! [[ "${FIRST_LINE}" =~ ${RELEASE_RE} ]]; then
             echo "OK: not a release commit — nothing to tag."
