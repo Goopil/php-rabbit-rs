@@ -97,6 +97,8 @@ php --ri rabbit_rs
 // Publish one message, consume it back, ack it. Exits non-zero on failure.
 $hosts = getenv('RABBIT_RS_HOSTS') ?: '127.0.0.1:5672';
 [$host, $port] = array_pad(explode(':', $hosts, 2), 2, '5672');
+// A per-run queue isolates concurrent runs; it is deleted on success.
+$queue = 'rabbit-rs-smoke-' . bin2hex(random_bytes(4));
 
 $pool = new Goopil\RabbitRs\Pool([
     'brokers' => [[
@@ -115,7 +117,7 @@ $pool = new Goopil\RabbitRs\Pool([
         'subscriptions' => [[
             'name' => 'smoke',
             'broker' => 'default',
-            'queue' => 'rabbit-rs-smoke',
+            'queue' => $queue,
             'weight' => 1,
             'prefetch' => 16,
         ]],
@@ -129,7 +131,7 @@ $id = bin2hex(random_bytes(16));
 $pool->publish([
     'broker' => 'default',
     'exchange' => '',
-    'routing_key' => 'rabbit-rs-smoke',
+    'routing_key' => $queue,
     'payload' => json_encode(['smoke' => $id]),
     'message_id' => $id,
     'timeout_ms' => 5000,
@@ -137,20 +139,20 @@ $pool->publish([
 $pool->flush();
 
 $consumer = $pool->consumer('default');
-while (true) {
-    $delivery = $consumer->next(5000);
-    if ($delivery === null) {
-        fwrite(STDERR, "FAIL: our message was not delivered within 5 s\n");
-        exit(1);
-    }
-    $payload = json_decode($delivery->payload(), true);
-    $delivery->ack();
-    if (($payload['smoke'] ?? null) === $id) {
-        break; // settled our own publication — not a leftover from an earlier run
-    }
+$delivery = $consumer->next(5000);
+if ($delivery === null) {
+    fwrite(STDERR, "FAIL: our message was not delivered within 5 s\n");
+    exit(1);
 }
-
+$payload = json_decode($delivery->payload(), true);
+$delivery->ack();
 $consumer->close();
+
+if (($payload['smoke'] ?? null) !== $id) {
+    fwrite(STDERR, "FAIL: received a different message than the one published\n");
+    exit(1);
+}
+$pool->deleteQueue('default', $queue);
 $pool->close();
 echo "OK: published, confirmed, consumed and acked ({$payload['smoke']})\n";
 ```
