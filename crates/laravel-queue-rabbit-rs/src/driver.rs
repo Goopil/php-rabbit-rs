@@ -105,6 +105,19 @@ impl RabbitRsDriver {
             ),
         }
     }
+    /// Resolves the broker and queue for admin operations (`clear`, `sizes`).
+    ///
+    /// Admin paths are strict: the queue must be a configured route, because
+    /// an unconfigured queue has no declared broker to ask.
+    fn admin_target(&self, queue: &str) -> Result<(String, String), DriverError> {
+        match self.config.routes().get(queue) {
+            Some(route) => Ok((route.broker.clone(), queue.to_owned())),
+            None => Err(DriverError::settings(
+                "queue",
+                format!("queue {queue:?} is not configured on this connection"),
+            )),
+        }
+    }
 }
 
 impl laravel::queue::Driver for RabbitRsDriver {
@@ -151,8 +164,26 @@ impl laravel::queue::Driver for RabbitRsDriver {
         Ok(Some(crate::job::RabbitRsJob::new(delivery, handle)))
     }
 
-    #[allow(clippy::unused_async, clippy::unused_async_trait_impl)]
-    async fn clear(&self, _queue: &str) -> laravel::Result<u64> {
-        Err(DriverError::new("clear", "not implemented yet").into())
+    async fn clear(&self, queue: &str) -> laravel::Result<u64> {
+        let (broker, name) = self.admin_target(queue)?;
+        // Documented approximation: the count is read just before the purge,
+        // so concurrent publishers between the two calls are counted but not
+        // purged (AMQP has no atomic purge-and-count).
+        let count = self.pool.queue_size(&broker, &name).await? as u64;
+        self.pool.purge_queue(&broker, &name).await?;
+        Ok(count)
+    }
+
+    async fn sizes(&self, queue: &str) -> laravel::Result<Option<laravel::queue::QueueSizes>> {
+        let (broker, name) = self.admin_target(queue)?;
+        let depth = self.pool.queue_size(&broker, &name).await? as u64;
+        // RabbitMQ reports one depth per queue; delayed jobs sit in delay
+        // buckets (separate queues) and reserved jobs are unacked deliveries,
+        // neither of which v0 attributes back to the logical queue.
+        Ok(Some(laravel::queue::QueueSizes {
+            pending: depth,
+            approximate: true,
+            ..laravel::queue::QueueSizes::default()
+        }))
     }
 }
