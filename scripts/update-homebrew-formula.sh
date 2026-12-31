@@ -3,7 +3,7 @@ set -euo pipefail
 
 # update-homebrew-formula.sh - update the Homebrew tap formula with new release artifacts.
 #
-# Downloads macOS arm64 NTS artifacts for PHP 8.4 and 8.5 from GitHub Releases,
+# Downloads macOS arm64 NTS artifacts for PHP 8.4-8.6 from GitHub Releases,
 # computes SHA-256, clones the tap repo, updates Formula/rabbit-rs.rb, and pushes.
 #
 # Usage:
@@ -107,8 +107,9 @@ export GIT_TERMINAL_PROMPT=0
 # which stock macOS /bin/bash (3.2) does not have.
 SHA_8_4=""
 SHA_8_5=""
+SHA_8_6=""
 
-for php_ver in 8.4 8.5; do
+for php_ver in 8.4 8.5 8.6; do
     asset_name="php_rabbit_rs-v${VERSION}_php${php_ver}-arm64-darwin-bsdlibc-nts.zip"
     download_url="${RELEASE_BASE}/v${VERSION}/${asset_name}"
     zip_path="${TMP_DIR}/${asset_name}"
@@ -121,6 +122,7 @@ for php_ver in 8.4 8.5; do
     case "${php_ver}" in
         8.4) SHA_8_4="${sha}" ;;
         8.5) SHA_8_5="${sha}" ;;
+        8.6) SHA_8_6="${sha}" ;;
     esac
     ok "${asset_name} sha256=${sha}"
 
@@ -139,14 +141,18 @@ git clone --depth 1 "https://x-access-token@github.com/${TAP_REPO}.git" "${TAP_D
 # --- update the formula using ruby --------------------------------------------
 #
 # The formula uses a class-level url/sha256 for PHP 8.4 (required by Homebrew)
-# and a resource "php85" block for PHP 8.5. The class-level lines are indented
-# with exactly 2 spaces; the resource block lines are indented with 4 spaces,
-# so the 2-space-anchored regexes only match the class-level fields.
+# and resource "php85"/"php86" blocks for PHP 8.5/8.6. The class-level lines
+# are indented with exactly 2 spaces; the resource block lines are indented
+# with 4 spaces, so the 2-space-anchored regexes only match the class-level
+# fields. The php86 block is only updated when the tap formula already carries
+# it (seeding the block and the install logic is a one-time tap-side change);
+# until then the 8.6 artifact is still downloaded and checksummed above.
 
 RUBY_SCRIPT=$(cat <<RUBY
 version = "${VERSION}"
 sha84 = "${SHA_8_4}"
 sha85 = "${SHA_8_5}"
+sha86 = "${SHA_8_6}"
 formula_path = "${TAP_DIR}/${FORMULA_PATH}"
 
 content = File.read(formula_path)
@@ -167,11 +173,22 @@ content.gsub!(
   "resource \"php85\" do\n    url \"#{url85}\"\n    sha256 \"#{sha85}\""
 )
 
+url86 = "https://github.com/Goopil/rabbit-rs/releases/download/v#{version}/php_rabbit_rs-v#{version}_php8.6-arm64-darwin-bsdlibc-nts.zip"
+php86_updated = !content.gsub!(
+  /resource "php86" do\n    url ".*"\n    sha256 ".*"/,
+  "resource \"php86\" do\n    url \"#{url86}\"\n    sha256 \"#{sha86}\""
+).nil?
+
 File.write(formula_path, content)
 puts "Formula updated:"
 puts "  version: #{version}"
 puts "  php84 sha256: #{sha84}"
 puts "  php85 sha256: #{sha85}"
+if php86_updated
+  puts "  php86 sha256: #{sha86}"
+else
+  puts "  php86 sha256: #{sha86} (no php86 resource block in the tap formula yet — seed it at release-prep time)"
+end
 RUBY
 )
 

@@ -773,9 +773,9 @@ Both packages share the same version number: a release `1.2.0` produces `goopil/
 
 #### PIE build matrix
 
-The CI produces **36 pre-compiled release artifacts** per release — 32 Linux cells (PHP 8.2, 8.3, 8.4, and 8.5 × x86_64/arm64 × glibc/musl × NTS/ZTS — the same Linux grid grpc-php-rs ships) plus 4 macOS arm64 cells (8.2–8.5, NTS) — covering every supported combination. macOS ZTS is deliberately deferred (see [Thread safety](#thread-safety)).
+The CI produces **45 pre-compiled release artifacts** per release — 40 Linux cells (PHP 8.2–8.6 × x86_64/arm64 × glibc/musl × NTS/ZTS — the same Linux grid grpc-php-rs ships) plus 5 macOS arm64 cells (8.2–8.6, NTS) — covering every supported combination. macOS ZTS is deliberately deferred (see [Thread safety](#thread-safety)). The 8.6 NTS cells pin the dedicated `php:8.6-nts*` base images: for 8.6, the default `cli`/`fpm`/`apache` tags alias the ZTS build (docker-library/php #1722), and the build smoke's thread-safety assertion catches a wrong-tag pin.
 
-The authoritative matrix is the build matrix in [`.github/workflows/release.yml`](../.github/workflows/release.yml). `release/pie-matrix.json` and `scripts/validate-distribution.sh` were updated alongside it and track the same 36-entry shape — the script fails on any drift between the distribution metadata, the release workflow, and this document.
+The authoritative matrix is the build matrix in [`.github/workflows/release.yml`](../.github/workflows/release.yml). `release/pie-matrix.json` and `scripts/validate-distribution.sh` were updated alongside it and track the same 45-entry shape — the script fails on any drift between the distribution metadata, the release workflow, and this document.
 
 #### Functional coverage of the matrix
 
@@ -791,12 +791,17 @@ Every cell above is compiled, load-smoked, checksum-verified, and attested by th
 | 8.5 | x86_64 | musl | Build-only (shares the musl runtime path proven by the 8.4 musl smoke) |
 | 8.5 | arm64 | glibc | Build-only (shares the glibc runtime path proven by the 8.5 glibc x86_64 cell) |
 | 8.5 | arm64 | musl | Build-only (shares the musl runtime path proven by the 8.4 musl smoke) |
+| 8.6 | x86_64 | glibc | Release `verify-pie-install` cell (PIE install + AMQP smoke on a native runner) and the functional matrix's PHP 8.6 full-integration job (Rust + Laravel integration suites) |
+| 8.6 | x86_64 | musl | Build-only (shares the musl runtime path proven by the 8.4 musl smoke) |
+| 8.6 | arm64 | glibc | Build-only (shares the glibc runtime path proven by the 8.6 glibc x86_64 cell) |
+| 8.6 | arm64 | musl | Build-only (shares the musl runtime path proven by the 8.4 musl smoke) |
 | 8.4 | arm64 | darwin | Nightly functional matrix `macos-arm64` cell (dispatch/manual only): load + publish/confirm + consume/ack against a local Homebrew rabbitmq — no recovery scenario (no Toxiproxy on macOS runners) |
 | 8.5 | arm64 | darwin | Build-only (shares the 8.4 macOS ARM64 functional cell) |
+| 8.6 | arm64 | darwin | Build-only (shares the 8.4 macOS ARM64 functional cell) |
 
 "Build-only" means the release pipeline compiles the artifact for that cell and proves it loads with the target PHP, but no AMQP traffic is exercised there; the runtime path it shares with a functional sibling is the only broker-level evidence. The functional bar itself is deliberately small — extension load, 5 messages published and confirmed, consumed and acked with the queue drained, and one outage/recovery scenario (publish 2 into a disabled Toxiproxy proxy, require both to buffer and confirm after the network heals) — so a release asset that cannot deliver against a real broker fails somewhere in CI, not in production.
 
-The ZTS Linux cells follow the same bar: every ZTS cell is load-smoked against its pinned `php:N-zts` image at build time with an explicit thread-safety assertion, and the glibc x86_64 ZTS path (PHP 8.4 and 8.5) additionally runs the release PIE install + AMQP smoke; the remaining ZTS cells share those runtime paths.
+The ZTS Linux cells follow the same bar: every ZTS cell is load-smoked against its pinned `php:N-zts` image at build time with an explicit thread-safety assertion, and the glibc x86_64 ZTS path (PHP 8.4, 8.5, and 8.6) additionally runs the release PIE install + AMQP smoke; the remaining ZTS cells share those runtime paths.
 
 #### How pre-packaged binaries work
 
@@ -822,7 +827,7 @@ macOS artifacts (`arm64-darwin-bsdlibc-nts`) are part of the PIE matrix — `com
 
 Once the release is published, the release pipeline blocks on two verification stages against the published release:
 
-- **`verify-pie-install`** runs a real `pie install` on the install paths: Linux glibc x86_64 (PHP 8.2, 8.3, 8.4, and 8.5) on native runners, Linux glibc arm64, musl x86_64, and musl arm64 (PHP 8.4) plus the ZTS glibc x86_64 path (PHP 8.4 and 8.5) inside the same digest-pinned, multi-arch PHP images the build job uses, and macOS arm64 (PHP 8.4) on an Apple Silicon runner. Each job asserts that `rabbit_rs` loads and that `phpversion('rabbit_rs')` equals the release version.
+- **`verify-pie-install`** runs a real `pie install` on the install paths: Linux glibc x86_64 (PHP 8.2–8.6) on native runners, Linux glibc arm64, musl x86_64, and musl arm64 (PHP 8.4) plus the ZTS glibc x86_64 path (PHP 8.4, 8.5, and 8.6) inside the same digest-pinned, multi-arch PHP images the build job uses, and macOS arm64 (PHP 8.4) on an Apple Silicon runner. Each job asserts that `rabbit_rs` loads and that `phpversion('rabbit_rs')` equals the release version.
 - **`verify-pie-upgrade-rollback`** installs the previous published release, upgrades it to the new release, then rolls back to the previous one, asserting the installed extension version at each step. A missing previous release fails the job loudly instead of silently skipping the gate.
 
 The Homebrew formula update and the Laravel package split run only after both stages succeed, so a release that PIE cannot install, upgrade, or roll back never reaches those channels.
@@ -839,7 +844,7 @@ Attestations are stored in the GitHub attestations API and verified with:
     gh attestation verify <asset.zip> --repo Goopil/php-rabbit-rs \
         --predicate-type https://slsa.dev/provenance/v1
 
-Each release therefore contains **108 assets**: 36 ZIPs, 36 SHA256 files, and 36 SBOM files, plus 72 attestations (provenance + SBOM) stored in the attestations API (not listed as release assets).
+Each release therefore contains **135 assets**: 45 ZIPs, 45 SHA256 files, and 45 SBOM files, plus 90 attestations (provenance + SBOM) stored in the attestations API (not listed as release assets).
 
 #### Build characteristics
 
@@ -851,13 +856,13 @@ Each release therefore contains **108 assets**: 36 ZIPs, 36 SHA256 files, and 36
 
 Releases follow a strict order to ensure version coherence:
 
-1. **CI builds all 36 PIE artifacts** — each tested with the target PHP, checksum verified
+1. **CI builds all 45 PIE artifacts** — each tested with the target PHP, checksum verified
 2. **Laravel package is split** — the monorepo's `packages/laravel-queue/` is split into the `Goopil/rabbit-rs-laravel` mirror repository via `scripts/split-laravel-package.sh`
 3. **Native extension is tagged on Packagist** — `goopil/rabbit-rs-native` appears as a PIE package
 4. **Laravel package is tagged on Packagist** — `goopil/rabbit-rs-laravel` appears as a Composer package
 5. **GitHub release is published** — only after all binaries are produced, the Laravel tag is pushed, and both Packagist metadata entries are verified
 
-The validation script [`scripts/validate-distribution.sh`](../scripts/validate-distribution.sh) checks: root package name and type (`goopil/rabbit-rs-native`, `php-ext`), extension name, download method, thread-safety flags, dual Linux/darwin OS family, Laravel package name and namespace, version coherence between Cargo and both packages, the PIE matrix entries with unique suffixes, the minimum glibc version, the PIE asset naming convention across the packaging script, the release workflow and this document, and — when archives are present — the per-cell ZIP + SHA-256 + SBOM inventory with verified checksums and CycloneDX SBOMs. The script tracks the current 36-entry matrix and fails on any drift from it.
+The validation script [`scripts/validate-distribution.sh`](../scripts/validate-distribution.sh) checks: root package name and type (`goopil/rabbit-rs-native`, `php-ext`), extension name, download method, thread-safety flags, dual Linux/darwin OS family, Laravel package name and namespace, version coherence between Cargo and both packages, the PIE matrix entries with unique suffixes, the minimum glibc version, the PIE asset naming convention across the packaging script, the release workflow and this document, and — when archives are present — the per-cell ZIP + SHA-256 + SBOM inventory with verified checksums and CycloneDX SBOMs. The script tracks the current 45-entry matrix and fails on any drift from it.
 
 #### Not V1 distribution channels
 
