@@ -1,0 +1,119 @@
+//! The framework `Driver` bridged onto a core [`ClientPool`].
+
+use std::sync::Arc;
+use std::time::Duration;
+
+use bytes::Bytes;
+use rabbit_rs_core::client::ClientPool;
+use rabbit_rs_core::config::ValidatedConfig;
+use rabbit_rs_core::consumer::APPLICATION_ATTEMPTS_HEADER;
+use rabbit_rs_core::publisher::{
+    Destination, MessageProperties, PublishOutcome, PublishRequest, PublisherConfig,
+};
+use rabbit_rs_core::transport::HeaderValue;
+use rabbit_rs_core::transport::mock::MockTransport;
+use tokio::time::Instant;
+use uuid::Uuid;
+
+use crate::error::DriverError;
+
+/// The `RabbitMQ` queue driver for Laravel Rust.
+pub struct RabbitRsDriver {
+    pool: ClientPool,
+    config: Arc<ValidatedConfig>,
+}
+
+impl RabbitRsDriver {
+    /// Connects the driver to the brokers named by the compiled configuration.
+    ///
+    /// Connections are lazy and process-local (core registry semantics); no
+    /// broker traffic happens until the first push or reserve.
+    #[must_use]
+    pub fn connect(config: Arc<ValidatedConfig>) -> Self {
+        Self {
+            pool: ClientPool::production(Arc::clone(&config)),
+            config,
+        }
+    }
+
+    /// Test constructor: same wiring over a mock transport.
+    #[must_use]
+    pub fn connect_with_transport(
+        config: Arc<ValidatedConfig>,
+        transport: Arc<MockTransport>,
+    ) -> Self {
+        let publisher = PublisherConfig::with_safety(
+            1024,
+            config.publisher().confirm_timeout,
+            rabbit_rs_core::config::SafetyMode::Safe,
+        );
+        Self {
+            pool: ClientPool::new_for_tests(Arc::clone(&config), transport, publisher),
+            config,
+        }
+    }
+
+    /// Closes the pool: publishers stop accepting, consumers shut down.
+    pub async fn close(&self) {
+        let _ = self.pool.close().await;
+    }
+
+    /// Resolves the publish destination and broker for a queue.
+    ///
+    /// Queues beyond the configured default publish through the AMQP default
+    /// exchange keyed by queue name — core's own empty-routes rule — so jobs
+    /// dispatched to secondary queues of the same connection still land.
+    fn route(&self, queue: &str) -> (Arc<str>, Destination) {
+        match self.config.routes().get(queue) {
+            Some(route) => (
+                Arc::from(route.broker.as_str()),
+                Destination::new(
+                    route.exchange.clone(),
+                    route.routing_key.replace("{queue}", queue),
+                ),
+            ),
+            None => (
+                Arc::from("default"),
+                Destination::new(String::new(), queue.to_owned()),
+            ),
+        }
+    }
+}
+
+impl laravel::queue::Driver for RabbitRsDriver {
+    type Job = crate::job::RabbitRsJob;
+
+    async fn push(&self, queue: &str, payload: String, delay: Duration) -> laravel::Result<()> {
+        let (broker, destination) = self.route(queue);
+        let mut properties = MessageProperties::new(Uuid::new_v4().to_string());
+        properties.content_type = Some(Arc::from("application/json"));
+        properties.headers.insert(
+            APPLICATION_ATTEMPTS_HEADER.to_owned(),
+            HeaderValue::Integer(1),
+        );
+        if delay > Duration::ZERO {
+            properties.delay_ms = Some(u64::try_from(delay.as_millis()).unwrap_or(u64::MAX));
+        }
+        let deadline = Instant::now() + self.config.publisher().confirm_timeout;
+        let request = PublishRequest::new(destination, Bytes::from(payload), properties, deadline);
+
+        let outcomes = self.pool.publish_batch(vec![(broker, request)]).await?;
+        for outcome in outcomes {
+            if let PublishOutcome::Returned { reply, .. } = outcome {
+                return Err(DriverError::publisher_returned(reply.code, &reply.text).into());
+            }
+        }
+        Ok(())
+    }
+
+    // Stubs until the reserve/clear tasks; async stays per the trait contract.
+    #[allow(clippy::unused_async, clippy::unused_async_trait_impl)]
+    async fn reserve(&self, _queues: &[String]) -> laravel::Result<Option<Self::Job>> {
+        Err(DriverError::new("reserve", "not implemented yet").into())
+    }
+
+    #[allow(clippy::unused_async, clippy::unused_async_trait_impl)]
+    async fn clear(&self, _queue: &str) -> laravel::Result<u64> {
+        Err(DriverError::new("clear", "not implemented yet").into())
+    }
+}

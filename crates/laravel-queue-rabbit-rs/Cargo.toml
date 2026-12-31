@@ -13,10 +13,16 @@ publish = false
 rabbit-rs-core = { path = "../rabbit-rs-core" }
 laravel-rust = "0.7"
 bytes = "1.12"
+# Core's publish deadline is a tokio Instant (pausable in tests).
+tokio = { version = "1", default-features = false, features = ["time"] }
 uuid = { version = "1", features = ["v4"] }
 # Core's TlsConfig is only constructible by deserialization; settings compile
 # through the same wire format the PHP driver emits.
 serde_json = "1"
+
+[dev-dependencies]
+rabbit-rs-core = { path = "../rabbit-rs-core", features = ["test-support"] }
+tokio = { version = "1", features = ["macros", "rt", "test-util"] }
 
 [lints]
 workspace = true

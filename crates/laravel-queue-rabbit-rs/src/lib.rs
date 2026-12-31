@@ -5,8 +5,12 @@
 //! TTL-based delayed delivery, and recovery-aware reservations.
 #![forbid(unsafe_code)]
 
+pub mod driver;
 pub mod error;
+pub mod job;
 pub mod settings;
 
+pub use driver::RabbitRsDriver;
 pub use error::DriverError;
+pub use job::RabbitRsJob;
 pub use settings::{RabbitMqSettings, TlsSettings};

@@ -26,6 +26,19 @@ impl DriverError {
     pub(crate) fn settings(field: &str, message: impl Into<String>) -> Self {
         Self::new(field, message)
     }
+
+    /// A broker-side failure (transport, pool, or pump).
+    pub(crate) fn broker(message: impl Into<String>) -> Self {
+        Self::new("broker", message)
+    }
+
+    /// Wraps a mandatory-return rejection (unroutable publish).
+    pub(crate) fn publisher_returned(code: u16, text: &str) -> Self {
+        Self::new(
+            "publisher",
+            format!("message returned as unroutable ({code} {text})"),
+        )
+    }
 }
 
 impl fmt::Display for DriverError {
@@ -35,6 +48,12 @@ impl fmt::Display for DriverError {
 }
 
 impl std::error::Error for DriverError {}
+
+impl From<rabbit_rs_core::client::ClientError> for DriverError {
+    fn from(error: rabbit_rs_core::client::ClientError) -> Self {
+        Self::broker(error.to_string())
+    }
+}
 
 impl From<rabbit_rs_core::error::ConfigError> for DriverError {
     fn from(error: rabbit_rs_core::error::ConfigError) -> Self {
