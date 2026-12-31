@@ -857,7 +857,7 @@ Each release therefore contains **135 assets**: 45 ZIPs, 45 SHA256 files, and 45
 Releases follow a strict order to ensure version coherence:
 
 1. **CI builds all 45 PIE artifacts** — each tested with the target PHP, checksum verified
-2. **Laravel package is split** — the monorepo's `packages/laravel-queue/` is split into the `Goopil/rabbit-rs-laravel` mirror repository via `scripts/split-laravel-package.sh`
+2. **Laravel package is split** — the monorepo's `packages/laravel-queue/` is split into the `Goopil/php-rabbit-rs-laravel` mirror repository via `scripts/split-laravel-package.sh`
 3. **Native extension is tagged on Packagist** — `goopil/rabbit-rs-native` appears as a PIE package
 4. **Laravel package is tagged on Packagist** — `goopil/rabbit-rs-laravel` appears as a Composer package
 5. **GitHub release is published** — only after all binaries are produced, the Laravel tag is pushed, and both Packagist metadata entries are verified

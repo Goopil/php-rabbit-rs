@@ -810,7 +810,7 @@ jobs:
           export GIT_ASKPASS="${askpass}"
           export GIT_TERMINAL_PROMPT=0
 
-          git remote add origin "https://x-access-token@github.com/Goopil/rabbit-rs-laravel.git"
+          git remote add origin "https://x-access-token@github.com/Goopil/php-rabbit-rs-laravel.git"
 
           # Never force-push the mirror: stack the split content on top of the
           # mirror's current main so the push is a fast-forward, then push
@@ -829,7 +829,7 @@ jobs:
         if: steps.check.outputs.skip == 'false' && steps.check.outputs.has_packagist == 'true'
         env:
           PACKAGIST_TOKEN: ${{ secrets.PACKAGIST_TOKEN }}
-        run: ./scripts/trigger-packagist-update.sh --repository https://github.com/Goopil/rabbit-rs-laravel
+        run: ./scripts/trigger-packagist-update.sh --repository https://github.com/Goopil/php-rabbit-rs-laravel
 
       - name: Summary
         if: steps.check.outputs.skip == 'true'
