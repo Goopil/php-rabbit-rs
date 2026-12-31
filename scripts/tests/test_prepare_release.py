@@ -272,5 +272,20 @@ class ReleasePrWorkflowTest(unittest.TestCase):
         self.assertIn("concurrency", workflow)
 
 
+class ReleaseTagWorkflowTest(unittest.TestCase):
+    def test_tag_workflow_detects_release_merge_and_verifies_safety(self):
+        workflow = (ROOT / ".github/workflows/release-tag.yml").read_text()
+        self.assertIn("push:", workflow)
+        self.assertIn("main", workflow)
+        self.assertIn(
+            "chore\\(release\\): Prepare ([0-9]+\\.[0-9]+\\.[0-9]+) distribution( #[0-9]+)?$",
+            workflow)
+        self.assertIn("grep '^version'", workflow)          # Review Focus #5
+        self.assertIn("scripts/prepare-release.sh _notes_complete", workflow)
+        self.assertIn("git tag", workflow)
+        self.assertIn("git push origin", workflow)
+        self.assertIn("fetch-depth: 0", workflow)
+
+
 if __name__ == "__main__":
     unittest.main()
