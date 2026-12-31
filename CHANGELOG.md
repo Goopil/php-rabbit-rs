@@ -14,6 +14,14 @@ Releases `v0.0.1` and `v0.0.2` predate this changelog; their tags remain availab
   local subscription pause for failed delayed releases. This mode requires
   compatible broker policies and an operator-managed recovery procedure.
 
+### Fixed
+
+- Reject invalid AMQP short strings with configuration errors before encoding,
+  including nested header keys, vhosts, generated consumer tags, expanded
+  route binding keys, route exchange names and dead-letter destinations;
+  overlong inputs no longer panic and invalid derived names no longer
+  permanently fail a shared broker connection.
+
 ## [0.4.0] - 2026-12-20
 
 ### Added
