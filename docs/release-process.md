@@ -107,7 +107,7 @@ git tag vX.Y.Z && git push origin vX.Y.Z
    broker), plus install → upgrade → rollback from the previous tag
    asserting `php --ri rabbit_rs` reports the new version.
 7. `update-homebrew-formula` — bumps the tap formula to X.Y.Z.
-8. Laravel package: subtree-split to the `Goopil/rabbit-rs-laravel` mirror
+8. Laravel package: subtree-split to the `Goopil/php-rabbit-rs-laravel` mirror
    and Packagist update trigger (both secret-gated; skipped without
    secrets).
 
