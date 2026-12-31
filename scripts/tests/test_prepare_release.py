@@ -101,5 +101,110 @@ class ChangelogTest(unittest.TestCase):
         self.assertNotIn("### Added", self.section("0.5.0"))
 
 
+FIXTURE_CONSTRAINT = "^0.4.0"
+
+
+class PrepareFixtureMixin(unittest.TestCase):
+    """Builds a minimal release tree with the 0.4.0 values from the repo."""
+
+    def make_fixture(self, extra_cargo_lines=(), reference_mentions=5):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        root = Path(tmp.name)
+        (root / "packages/laravel-queue/src/Support").mkdir(parents=True)
+        (root / "packages/laravel-queue/src").mkdir(parents=True, exist_ok=True)
+        (root / "docs").mkdir()
+        cargo = ['[workspace.package]\nversion = "0.4.0"\n']
+        cargo.extend(extra_cargo_lines)
+        (root / "Cargo.toml").write_text("".join(cargo))
+        (root / "packages/laravel-queue/src/RabbitMqServiceProvider.php").write_text(
+            "<?php\nprivate const EXTENSION_CONSTRAINT = '^0.4.0';\n")
+        (root / "packages/laravel-queue/src/Support/ExtensionConstraint.php").write_text(
+            "<?php\n * shape the package pins (ext-rabbit_rs ^0.4.0): on 0.x the caret admits\n")
+        (root / "packages/laravel-queue/composer.json").write_text(
+            '{"suggest": {"ext-rabbit_rs": "Required (^0.4.0)."}}\n')
+        (root / "docs/reference.md").write_text(
+            "requires ext-rabbit_rs ^0.4.0 loaded\n" * reference_mentions)
+        (root / "README.md").write_text(
+            "version-pinned tags (`v0.4.0-php8.5-alpine`), published on each release\n")
+        return root
+
+    def run_script(self, root, *args):
+        return subprocess.run(
+            ["bash", str(SCRIPT), *args],
+            text=True, capture_output=True, check=False, cwd=root,
+        )
+
+
+class BumpTest(PrepareFixtureMixin):
+    def read(self, root, rel):
+        return (root / rel).read_text()
+
+    def test_bump_replaces_all_six_spots(self):
+        root = self.make_fixture()
+        result = self.run_script(root, "_bump", "0.4.0", "0.5.0")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn('version = "0.5.0"', self.read(root, "Cargo.toml"))
+        self.assertIn("EXTENSION_CONSTRAINT = '^0.5.0'",
+                      self.read(root, "packages/laravel-queue/src/RabbitMqServiceProvider.php"))
+        self.assertIn("ext-rabbit_rs ^0.5.0",
+                      self.read(root, "packages/laravel-queue/src/Support/ExtensionConstraint.php"))
+        self.assertIn("(^0.5.0)", self.read(root, "packages/laravel-queue/composer.json"))
+        reference = self.read(root, "docs/reference.md")
+        self.assertEqual(reference.count("^0.5.0"), 5)
+        self.assertEqual(reference.count("^0.4.0"), 0)
+        self.assertIn("v0.5.0-php8.5-alpine", self.read(root, "README.md"))
+
+    def test_bump_ignores_dependency_versions(self):
+        root = self.make_fixture(extra_cargo_lines=(
+            'serde = { version = "0.4.0", features = ["derive"] }\n',))
+        result = self.run_script(root, "_bump", "0.4.0", "0.5.0")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn('serde = { version = "0.4.0"', self.read(root, "Cargo.toml"))
+
+    def test_bump_zero_match_fails(self):
+        root = self.make_fixture(reference_mentions=0)
+        result = self.run_script(root, "_bump", "0.4.0", "0.5.0")
+        self.assertNotEqual(result.returncode, 0)
+
+    def test_gates_pass_on_consistent_fixture(self):
+        root = self.make_fixture()
+        self.assertEqual(self.run_script(root, "_bump", "0.4.0", "0.5.0").returncode, 0)
+        changelog = (root / "CHANGELOG.md")
+        changelog.write_text("## [0.5.0] - 2026-12-31\n\n### Known limitations\n\n- None.\n")
+        result = self.run_script(root, "_gates", "0.5.0")
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+
+    def test_gates_fail_on_constraint_mismatch(self):
+        root = self.make_fixture()
+        cargo = root / "Cargo.toml"
+        cargo.write_text(cargo.read_text().replace("0.4.0", "0.5.0"))
+        result = self.run_script(root, "_gates", "0.5.0")
+        self.assertNotEqual(result.returncode, 0)
+
+
+class NotesCompleteTest(PrepareFixtureMixin):
+    def make_changelog(self, section_body):
+        root = self.make_fixture()
+        (root / "CHANGELOG.md").write_text(
+            f"## [0.5.0] - 2026-12-31\n\n{section_body}\n\n## [0.4.0] - 2026-12-20\n\nOld.\n")
+        return root
+
+    def test_fails_while_placeholder_present(self):
+        root = self.make_changelog(
+            "### Fixed\n\n- Something.\n\n### Known limitations\n\n- TODO: fill before merge.")
+        self.assertNotEqual(self.run_script(root, "_notes_complete", "0.5.0").returncode, 0)
+
+    def test_fails_without_known_limitations(self):
+        root = self.make_changelog("### Fixed\n\n- Something.")
+        self.assertNotEqual(self.run_script(root, "_notes_complete", "0.5.0").returncode, 0)
+
+    def test_passes_when_filled(self):
+        root = self.make_changelog(
+            "### Fixed\n\n- Something.\n\n### Known limitations\n\n- None.")
+        result = self.run_script(root, "_notes_complete", "0.5.0")
+        self.assertEqual(result.returncode, 0, result.stderr)
+
+
 if __name__ == "__main__":
     unittest.main()

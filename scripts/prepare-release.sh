@@ -169,6 +169,84 @@ cmd_changelog() {
     ok "CHANGELOG section [${version}] generated (previous: ${prev_version})"
 }
 
+assert_count() {
+    # assert_count <file> <expected> <ERE> — hard-fail unless the file holds
+    # exactly the expected number of matches.
+    local file="$1" expected="$2" pattern="$3" n
+    need_file "${file}"
+    n=$(grep -cE -- "${pattern}" "${file}" || true)
+    ((n == expected)) || fail "${file}: expected ${expected} match(es) for /${pattern}/, found ${n}"
+}
+
+replace_literal() {
+    # replace_literal <file> <old> <new> — literal, all occurrences.
+    perl -pi -e 'BEGIN { $o = shift @ARGV; $n = shift @ARGV } s/\Q$o\E/$n/g' "$2" "$3" "$1"
+}
+
+cmd_bump() {
+    local old="$1" new="$2"
+    local old_re="${old//./\\.}"
+
+    # Spot 1: Cargo.toml workspace version — line-anchored so dependency
+    # tables pinning the same version are untouched.
+    assert_count "Cargo.toml" 1 "^version = \"${old_re}\"\$"
+    perl -pi -e "s/^version = \"\Q${old}\E\"/version = \"${new}\"/" "Cargo.toml"
+
+    # Spots 2-5: the ext-rabbit_rs caret constraint.
+    assert_count "packages/laravel-queue/src/RabbitMqServiceProvider.php" 1 "\^${old_re}"
+    replace_literal "packages/laravel-queue/src/RabbitMqServiceProvider.php" "^${old}" "^${new}"
+    assert_count "packages/laravel-queue/src/Support/ExtensionConstraint.php" 1 "\^${old_re}"
+    replace_literal "packages/laravel-queue/src/Support/ExtensionConstraint.php" "^${old}" "^${new}"
+    assert_count "packages/laravel-queue/composer.json" 1 "\^${old_re}"
+    replace_literal "packages/laravel-queue/composer.json" "^${old}" "^${new}"
+    assert_count "docs/reference.md" 5 "\^${old_re}"
+    replace_literal "docs/reference.md" "^${old}" "^${new}"
+
+    # Spot 6: README install-images version-pinned example.
+    assert_count "README.md" 1 "v${old_re}-php"
+    replace_literal "README.md" "v${old}-php" "v${new}-php"
+
+    ok "six release spots bumped ${old} -> ${new} (run cargo update -w in the main mode)"
+}
+
+cargo_workspace_version() {
+    grep '^version' Cargo.toml | head -1 | cut -d'"' -f2
+}
+
+laravel_ext_constraint() {
+    sed -n "s/.*EXTENSION_CONSTRAINT = '\([^']*\)'.*/\1/p" \
+        packages/laravel-queue/src/RabbitMqServiceProvider.php
+}
+
+cmd_gates() {
+    local version="$1" got
+    got=$(cargo_workspace_version)
+    [[ "${got}" == "${version}" ]] || fail "gate 1: Cargo.toml version (${got}) != ${version}"
+    ok "gate 1: Cargo.toml version matches ${version}"
+
+    got=$(laravel_ext_constraint)
+    [[ "${got}" == "^${version}" ]] || fail "gate 2: EXTENSION_CONSTRAINT (${got}) != ^${version}"
+    ok "gate 2: EXTENSION_CONSTRAINT matches ^${version}"
+
+    bash "${SCRIPT_DIR}/release-notes.sh" "${version}" CHANGELOG.md > /dev/null \
+        || fail "gate 3: missing or empty CHANGELOG entry for ${version}"
+    ok "gate 3: CHANGELOG entry for ${version} extractable"
+}
+
+cmd_notes_complete() {
+    local version="$1" notes
+    need_file "CHANGELOG.md"
+    if ! notes=$(bash "${SCRIPT_DIR}/release-notes.sh" "${version}" CHANGELOG.md); then
+        fail "no CHANGELOG entry for ${version}"
+    fi
+    grep -q '^### Known limitations' <<<"${notes}" \
+        || fail "notes for ${version}: missing '### Known limitations' section"
+    if grep -q 'TODO: fill before merge' <<<"${notes}"; then
+        fail "notes for ${version}: Known limitations still contains the placeholder"
+    fi
+    ok "notes for ${version} are editorially complete"
+}
+
 usage() {
     cat >&2 <<EOF
 Usage: prepare-release.sh [--dry-run|--no-pr|--ci] [--version X.Y.Z]
@@ -191,8 +269,17 @@ main() {
             [[ $# -eq 4 ]] || usage
             cmd_changelog "$2" "$3" "$4"
             ;;
-        _bump|_gates|_notes_complete)
-            fail "subcommand '$1' not implemented yet"
+        _bump)
+            [[ $# -eq 3 ]] || usage
+            cmd_bump "$2" "$3"
+            ;;
+        _gates)
+            [[ $# -eq 2 ]] || usage
+            cmd_gates "$2"
+            ;;
+        _notes_complete)
+            [[ $# -eq 2 ]] || usage
+            cmd_notes_complete "$2"
             ;;
         --dry-run|--no-pr|--ci)
             fail "mode '${1}' not implemented yet"
