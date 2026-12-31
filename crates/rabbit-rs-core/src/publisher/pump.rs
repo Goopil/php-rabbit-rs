@@ -531,7 +531,7 @@ mod tests {
             timeout(Duration::from_secs(1), pump.flush()).await.is_err(),
             "flush must not resolve while the gated publish has not reached the transport"
         );
-        assert!(publish_requests(&transport).is_empty());
+        assert_eq!(publish_requests(&transport).len(), 0);
 
         // Releasing the gate hands the publish to the transport and lets the
         // barrier drain finish: a fresh flush must then resolve promptly.
@@ -556,7 +556,7 @@ mod tests {
             .expect("flush must not hang without a channel")
             .expect("flush must succeed after draining, even without a channel");
 
-        assert!(publish_requests(&transport).is_empty());
+        assert_eq!(publish_requests(&transport).len(), 0);
     }
 
     #[tokio::test(start_paused = true)]

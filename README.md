@@ -200,7 +200,7 @@ Anything else — wrong credentials surface as `ACCESS-REFUSED`, an unreachable 
 | Native extension | `ext-rabbit_rs` as a Composer suggestion (version range declared in the driver's `composer.json`): `composer install` succeeds without it, and connections fail at resolution with a typed error until you `pie install goopil/rabbit-rs-native` |
 | Delivery | At-least-once in the confirmed delivery path; duplicates are possible and redelivery counters provide partial signals |
 
-- **Rust** 1.98.1 (contributors only — see [Contributing](#contributing))
+- **Rust** 1.99.1 (contributors only — see [Contributing](#contributing))
 
 ### Compatibility tiers
 
