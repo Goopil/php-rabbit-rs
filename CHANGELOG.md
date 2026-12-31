@@ -6,15 +6,53 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 Releases `v0.0.1` and `v0.0.2` predate this changelog; their tags remain available in the repository.
 
-## [Unreleased]
+## [0.5.0] - 2026-12-31
+
+### Added
+
+- PHP 8.6 release distribution: the PIE matrix grows from 36 to 45 cells
+  (PHP 8.2–8.6 × x86_64/arm64 × glibc/musl × NTS/ZTS, plus 5 macOS arm64
+  NTS cells) — 135 release assets. The 8.6 NTS cells pin the dedicated
+  `php:8.6-nts*` base images (the default 8.6 `cli`/`fpm`/`apache` tags
+  alias the ZTS build), and the release `verify-pie-install` stage
+  covers 8.6 natively (glibc x86_64) and through the 8.6 ZTS docker cell
+  (#395).
+- PHP 8.6 Docker install images (`latest-php8.6`, `-alpine` variants and
+  version-pinned tags), built over the NTS 8.6 bases.
+- PHP 8.6 full-integration leg in the functional matrix: the Rust and
+  Laravel integration suites run on glibc x86_64 PHP 8.6 on every commit.
 
 ### Fixed
 
+- Scope the install-image floating tags to one libc: glibc jobs publish
+  the unsuffixed `latest-phpN` tags and musl jobs the `-alpine` variants,
+  so whichever libc pushed last can no longer silently retag the other
+  libc's name (pre-existing since the first install images).
 - Reject invalid AMQP short strings with configuration errors before encoding,
   including nested header keys, vhosts, generated consumer tags, expanded
   route binding keys, route exchange names and dead-letter destinations;
   overlong inputs no longer panic and invalid derived names no longer
   permanently fail a shared broker connection.
+
+### Changed
+
+- Homebrew release tooling downloads and checksums the PHP 8.6 darwin
+  artifact on every release and updates the tap formula's `php86`
+  resource block when the formula carries it.
+
+### Known limitations
+
+- The Homebrew tap formula anchors PHP 8.4/8.5; PHP 8.6 macOS users
+  install via PIE. Adding 8.6 to the formula means re-anchoring its
+  PHP dependency, not seeding a block, so it stays out of this release.
+- PHP 8.6 musl/arm64 release cells are build-only: the runtime paths are
+  shared with the 8.4-proven cells, and the nightly Docker smokes stay
+  pinned to PHP 8.4.
+- Nightly 8.6 certification covers FrankenPHP and the glibc x86_64
+  integration leg; the RoadRunner, OpenSwoole and Swoole 8.6 legs are
+  deferred upstream (Laravel 12 `create_sid()` incompatibility fixed in
+  Laravel 13; Swoole's hard PHP 8.5 cap) and reopen as those dependencies
+  move.
 
 ## [0.4.0] - 2026-12-20
 
