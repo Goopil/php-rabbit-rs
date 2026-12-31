@@ -212,7 +212,7 @@ Three tiers, from strongest to weakest guarantee — don't infer one from anothe
 | **Supported** — pre-compiled binaries shipped per release, load-smoked and attested; the runtime path is shared with a CI-proven sibling | 8.2–8.5 (NTS + ZTS on Linux, NTS on macOS) | 12, 13 | Linux x86_64/arm64 × glibc/musl; macOS ARM64 | RabbitMQ 4.2.9+ |
 | **Should work** — no binaries, untested by us | 8.2+ (source build) | 12, 13 (enforced by Composer) | anything the source builds on | any AMQP 0-9-1 broker implementing the RabbitMQ extensions your config needs — the default safe mode requires publisher confirms |
 
-PHP 8.6 is CI-tested but its release artifacts ship once upstream publishes NTS 8.6 base images. What each shipped cell is proven for at the broker level (functional vs build-only) is detailed in the [distribution model](docs/reference.md#distribution-model).
+PHP 8.6 is CI-tested but its pre-compiled binaries are not distributed yet — they ship in the next dedicated release. What each shipped cell is proven for at the broker level (functional vs build-only) is detailed in the [distribution model](docs/reference.md#distribution-model).
 
 ## Distribution channels
 
