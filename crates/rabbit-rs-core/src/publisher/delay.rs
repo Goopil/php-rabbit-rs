@@ -187,10 +187,7 @@ pub(crate) async fn ensure_delay_topology(
             // reason to suspend the publisher: fail the single message
             // terminally so the actor stays ready.
             Err(error) => {
-                return Err(PublishError::new(
-                    PublishErrorKind::Transport,
-                    error.to_string(),
-                ));
+                return Err(PublishError::from_transport(error));
             }
         }
     }
@@ -204,10 +201,7 @@ pub(crate) async fn ensure_delay_topology(
             }
             // Same contract as the delayed-exchange declare above.
             Err(error) => {
-                return Err(PublishError::new(
-                    PublishErrorKind::Transport,
-                    error.to_string(),
-                ));
+                return Err(PublishError::from_transport(error));
             }
         }
     }

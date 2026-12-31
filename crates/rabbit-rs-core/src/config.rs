@@ -12,6 +12,7 @@ use sha2::{Digest, Sha256};
 
 use crate::error::ConfigError;
 use crate::transport::QueueKind;
+use crate::transport::validation::{SHORT_STRING_ERROR, is_valid_short_string};
 
 /// A `RabbitMQ` network endpoint.
 #[derive(Clone, Debug, Deserialize, Eq, Ord, PartialEq, PartialOrd)]
@@ -676,7 +677,10 @@ impl Config {
         self.workers
             .sort_unstable_by(|left, right| left.name.cmp(&right.name));
 
-        Self::validate_routes(&self.routes, &broker_names)?;
+        Self::validate_routes(&self.routes, self.topology_mode, &broker_names)?;
+        Self::validate_route_bindings(&self.routes, self.topology_mode, &self.workers)?;
+
+        Self::validate_dead_letter(self.dead_letter.as_ref(), self.topology_mode)?;
 
         Self::validate_delay(&self.delay)?;
 
@@ -774,9 +778,12 @@ impl Config {
 
     /// Publish routes must name an existing broker: a route pointing at a
     /// broker that never connects would declare its exchange on nothing and
-    /// bind no queue.
+    /// bind no queue. Route exchanges are declared (Declare) or passively
+    /// verified (Verify) from the compiled plan, so an exchange name over
+    /// the AMQP short-string bound fails here instead of at the transport.
     fn validate_routes(
         routes: &BTreeMap<String, RouteConfig>,
+        topology_mode: TopologyMode,
         broker_names: &HashSet<&str>,
     ) -> Result<(), ConfigError> {
         for (name, route) in routes {
@@ -786,6 +793,133 @@ impl Config {
                     "references an unknown broker",
                 ));
             }
+            if topology_mode != TopologyMode::External && !is_valid_short_string(&route.exchange) {
+                return Err(ConfigError::new(
+                    format!("routes.{name}.exchange"),
+                    SHORT_STRING_ERROR,
+                ));
+            }
+        }
+        Ok(())
+    }
+
+    /// Expanded route bindings only exist in Declare mode: the reconciler
+    /// applies bindings there and nowhere else, so a `{queue}`-resolved key
+    /// over the AMQP short-string bound is rejected at configuration time
+    /// instead of failing `bind_queue` and permanently failing the shared
+    /// pool.
+    fn validate_route_binding(
+        routes: &BTreeMap<String, RouteConfig>,
+        topology_mode: TopologyMode,
+        queue: &str,
+        broker: &str,
+    ) -> Result<(), ConfigError> {
+        if topology_mode != TopologyMode::Declare {
+            return Ok(());
+        }
+        for (name, route) in routes {
+            if route.exchange.is_empty() || route.broker != broker {
+                continue;
+            }
+            let occurrences = route.routing_key.matches("{queue}").count();
+            if Self::expanded_key_overflows(&route.routing_key, occurrences, queue) {
+                return Err(ConfigError::new(
+                    format!("routes.{name}.routing_key"),
+                    "the expanded binding key must contain at most 255 UTF-8 bytes and no NUL: \
+                     the '{queue}' template resolves every hosted subscription queue name into \
+                     this route's binding key",
+                ));
+            }
+        }
+        Ok(())
+    }
+
+    /// Config-wide variant of [`Self::validate_route_binding`]: routes are
+    /// the outer loop so the `{queue}` occurrence count — whose substring
+    /// search dominates the check — is computed once per route instead of
+    /// once per route and subscription pair.
+    fn validate_route_bindings(
+        routes: &BTreeMap<String, RouteConfig>,
+        topology_mode: TopologyMode,
+        workers: &[WorkerProfile],
+    ) -> Result<(), ConfigError> {
+        if topology_mode != TopologyMode::Declare {
+            return Ok(());
+        }
+        for (name, route) in routes {
+            if route.exchange.is_empty() {
+                continue;
+            }
+            let occurrences = route.routing_key.matches("{queue}").count();
+            for worker in workers {
+                for subscription in &worker.subscriptions {
+                    if subscription.broker != route.broker {
+                        continue;
+                    }
+                    if Self::expanded_key_overflows(
+                        &route.routing_key,
+                        occurrences,
+                        &subscription.queue,
+                    ) {
+                        return Err(ConfigError::new(
+                            format!("routes.{name}.routing_key"),
+                            "the expanded binding key must contain at most 255 UTF-8 bytes and no NUL: \
+                             the '{queue}' template resolves every hosted subscription queue name into \
+                             this route's binding key",
+                        ));
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Overflow test for a `{queue}`-expanded binding key, without
+    /// materializing the expansion: every occurrence contributes the queue
+    /// name instead of the template, and the template bytes it replaces
+    /// cannot exceed the template length, so the subtraction cannot
+    /// underflow.
+    fn expanded_key_overflows(routing_key: &str, occurrences: usize, queue: &str) -> bool {
+        let expanded_len =
+            routing_key.len() - "{queue}".len() * occurrences + queue.len() * occurrences;
+        expanded_len > u8::MAX as usize
+            || routing_key.as_bytes().contains(&0)
+            || queue.as_bytes().contains(&0)
+    }
+
+    /// Dead-letter destinations are declared (Declare) or verified (Verify)
+    /// whenever the dead-letter topology is enabled; External applies
+    /// nothing. `routing_key: None` resolves to each subscription's
+    /// (already validated) queue name, so only the configured values can
+    /// overflow the AMQP short-string bound.
+    fn validate_dead_letter(
+        dead_letter: Option<&DeadLetterConfig>,
+        topology_mode: TopologyMode,
+    ) -> Result<(), ConfigError> {
+        let Some(dead_letter) = dead_letter.filter(|dead_letter| dead_letter.enabled) else {
+            return Ok(());
+        };
+        if topology_mode == TopologyMode::External {
+            return Ok(());
+        }
+        for (field, value) in [
+            ("exchange", &dead_letter.exchange),
+            ("queue", &dead_letter.queue),
+        ] {
+            if !is_valid_short_string(value) {
+                return Err(ConfigError::new(
+                    format!("dead_letter.{field}"),
+                    SHORT_STRING_ERROR,
+                ));
+            }
+        }
+        if let Some(routing_key) = &dead_letter.routing_key
+            && !is_valid_short_string(routing_key)
+        {
+            return Err(ConfigError::new(
+                "dead_letter.routing_key",
+                SHORT_STRING_ERROR,
+            ));
         }
         Ok(())
     }
@@ -818,6 +952,26 @@ impl Config {
         Ok(())
     }
 
+    /// The consumer tag derived at consume time as
+    /// `rabbit-rs.{subscription.name}` (consumer/set.rs) must stay a valid
+    /// AMQP short string: a tag over the bound would fail `basic.consume`
+    /// and permanently fail the shared pool. The path stays bounded so the
+    /// diagnostic never echoes the oversized name.
+    fn validate_generated_consumer_tag(worker_name: &str, name: &str) -> Result<(), ConfigError> {
+        // `rabbit-rs.` is ASCII, so the tag overflows or contains NUL only
+        // through the name; the check stays allocation-free because it runs
+        // for every subscription of every validated configuration.
+        const TAG_PREFIX: &str = "rabbit-rs.";
+        if u8::try_from(name.len() + TAG_PREFIX.len()).is_ok() && !name.as_bytes().contains(&0) {
+            return Ok(());
+        }
+        Err(ConfigError::new(
+            format!("workers.{worker_name}.subscriptions.name"),
+            "subscription name is too long: the generated consumer tag (\"rabbit-rs.\" \
+             prefix plus the name) must contain at most 255 UTF-8 bytes and no NUL",
+        ))
+    }
+
     fn validate_worker(
         worker: &WorkerProfile,
         broker_names: &HashSet<&str>,
@@ -838,11 +992,18 @@ impl Config {
                     "subscription name must be unique within a worker profile",
                 ));
             }
+            // The consumer tag is derived at consume time as
+            // `rabbit-rs.{subscription.name}` (consumer/set.rs); see
+            // `validate_generated_consumer_tag`.
+            Self::validate_generated_consumer_tag(worker_name, &subscription.name)?;
             if !broker_names.contains(subscription.broker.as_str()) {
                 return Err(ConfigError::new(
                     path + ".broker",
                     "references an unknown broker",
                 ));
+            }
+            if !is_valid_short_string(&subscription.queue) {
+                return Err(ConfigError::new(path + ".queue", SHORT_STRING_ERROR));
             }
             if subscription.weight == 0 {
                 return Err(ConfigError::new(
@@ -1008,6 +1169,12 @@ impl ValidatedConfig {
                 "automatic profile names must carry a queue after __auto__.",
             ));
         }
+        if !is_valid_short_string(queue) {
+            return Err(ConfigError::new(
+                format!("workers.__auto__.subscriptions.{SUBSCRIPTION_NAME}.queue"),
+                SHORT_STRING_ERROR,
+            ));
+        }
         if self.brokers.len() != 1 {
             return Err(ConfigError::new(
                 format!("workers.{profile}.subscriptions.{SUBSCRIPTION_NAME}.broker"),
@@ -1031,6 +1198,12 @@ impl ValidatedConfig {
         };
         let broker_names: HashSet<&str> = self.brokers.iter().map(|b| b.name.as_str()).collect();
         Config::validate_worker(&worker, &broker_names)?;
+        Config::validate_route_binding(
+            self.routes(),
+            self.topology_mode(),
+            queue,
+            &self.brokers[0].name,
+        )?;
         Ok(worker)
     }
 
@@ -1363,10 +1536,10 @@ mod tests {
     use serde_json::json;
 
     use super::{
-        BrokerConfig, Config, ConfigFingerprint, ConsumerConfigSection, Credentials, DelayConfig,
-        Endpoint, PrefetchConfig, PublisherConfigSection, RouteConfig, SafetyMode, SchedulerConfig,
-        SchedulerStrategy, SubscriptionConfig, TlsConfig, TlsVerify, TopologyMode, ValidatedConfig,
-        WorkerProfile,
+        BrokerConfig, Config, ConfigFingerprint, ConsumerConfigSection, Credentials,
+        DeadLetterConfig, DelayConfig, Endpoint, PrefetchConfig, PublisherConfigSection,
+        RouteConfig, SafetyMode, SchedulerConfig, SchedulerStrategy, SubscriptionConfig, TlsConfig,
+        TlsVerify, TopologyMode, ValidatedConfig, WorkerProfile,
     };
     use crate::transport::QueueKind;
     use crate::transport::lapin::connection_uri;
@@ -1434,6 +1607,223 @@ mod tests {
         let error = candidate.validate().unwrap_err();
 
         assert_eq!(error.path(), "workers.main.subscriptions.default.prefetch");
+    }
+
+    #[test]
+    fn subscription_queue_names_obey_amqp_short_string_limits_in_every_topology_mode() {
+        for topology_mode in [
+            TopologyMode::Declare,
+            TopologyMode::Verify,
+            TopologyMode::External,
+        ] {
+            for queue in ["q".repeat(256), "queue\0name".to_owned(), "é".repeat(128)] {
+                let mut candidate = config(vec![Endpoint::new("rabbit.local", 5672)]);
+                candidate.topology_mode = topology_mode;
+                candidate.workers[0].subscriptions[0].queue = queue.clone();
+
+                let Err(error) = candidate.validate() else {
+                    panic!(
+                        "invalid queue short strings must fail configuration ({topology_mode:?})"
+                    );
+                };
+
+                assert_eq!(
+                    error.path(),
+                    "workers.main.subscriptions.default.queue",
+                    "unexpected path for {topology_mode:?}"
+                );
+                assert!(
+                    !error.to_string().contains(&queue),
+                    "diagnostic must not repeat the invalid queue value"
+                );
+            }
+
+            let mut candidate = config(vec![Endpoint::new("rabbit.local", 5672)]);
+            candidate.topology_mode = topology_mode;
+            candidate.workers[0].subscriptions[0].queue = "é".repeat(127) + "a";
+            candidate
+                .validate()
+                .expect("a 255-byte UTF-8 queue name is valid");
+        }
+    }
+
+    #[test]
+    fn subscription_names_keep_the_generated_consumer_tag_within_amqp_limits() {
+        for name in ["n".repeat(246), "bad\0name".to_owned()] {
+            let mut candidate = config(vec![Endpoint::new("rabbit.local", 5672)]);
+            candidate.workers[0].subscriptions[0].name = name.clone();
+
+            let Err(error) = candidate.validate() else {
+                panic!("an overflowing generated consumer tag must fail configuration");
+            };
+
+            assert_eq!(
+                error.path(),
+                "workers.main.subscriptions.name",
+                "the bounded path must not embed the invalid subscription name"
+            );
+            assert!(
+                error.to_string().contains("consumer tag"),
+                "the diagnostic must name the generated consumer tag limit, got: {error}"
+            );
+            assert!(
+                !error.to_string().contains(&name),
+                "diagnostic must not repeat the invalid subscription name"
+            );
+        }
+
+        let mut candidate = config(vec![Endpoint::new("rabbit.local", 5672)]);
+        candidate.workers[0].subscriptions[0].name = "n".repeat(245);
+        candidate
+            .validate()
+            .expect("a 255-byte generated consumer tag is valid");
+    }
+
+    #[test]
+    fn route_exchanges_and_expanded_bindings_obey_amqp_short_string_limits() {
+        let events_route = |exchange: String, routing_key: &str| RouteConfig {
+            broker: "default".to_owned(),
+            exchange,
+            routing_key: routing_key.to_owned(),
+        };
+
+        // An expanded binding key over the AMQP bound fails configuration in
+        // Declare mode, where the reconciler binds every hosted queue.
+        let mut candidate = config(vec![Endpoint::new("rabbit.local", 5672)]);
+        candidate.workers[0].subscriptions[0].queue = "q".repeat(250);
+        candidate.routes.insert(
+            "events".to_owned(),
+            events_route("events".to_owned(), "events.{queue}"),
+        );
+
+        let Err(error) = candidate.validate() else {
+            panic!("an overflowing expanded binding key must fail configuration");
+        };
+        assert_eq!(error.path(), "routes.events.routing_key");
+        assert!(
+            !error.to_string().contains(&"q".repeat(250)),
+            "diagnostic must not repeat the expanded binding value"
+        );
+
+        // External mode never binds: the same configuration stays valid.
+        let mut candidate = config(vec![Endpoint::new("rabbit.local", 5672)]);
+        candidate.topology_mode = TopologyMode::External;
+        candidate.workers[0].subscriptions[0].queue = "q".repeat(250);
+        candidate.routes.insert(
+            "events".to_owned(),
+            events_route("events".to_owned(), "events.{queue}"),
+        );
+        candidate
+            .validate()
+            .expect("external mode never applies route bindings");
+
+        // A 255-byte expanded key sits exactly at the bound.
+        let mut candidate = config(vec![Endpoint::new("rabbit.local", 5672)]);
+        candidate.workers[0].subscriptions[0].queue = "q".repeat(255);
+        candidate.routes.insert(
+            "events".to_owned(),
+            events_route("events".to_owned(), "{queue}"),
+        );
+        candidate
+            .validate()
+            .expect("a 255-byte expanded binding key is valid");
+
+        // The route exchange itself is declared (Declare) or passively
+        // verified (Verify); both must reject an overflow at config time.
+        for topology_mode in [TopologyMode::Declare, TopologyMode::Verify] {
+            let mut candidate = config(vec![Endpoint::new("rabbit.local", 5672)]);
+            candidate.topology_mode = topology_mode;
+            candidate.routes.insert(
+                "events".to_owned(),
+                events_route("e".repeat(256), "{queue}"),
+            );
+
+            let Err(error) = candidate.validate() else {
+                panic!("an overflowing route exchange must fail configuration ({topology_mode:?})");
+            };
+            assert_eq!(
+                error.path(),
+                "routes.events.exchange",
+                "unexpected path for {topology_mode:?}"
+            );
+            assert!(
+                !error.to_string().contains(&"e".repeat(256)),
+                "diagnostic must not repeat the invalid exchange value ({topology_mode:?})"
+            );
+        }
+    }
+
+    #[test]
+    fn dead_letter_destinations_obey_amqp_short_string_limits() {
+        for (field, value) in [
+            ("exchange", "s".repeat(256)),
+            ("queue", "s".repeat(256)),
+            ("routing_key", "s".repeat(256)),
+            ("exchange", "bad\0value".to_owned()),
+            ("queue", "bad\0value".to_owned()),
+            ("routing_key", "bad\0value".to_owned()),
+        ] {
+            // Enabled: the destinations are declared or verified from the
+            // compiled plan, so every overflow fails configuration.
+            let mut candidate = config(vec![Endpoint::new("rabbit.local", 5672)]);
+            let mut dead_letter = DeadLetterConfig {
+                enabled: true,
+                exchange: "dead".to_owned(),
+                queue: "dead-letters".to_owned(),
+                routing_key: None,
+            };
+            match field {
+                "exchange" => dead_letter.exchange = value.clone(),
+                "queue" => dead_letter.queue = value.clone(),
+                _ => dead_letter.routing_key = Some(value.clone()),
+            }
+            candidate.dead_letter = Some(dead_letter);
+
+            let Err(error) = candidate.validate() else {
+                panic!("an invalid dead-letter destination must fail configuration ({field})");
+            };
+            assert_eq!(
+                error.path(),
+                format!("dead_letter.{field}"),
+                "unexpected path for {field}"
+            );
+            assert!(
+                !error.to_string().contains(&value),
+                "diagnostic must not repeat the invalid dead-letter value ({field})"
+            );
+
+            // Disabled: the dead-letter topology never materializes, so the
+            // same values stay valid.
+            let mut candidate = config(vec![Endpoint::new("rabbit.local", 5672)]);
+            let mut disabled = DeadLetterConfig {
+                enabled: false,
+                exchange: "dead".to_owned(),
+                queue: "dead-letters".to_owned(),
+                routing_key: None,
+            };
+            match field {
+                "exchange" => disabled.exchange = value.clone(),
+                "queue" => disabled.queue = value.clone(),
+                _ => disabled.routing_key = Some(value.clone()),
+            }
+            candidate.dead_letter = Some(disabled);
+            candidate
+                .validate()
+                .expect("disabled dead letters are never materialized");
+        }
+
+        // The default routing key falls back to each subscription's
+        // (already validated) queue name.
+        let mut candidate = config(vec![Endpoint::new("rabbit.local", 5672)]);
+        candidate.dead_letter = Some(DeadLetterConfig {
+            enabled: true,
+            exchange: "dead".to_owned(),
+            queue: "dead-letters".to_owned(),
+            routing_key: None,
+        });
+        candidate
+            .validate()
+            .expect("routing_key None falls back to the validated queue name");
     }
 
     fn prefetch_candidate_json() -> serde_json::Value {

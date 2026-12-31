@@ -362,7 +362,7 @@ impl ClientPool {
                         outcomes[original_index] = Some(Ok(outcome));
                     }
                     Err(client_err) if blind => {
-                        // Only a closed pump can fail a blind hand-off. Fail
+                        // A rejected hand-off leaves later requests unadmitted. Fail
                         // the batch immediately: un-enqueued requests stay
                         // with the caller, which re-buffers a conservative
                         // superset (Task 1 contract).
@@ -1020,10 +1020,13 @@ impl ClientPool {
                 return Ok(value);
             }
             match coordinator.state() {
-                crate::recovery::ConnectionState::FailedPermanent { reason, .. } => {
-                    return Err(ClientError::transport(&TransportError::connection(
-                        format!("broker connection failed permanently: {reason}"),
-                    )));
+                crate::recovery::ConnectionState::FailedPermanent { kind, reason } => {
+                    return Err(ClientError::transport(
+                        &crate::pool::recovery_coordinator::transport_error_from_kind(
+                            kind,
+                            format!("broker connection failed permanently: {reason}"),
+                        ),
+                    ));
                 }
                 crate::recovery::ConnectionState::Closed => {
                     return Err(ClientError::closed());
@@ -1177,13 +1180,17 @@ impl ClientPool {
                 // the slot's own readiness signal and any state transition
                 // (terminal failures must fail fast, not at the timeout).
                 let observed = coordinator.state();
-                if let crate::recovery::ConnectionState::FailedPermanent { reason, .. } = observed {
+                if let crate::recovery::ConnectionState::FailedPermanent { kind, reason } = observed
+                {
                     // Same contract as the consumer/admin readiness wait
                     // (issue #285): surface the pool's published reason — the
                     // actual refusal text — not a bare state notice.
-                    return Err(ClientError::transport(&TransportError::connection(
-                        format!("broker connection failed permanently: {reason}"),
-                    )));
+                    return Err(ClientError::transport(
+                        &crate::pool::recovery_coordinator::transport_error_from_kind(
+                            kind,
+                            format!("broker connection failed permanently: {reason}"),
+                        ),
+                    ));
                 }
                 if matches!(observed, crate::recovery::ConnectionState::Closed) {
                     return Err(ClientError::closed());
@@ -1377,6 +1384,13 @@ impl ClientError {
 
     fn publish(error: &PublishError) -> Self {
         let kind = match error.kind() {
+            PublishErrorKind::Transport
+                if error
+                    .transport_source()
+                    .is_some_and(|source| source.kind() == TransportErrorKind::Configuration) =>
+            {
+                ClientErrorKind::Configuration
+            }
             PublishErrorKind::Backpressure => ClientErrorKind::Backpressure,
             PublishErrorKind::Closed => ClientErrorKind::Closed,
             PublishErrorKind::Transport => ClientErrorKind::Transport,
@@ -1389,11 +1403,24 @@ impl ClientError {
     }
 
     fn transport(error: &TransportError) -> Self {
-        Self::new(ClientErrorKind::Transport, error.to_string())
+        let kind = if error.kind() == TransportErrorKind::Configuration {
+            ClientErrorKind::Configuration
+        } else {
+            ClientErrorKind::Transport
+        };
+        Self::new(kind, error.to_string())
     }
 
     fn consumer(error: &ConsumerError) -> Self {
-        Self::new(ClientErrorKind::Consumer, error.to_string())
+        let kind = if error
+            .transport_source()
+            .is_some_and(|source| source.kind() == TransportErrorKind::Configuration)
+        {
+            ClientErrorKind::Configuration
+        } else {
+            ClientErrorKind::Consumer
+        };
+        Self::new(kind, error.to_string())
     }
 }
 
@@ -1407,8 +1434,40 @@ impl Error for ClientError {}
 
 #[cfg(test)]
 mod tests {
-    use super::delay_plugin_absent;
+    use super::{ClientError, ClientErrorKind, delay_plugin_absent};
+    use crate::consumer::ConsumerError;
+    use crate::publisher::PublishError;
     use crate::transport::TransportError;
+
+    #[test]
+    fn transport_configuration_errors_keep_their_client_classification() {
+        let error = TransportError::config("properties.message_id: invalid");
+        assert_eq!(
+            ClientError::transport(&error).kind(),
+            ClientErrorKind::Configuration
+        );
+        assert_eq!(
+            ClientError::publish(&PublishError::from_transport(error.clone())).kind(),
+            ClientErrorKind::Configuration
+        );
+        assert_eq!(
+            ClientError::consumer(&ConsumerError::from_transport(error)).kind(),
+            ClientErrorKind::Configuration
+        );
+        let ordinary = TransportError::connection("disconnected");
+        assert_eq!(
+            ClientError::transport(&ordinary).kind(),
+            ClientErrorKind::Transport
+        );
+        assert_eq!(
+            ClientError::publish(&PublishError::from_transport(ordinary.clone())).kind(),
+            ClientErrorKind::Transport
+        );
+        assert_eq!(
+            ClientError::consumer(&ConsumerError::from_transport(ordinary)).kind(),
+            ClientErrorKind::Consumer
+        );
+    }
 
     /// The delay-plugin verdict keys on the AMQP reply code the transport
     /// extracted from the broker's exception, never on the Display text: a

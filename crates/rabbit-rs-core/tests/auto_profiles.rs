@@ -126,6 +126,92 @@ async fn synthesis_bound_is_enforced() {
 }
 
 #[tokio::test(start_paused = true)]
+async fn invalid_auto_queue_names_fail_before_transport_or_profile_registration() {
+    let transport = Arc::new(MockTransport::default());
+    let config = single_worker_config(TopologyMode::External, worker_on("orders"));
+    let pool = ClientPool::new(config, transport.clone());
+
+    for queue in ["q".repeat(256), "queue\0name".to_owned(), "é".repeat(128)] {
+        let profile = format!("__auto__.{queue}");
+        let Err(error) = pool.consumer(&profile).await else {
+            panic!("invalid queue short string must be rejected before consume");
+        };
+
+        assert_eq!(error.kind(), ClientErrorKind::Configuration, "got: {error}");
+        assert!(
+            error
+                .to_string()
+                .contains("workers.__auto__.subscriptions.auto.queue"),
+            "error must identify the invalid queue field, got: {error}"
+        );
+        assert!(
+            !error.to_string().contains(&queue),
+            "error path must not duplicate the dynamic queue name"
+        );
+        assert!(
+            transport.operations().is_empty(),
+            "invalid names must not reach transport"
+        );
+    }
+
+    let valid_queue = "é".repeat(127) + "a";
+    let consumer = pool
+        .consumer(&format!("__auto__.{valid_queue}"))
+        .await
+        .expect("a 255-byte UTF-8 queue name remains valid");
+    drop(consumer);
+}
+
+#[tokio::test(start_paused = true)]
+async fn invalid_auto_route_bindings_fail_before_transport_or_profile_registration() {
+    let transport = Arc::new(MockTransport::default());
+    let config = Arc::new(
+        Config {
+            brokers: vec![broker("main")],
+            workers: vec![worker_on("orders")],
+            topology_mode: TopologyMode::Declare,
+            routes: BTreeMap::from([(
+                "events".to_owned(),
+                rabbit_rs_core::config::RouteConfig {
+                    broker: "main".to_owned(),
+                    exchange: "events".to_owned(),
+                    routing_key: "events.{queue}".to_owned(),
+                },
+            )]),
+            delay: DelayConfig::default(),
+            dead_letter: None,
+            delivery_limit: None,
+            publisher: PublisherConfigSection::default(),
+            consumer: ConsumerConfigSection::default(),
+            queue_type: QueueKind::Quorum,
+            queue_durable: true,
+        }
+        .validate()
+        .expect("valid config"),
+    );
+    let pool = ClientPool::new(config, transport.clone());
+
+    let queue = "q".repeat(250);
+    let Err(error) = pool.consumer(&format!("__auto__.{queue}")).await else {
+        panic!("an overflowing expanded route binding must be rejected before consume");
+    };
+
+    assert_eq!(error.kind(), ClientErrorKind::Configuration, "got: {error}");
+    assert!(
+        error.to_string().contains("routes."),
+        "error must identify the offending route, got: {error}"
+    );
+    assert!(
+        !error.to_string().contains(&queue),
+        "error must not echo the expanded binding value"
+    );
+    assert!(
+        transport.operations().is_empty(),
+        "invalid expanded bindings must not reach transport"
+    );
+}
+
+#[tokio::test(start_paused = true)]
 async fn verify_mode_does_not_declare_auto_queues() {
     let transport = Arc::new(MockTransport::default());
     let config = single_worker_config(TopologyMode::Verify, worker_on("orders"));
