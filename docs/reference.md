@@ -555,7 +555,7 @@ Installing the Rabbit RS native extension and the Laravel queue driver.
 - PHP 8.2, 8.3, 8.4, or 8.5 (NTS and ZTS on Linux; NTS only on macOS — ZTS deferred, see [Thread safety](#thread-safety))
 - Linux x86_64 or ARM64 (glibc or musl), or macOS Apple Silicon
 - RabbitMQ 4.2.9 or newer (reachable from your PHP process — the CI lab runs 4.2.9)
-- [PIE](https://github.com/php/pie) 1.4.10+ for extension installation (the version the release pipeline validates against)
+- [PIE](https://github.com/php/pie) 1.6.4+ for extension installation (the version the release pipeline validates against)
 - [Composer](https://getcomposer.org) for the Laravel queue driver
 
 > **macOS** (Apple Silicon) installs through PIE like Linux — `composer.json` declares `os-families: ["linux", "darwin"]` — and the release pipeline validates the macOS `pie install` path on an Apple Silicon runner. Homebrew remains an alternative channel (see [How pre-packaged binaries work](#how-pre-packaged-binaries-work)). Windows is not supported in V1.
@@ -819,7 +819,7 @@ php_rabbit_rs-v1.2.0_php8.4-x86_64-linux-glibc-zts.zip
 php_rabbit_rs-v1.2.0_php8.5-arm64-darwin-bsdlibc-nts.zip
 ```
 
-Every artifact carries an **explicit** thread-safety suffix (`-nts` or `-zts`). PIE (1.4.10+, the version the release pipeline validates) resolves NTS assets matched either with or without the `-nts` suffix (and requires `-zts` for ZTS builds); the explicit suffix is the repository convention so that asset names are unambiguous and self-describing. On macOS, PIE derives the `bsdlibc` libc token from its `LibcFlavour` detection (`otool`, shipped with Xcode Command Line Tools, resolves to `bsdlibc`). The authoritative build matrix lives in `.github/workflows/release.yml` (`-${{ matrix.ts }}` appended to every asset name) via the `.github/actions/package-release-asset` composite action; `release/pie-matrix.json` and `scripts/validate-distribution.sh` check that the distribution metadata matches it.
+Every artifact carries an **explicit** thread-safety suffix (`-nts` or `-zts`). PIE (1.6.4+, the version the release pipeline validates) resolves NTS assets matched either with or without the `-nts` suffix (and requires `-zts` for ZTS builds); the explicit suffix is the repository convention so that asset names are unambiguous and self-describing. On macOS, PIE derives the `bsdlibc` libc token from its `LibcFlavour` detection (`otool`, shipped with Xcode Command Line Tools, resolves to `bsdlibc`). The authoritative build matrix lives in `.github/workflows/release.yml` (`-${{ matrix.ts }}` appended to every asset name) via the `.github/actions/package-release-asset` composite action; `release/pie-matrix.json` and `scripts/validate-distribution.sh` check that the distribution metadata matches it.
 
 macOS artifacts (`arm64-darwin-bsdlibc-nts`) are part of the PIE matrix — `composer.json` declares `os-families: ["linux", "darwin"]`; macOS ZTS is deliberately deferred (see [Thread safety](#thread-safety)). The release pipeline compiles and smoke-loads the macOS builds, and the Homebrew formula (alternative install channel) consumes the same assets, so there is a single name per binary; the formula is audited and install-tested on a macOS ARM64 runner by [`homebrew-formula-test.yml`](../.github/workflows/homebrew-formula-test.yml) (formula-affecting pull requests and manual dispatch). The release pipeline itself does not reinstall through Homebrew on macOS — if that install path regresses, the formula test workflow fails on its next run rather than blocking the release.
 

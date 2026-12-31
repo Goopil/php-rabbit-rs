@@ -492,8 +492,8 @@ jobs:
           # confirm `gh attestation verify --owner php` still passes.
           # The checksum is computed portably: macOS runners (macos cell)
           # ship `shasum`, Linux runners ship `sha256sum`.
-          curl --proto "=https" -fL --output /tmp/pie.phar https://github.com/php/pie/releases/download/1.4.10/pie.phar
-          PIE_SHA256="b88792235c8e80be568436d4cb043b49fd1869c89b64e83d23e2882ae19d70a8"
+          curl --proto "=https" -fL --output /tmp/pie.phar https://github.com/php/pie/releases/download/1.6.4/pie.phar
+          PIE_SHA256="16e87b4e3870dc3045690afaf0b6833dab4af23b418cebd121aedb96ffe1946d"
           if command -v sha256sum >/dev/null 2>&1; then
             ACTUAL_SHA256="$(sha256sum /tmp/pie.phar | awk '{print $1}')"
           else
@@ -572,8 +572,8 @@ jobs:
               fi
               # Same pinned PIE phar as the runner cells; its provenance is
               # attestation-verified there, so the sha256 pin suffices here.
-              curl --proto "=https" -fL --output /tmp/pie.phar https://github.com/php/pie/releases/download/1.4.10/pie.phar
-              echo "b88792235c8e80be568436d4cb043b49fd1869c89b64e83d23e2882ae19d70a8  /tmp/pie.phar" | sha256sum --strict --check -
+              curl --proto "=https" -fL --output /tmp/pie.phar https://github.com/php/pie/releases/download/1.6.4/pie.phar
+              echo "16e87b4e3870dc3045690afaf0b6833dab4af23b418cebd121aedb96ffe1946d  /tmp/pie.phar" | sha256sum --strict --check -
               install -m 0755 /tmp/pie.phar /usr/local/bin/pie
               pie --version
               # Packagist serves the package with a dist URL pointing at the
@@ -627,8 +627,8 @@ jobs:
           # Bump deliberately: update the tag, recompute the checksum
           # (`shasum -a 256 pie.phar` on the tagged asset), and confirm
           # `gh attestation verify --owner php` still passes.
-          curl --proto "=https" -fL --output /tmp/pie.phar https://github.com/php/pie/releases/download/1.4.10/pie.phar
-          echo "b88792235c8e80be568436d4cb043b49fd1869c89b64e83d23e2882ae19d70a8  /tmp/pie.phar" | sha256sum --strict --check -
+          curl --proto "=https" -fL --output /tmp/pie.phar https://github.com/php/pie/releases/download/1.6.4/pie.phar
+          echo "16e87b4e3870dc3045690afaf0b6833dab4af23b418cebd121aedb96ffe1946d  /tmp/pie.phar" | sha256sum --strict --check -
           gh attestation verify --owner php /tmp/pie.phar
           sudo mv /tmp/pie.phar /usr/local/bin/pie
           sudo chmod +x /usr/local/bin/pie
