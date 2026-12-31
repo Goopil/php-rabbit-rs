@@ -258,5 +258,19 @@ class PrepareModeTest(PrepareFixtureMixin):
         self.assertIn("--version", result.stdout + result.stderr)
 
 
+class ReleasePrWorkflowTest(unittest.TestCase):
+    def test_dispatch_workflow_runs_prepare_and_opens_pr(self):
+        workflow = (ROOT / ".github/workflows/release-pr.yml").read_text()
+        self.assertIn("workflow_dispatch", workflow)
+        self.assertIn("contents: write", workflow)
+        self.assertIn("pull-requests: write", workflow)
+        self.assertIn("fetch-depth: 0", workflow)
+        self.assertIn("scripts/prepare-release.sh --ci", workflow)
+        self.assertIn("chore(release): Prepare", workflow)
+        self.assertIn("gh pr create", workflow)
+        self.assertIn("release-pr", workflow)
+        self.assertIn("concurrency", workflow)
+
+
 if __name__ == "__main__":
     unittest.main()

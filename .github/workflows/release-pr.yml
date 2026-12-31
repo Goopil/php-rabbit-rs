@@ -1,0 +1,65 @@
+name: Release PR
+
+# Prepares a release: infers the version from conventional commits, bumps
+# the six release spots, generates the CHANGELOG section and opens the
+# release PR. Merging it triggers release-tag.yml, which tags main and
+# starts the distribution pipeline. See
+# docs/plans/2026-12-31-release-automation-design.md.
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: write
+  pull-requests: write
+
+concurrency:
+  group: release-pr
+  cancel-in-progress: false
+
+jobs:
+  prepare:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout (full history, tags needed by git describe)
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Refuse if a release PR is already open
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          if [[ -n "$(gh pr list --state open --search 'chore(release): Prepare in:title' --json number --jq '.[].number')" ]]; then
+            echo "::error::A release PR is already open — finish or close it before preparing another release."
+            exit 1
+          fi
+
+      - name: Configure git identity
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git config commit.gpgsign false
+
+      - name: Prepare the release
+        run: |
+          bash scripts/prepare-release.sh --ci > "${RUNNER_TEMP}/pr-stdout.txt"
+          VERSION=$(sed -n 's/^PR_VERSION=//p' "${RUNNER_TEMP}/pr-stdout.txt" | tail -1)
+          if [[ -z "${VERSION}" ]]; then
+            echo "::error::prepare-release.sh did not emit PR_VERSION."
+            exit 1
+          fi
+          echo "version=${VERSION}" >> "$GITHUB_OUTPUT"
+        id: prepare
+
+      - name: Open the release PR
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          VERSION: ${{ steps.prepare.outputs.version }}
+        run: |
+          grep -v '^PR_VERSION=' "${RUNNER_TEMP}/pr-stdout.txt" > "${RUNNER_TEMP}/pr-body.md"
+          gh pr create \
+            --base main \
+            --head "chore/release-prepare-${VERSION}" \
+            --title "chore(release): Prepare ${VERSION} distribution" \
+            --body-file "${RUNNER_TEMP}/pr-body.md"
