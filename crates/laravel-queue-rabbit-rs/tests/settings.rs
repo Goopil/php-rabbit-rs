@@ -1,0 +1,94 @@
+//! Tests for `RabbitMqSettings` → core `ValidatedConfig` compilation.
+
+use std::time::Duration;
+
+use laravel_queue_rabbit_rs::RabbitMqSettings;
+use rabbit_rs_core::config::{DelayMode, SafetyMode, TopologyMode};
+use rabbit_rs_core::transport::QueueKind;
+
+fn settings_with_hosts() -> RabbitMqSettings {
+    RabbitMqSettings {
+        hosts: vec![("localhost".to_owned(), 5672)],
+        vhost: "test-vhost".to_owned(),
+        username: "app".to_owned(),
+        password: "s3cret".to_owned(),
+        queue: "jobs".to_owned(),
+        exchange: None,
+        routing_key: None,
+        prefetch: 10,
+        confirm_timeout: Duration::from_secs(5),
+        topology: TopologyMode::Declare,
+        queue_kind: QueueKind::Quorum,
+        tls: None,
+    }
+}
+
+#[test]
+fn compile_maps_settings_to_core_config() {
+    let validated = settings_with_hosts().compile().expect("settings compile");
+
+    let broker = validated
+        .broker("default")
+        .expect("single broker named 'default'");
+    assert_eq!(broker.hosts().len(), 1);
+    assert_eq!(broker.hosts()[0].host(), "localhost");
+    assert_eq!(broker.hosts()[0].port(), 5672);
+    assert_eq!(broker.vhost, "test-vhost");
+
+    let route = validated
+        .routes()
+        .get("jobs")
+        .expect("route named after the default queue");
+    assert_eq!(route.exchange, "");
+    assert_eq!(route.routing_key, "{queue}");
+
+    let worker = validated.worker("jobs").expect("worker profile per queue");
+    assert_eq!(worker.subscriptions.len(), 1);
+    assert_eq!(worker.subscriptions[0].queue, "jobs");
+    assert_eq!(worker.subscriptions[0].prefetch.initial_value(), 10);
+
+    assert_eq!(validated.topology_mode(), TopologyMode::Declare);
+    assert_eq!(validated.queue_type(), QueueKind::Quorum);
+    assert_eq!(validated.publisher().safety, SafetyMode::Safe);
+    assert_eq!(
+        validated.publisher().confirm_timeout,
+        Duration::from_secs(5)
+    );
+    assert_eq!(validated.delay().mode, DelayMode::Ttl);
+}
+
+#[test]
+fn configured_exchange_overrides_default() {
+    let mut settings = settings_with_hosts();
+    settings.exchange = Some("laravel".to_owned());
+    settings.routing_key = Some("jobs.key".to_owned());
+
+    let validated = settings.compile().expect("settings compile");
+    let route = validated.routes().get("jobs").expect("route exists");
+    assert_eq!(route.exchange, "laravel");
+    assert_eq!(route.routing_key, "jobs.key");
+}
+
+#[test]
+fn debug_masks_password() {
+    let settings = settings_with_hosts();
+    let rendered = format!("{settings:?}");
+    assert!(
+        !rendered.contains("s3cret"),
+        "password leaked in Debug: {rendered}"
+    );
+}
+
+#[test]
+fn missing_host_names_field() {
+    let settings = RabbitMqSettings {
+        hosts: Vec::new(),
+        ..settings_with_hosts()
+    };
+
+    let error = settings.compile().expect_err("empty hosts must fail");
+    assert!(
+        error.to_string().to_lowercase().contains("hosts"),
+        "error must identify the offending field: {error}"
+    );
+}
