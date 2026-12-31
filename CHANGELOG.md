@@ -8,6 +8,27 @@ Releases `v0.0.1` and `v0.0.2` predate this changelog; their tags remain availab
 
 ## [Unreleased]
 
+### Added
+
+- `laravel-queue-rabbit-rs`, a RabbitMQ queue driver crate for the Laravel
+  Rust framework, built as a thin adapter over `rabbit-rs-core` (#455):
+  pushes go through confirmed publishes, delays ride the TTL bucket plan
+  (a delay beyond the largest bucket fails explicitly), reservations are
+  recovery-aware with stale settlements reporting `Lost` so the broker
+  redelivers — at-least-once holds. Real-broker integration coverage and
+  cross-stack wire-convention interop tests are gated behind the
+  `integration` feature.
+
+### Fixed
+
+- Route a consumer subscription's delayed release through the queue's
+  compiled route (exchange + `{queue}` routing key) instead of an exchange
+  named like the queue: on default-exchange topologies every positive-delay
+  release was unroutable and the failed settlement acked-and-dropped the
+  job — silent loss with a reported success. Covered by an integration
+  regression test on the Declare + TTL shape both queue drivers compile
+  into (#455).
+
 ## [0.5.0] - 2026-12-31
 
 ### Added
