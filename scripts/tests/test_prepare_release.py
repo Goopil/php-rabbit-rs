@@ -373,6 +373,24 @@ class PrepareModeTest(PrepareFixtureMixin):
         self.assertNotEqual(result.returncode, 0)
         self.assertNotIn("0.5.0", result.stdout)
 
+    def test_fenced_breaking_example_at_end_of_body_is_not_a_footer(self):
+        repo = self.make_git_repo(post_tag_subjects=(
+            "docs: explain release conventions\n"
+            "```text\nBREAKING CHANGE: remove the old API\n```\n",))
+        result = self.run_prepare(repo, "--dry-run")
+        self.assertNotEqual(result.returncode, 0)
+        self.assertNotIn("0.5.0", result.stdout)
+
+    def test_breaking_footer_survives_appended_co_author_trailer(self):
+        # GitHub squash merges append a separate Co-authored-by paragraph
+        # after the PR description: the breaking footer above it still counts.
+        repo = self.make_git_repo(post_tag_subjects=(
+            "fix: update pool\n\nBREAKING CHANGE: remove the old API\n\n"
+            "Co-authored-by: A <a@example.org>\n",))
+        result = self.run_prepare(repo, "--dry-run")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("0.5.0", result.stdout)
+
 
 class ReleasePrWorkflowTest(unittest.TestCase):
     CHECKOUT_PIN = "actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1"

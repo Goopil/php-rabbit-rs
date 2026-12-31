@@ -23,6 +23,47 @@ readonly CONV_RE='^([a-z]+)(\([^)]*\))?(!)?:'
 # line a commit body cannot practically contain.
 readonly COMMIT_SEP='@@@rabbit-rs-commit@@@'
 
+# A conventional-commits footer line is "<token>: <value>", the token
+# carrying no space (BREAKING CHANGE excepted).
+readonly FOOTER_RE='^([A-Za-z][A-Za-z0-9-]*|BREAKING[[:space:]]CHANGE):[[:space:]]'
+
+msg_is_footer_line() {
+    [[ "$1" =~ ${FOOTER_RE} ]]
+}
+
+# Breaking change = a BREAKING CHANGE line inside the trailing footer
+# block: the run of trailing paragraphs whose every line is footer-shaped.
+# Walking that run keeps the marker alive across appended trailer blocks
+# (Co-authored-by) while ignoring examples followed by prose or code
+# fences. Reads the commit message from the MSG array (one entry per line).
+commit_has_breaking_footer() {
+    local i="${#MSG[@]}"
+    ((i > 0)) || return 1
+    local j k para_ok
+    while ((i > 0)); do
+        while ((i > 0)) && [[ -z "${MSG[i-1]}" ]]; do
+            i=$((i - 1))
+        done
+        ((i > 0)) || return 1
+        j=$i
+        while ((j > 0)) && [[ -n "${MSG[j-1]}" ]]; do
+            j=$((j - 1))
+        done
+        para_ok=1
+        for ((k = j; k < i; k++)); do
+            msg_is_footer_line "${MSG[k]}" || para_ok=0
+        done
+        ((para_ok)) || return 1
+        for ((k = j; k < i; k++)); do
+            if [[ "${MSG[k]}" == 'BREAKING CHANGE:'* || "${MSG[k]}" == 'BREAKING-CHANGE:'* ]]; then
+                return 0
+            fi
+        done
+        i=$j
+    done
+    return 1
+}
+
 cmd_infer() {
     local current="$1" subjects="$2" bodies="${3:-}"
     if ! grep -qE "${VERSION_RE}" <<<"${current}"; then
@@ -43,36 +84,20 @@ cmd_infer() {
             esac
         fi
     done < <(grep -E '^([a-z]+)(\([^)]*\))?(!)?:|^BREAKING CHANGE:' "${subjects}" || true)
-    # Breaking-change footers live in the trailing paragraph of a commit
-    # message (conventional commits): a BREAKING CHANGE line followed by
-    # prose is body text, not a footer. pending_breaking keeps a marker
-    # alive across the blank line that closes its paragraph, so a marker
-    # at the very end of a message still counts.
-    local footer_breaking=0
-    local pending_breaking=0
+    # Breaking-change footers: see commit_has_breaking_footer. Each commit
+    # message accumulates in MSG and is evaluated at its sentinel line.
+    local -a MSG=()
     if [[ -n "${bodies}" ]]; then
         local line
         while IFS= read -r line || [[ -n "${line}" ]]; do
             if [[ "${line}" == "${COMMIT_SEP}"* ]]; then
-                if ((footer_breaking || pending_breaking)); then
-                    breaking=1
-                fi
-                footer_breaking=0
-                pending_breaking=0
+                commit_has_breaking_footer && breaking=1
+                MSG=()
                 continue
             fi
-            if [[ -z "${line}" ]]; then
-                pending_breaking="${footer_breaking}"
-                footer_breaking=0
-            elif [[ "${line}" == 'BREAKING CHANGE:'* || "${line}" == 'BREAKING-CHANGE:'* ]]; then
-                footer_breaking=1
-            else
-                pending_breaking=0
-            fi
+            MSG+=("${line}")
         done < "${bodies}"
-        if ((footer_breaking || pending_breaking)); then
-            breaking=1
-        fi
+        commit_has_breaking_footer && breaking=1
     fi
     if ((breaking)); then
         minor=1
