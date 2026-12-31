@@ -8,7 +8,7 @@ use rabbit_rs_core::transport::mock::TransportOperation;
 
 #[tokio::test(start_paused = true)]
 async fn clear_purges_and_returns_count() {
-    let (driver, transport) = driver().await;
+    let (driver, transport) = driver();
     transport.push_queue_size(Ok(7));
 
     let count = driver.clear("jobs").await.expect("clear succeeds");
@@ -26,7 +26,7 @@ async fn clear_purges_and_returns_count() {
 
 #[tokio::test(start_paused = true)]
 async fn sizes_reports_depth() {
-    let (driver, transport) = driver().await;
+    let (driver, transport) = driver();
     transport.push_queue_size(Ok(7));
 
     let sizes = driver
@@ -41,7 +41,7 @@ async fn sizes_reports_depth() {
 
 #[tokio::test(start_paused = true)]
 async fn sizes_of_unknown_queue_errors() {
-    let (driver, _transport) = driver().await;
+    let (driver, _transport) = driver();
 
     let error = driver
         .sizes("unknown")

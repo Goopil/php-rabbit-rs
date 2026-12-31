@@ -168,14 +168,14 @@ impl laravel::queue::Driver for RabbitRsDriver {
         // Documented approximation: the count is read just before the purge,
         // so concurrent publishers between the two calls are counted but not
         // purged (AMQP has no atomic purge-and-count).
-        let count = self.pool.queue_size(&broker, &name).await? as u64;
+        let count = u64::from(self.pool.queue_size(&broker, &name).await?);
         self.pool.purge_queue(&broker, &name).await?;
         Ok(count)
     }
 
     async fn sizes(&self, queue: &str) -> laravel::Result<Option<laravel::queue::QueueSizes>> {
         let (broker, name) = self.admin_target(queue)?;
-        let depth = self.pool.queue_size(&broker, &name).await? as u64;
+        let depth = u64::from(self.pool.queue_size(&broker, &name).await?);
         // RabbitMQ reports one depth per queue; delayed jobs sit in delay
         // buckets (separate queues) and reserved jobs are unacked deliveries,
         // neither of which v0 attributes back to the logical queue.

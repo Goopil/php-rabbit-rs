@@ -42,7 +42,7 @@ pub fn find_publish(transport: &MockTransport) -> PublishRequest {
 }
 
 /// A driver over the mock transport with the default test settings.
-pub async fn driver() -> (RabbitRsDriver, Arc<MockTransport>) {
+pub fn driver() -> (RabbitRsDriver, Arc<MockTransport>) {
     let config: Arc<ValidatedConfig> = settings().compile().expect("valid settings");
     let transport = Arc::new(MockTransport::default());
     let driver = RabbitRsDriver::connect_with_transport(config, transport.clone());

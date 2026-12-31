@@ -73,6 +73,11 @@ if [[ "${WITH_TLS}" == true ]]; then
 fi
 
 echo ""
+echo "=== Running laravel-queue-rabbit-rs integration tests ==="
+cargo test -p laravel-queue-rabbit-rs --features integration --test integration -- --test-threads=1
+cargo test -p laravel-queue-rabbit-rs --features integration --test interop -- --test-threads=1
+
+echo ""
 echo "=== Building ext-rabbit_rs ==="
 ext_ensure_built
 EXTENSION_SO="$(ext_artifact_path)"

@@ -12,6 +12,8 @@ publish = false
 [features]
 # Mirrors core's gate: exposes broker-fault injection for integration tests.
 test-support = []
+# Real-broker tests, run by scripts/test-integration.sh against the lab.
+integration = []
 
 [dependencies]
 rabbit-rs-core = { path = "../rabbit-rs-core" }

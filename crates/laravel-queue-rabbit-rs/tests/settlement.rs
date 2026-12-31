@@ -35,7 +35,7 @@ async fn reserved_job() -> (
     laravel_queue_rabbit_rs::RabbitRsJob,
     Arc<rabbit_rs_core::transport::mock::MockTransport>,
 ) {
-    let (driver, transport) = driver().await;
+    let (driver, transport) = driver();
     transport.keep_delivery_stream_open();
     transport.push_delivery(Ok(scripted_delivery(1)));
     let job = driver
@@ -53,11 +53,7 @@ async fn wait_for(
     predicate: impl Fn(&TransportOperation) -> bool,
 ) {
     for _ in 0..100 {
-        if transport
-            .operations()
-            .iter()
-            .any(|operation| predicate(operation))
-        {
+        if transport.operations().iter().any(&predicate) {
             return;
         }
         tokio::time::advance(Duration::from_millis(10)).await;
@@ -78,10 +74,11 @@ async fn delete_acks_and_reports_held() {
             operation,
             TransportOperation::Ack {
                 delivery_tag: 1,
-                multiple: false
+                ..
             }
         )
-    });
+    })
+    .await;
 }
 
 #[tokio::test(start_paused = true)]
@@ -99,7 +96,8 @@ async fn release_rejects_requeues_for_redelivery() {
                 requeue: true
             }
         )
-    });
+    })
+    .await;
 }
 
 #[tokio::test(start_paused = true)]

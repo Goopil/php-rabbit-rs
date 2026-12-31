@@ -31,7 +31,7 @@ fn scripted_delivery(tag: u64, payload: &'static [u8], attempts: i64) -> Deliver
 
 #[tokio::test(start_paused = true)]
 async fn reserve_returns_job_from_mock_delivery() {
-    let (driver, transport) = driver().await;
+    let (driver, transport) = driver();
     transport.keep_delivery_stream_open();
     transport.push_delivery(Ok(scripted_delivery(1, br#"{"job":"App\\Job"}"#, 3)));
 
@@ -48,7 +48,7 @@ async fn reserve_returns_job_from_mock_delivery() {
 
 #[tokio::test(start_paused = true)]
 async fn reserve_long_polls_without_busy_loop() {
-    let (driver, transport) = driver().await;
+    let (driver, transport) = driver();
     transport.keep_delivery_stream_open();
 
     let handle = tokio::spawn(async move {
@@ -79,7 +79,7 @@ async fn reserve_long_polls_without_busy_loop() {
 
 #[tokio::test(start_paused = true)]
 async fn reserve_rejects_non_utf8_payload_and_fails() {
-    let (driver, transport) = driver().await;
+    let (driver, transport) = driver();
     transport.keep_delivery_stream_open();
     transport.push_delivery(Ok(scripted_delivery(1, b"\xff\xfe invalid utf8", 1)));
 
@@ -96,7 +96,7 @@ async fn reserve_rejects_non_utf8_payload_and_fails() {
 
 #[tokio::test(start_paused = true)]
 async fn reserve_errors_when_consumer_closed() {
-    let (driver, _transport) = driver().await;
+    let (driver, _transport) = driver();
     driver.close().await;
 
     let error = driver
@@ -108,7 +108,7 @@ async fn reserve_errors_when_consumer_closed() {
 
 #[tokio::test(start_paused = true)]
 async fn reserve_reopens_after_a_recovery_generation_change() {
-    let (driver, transport) = driver().await;
+    let (driver, transport) = driver();
     transport.keep_delivery_stream_open();
     transport.push_delivery(Ok(scripted_delivery(1, br#"{"n":1}"#, 1)));
 

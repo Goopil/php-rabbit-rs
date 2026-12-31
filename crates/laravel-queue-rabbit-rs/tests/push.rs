@@ -13,7 +13,7 @@ use rabbit_rs_core::transport::{HeaderValue, PublishConfirmation, QueueSpec};
 
 #[tokio::test(start_paused = true)]
 async fn push_publishes_payload_with_confirms() {
-    let (driver, transport) = driver().await;
+    let (driver, transport) = driver();
     transport.push_confirmation(Ok(PublishConfirmation::Ack(None)));
 
     driver
@@ -45,7 +45,7 @@ async fn push_publishes_payload_with_confirms() {
 
 #[tokio::test(start_paused = true)]
 async fn push_with_delay_routes_to_ttl_bucket() {
-    let (driver, transport) = driver().await;
+    let (driver, transport) = driver();
     transport.push_confirmation(Ok(PublishConfirmation::Ack(None)));
 
     driver
@@ -77,7 +77,7 @@ async fn push_with_delay_routes_to_ttl_bucket() {
 
 #[tokio::test(start_paused = true)]
 async fn push_delay_beyond_largest_bucket_fails() {
-    let (driver, _transport) = driver().await;
+    let (driver, _transport) = driver();
 
     // Default buckets are 1s, 5s, 30s, 2min: a 10-minute delay must fail
     // explicitly instead of creating unbounded delay queues.
@@ -93,7 +93,7 @@ async fn push_delay_beyond_largest_bucket_fails() {
 
 #[tokio::test(start_paused = true)]
 async fn push_surfaces_broker_rejection() {
-    let (driver, transport) = driver().await;
+    let (driver, transport) = driver();
     transport.push_confirmation(Ok(PublishConfirmation::Nack(None)));
 
     let error = driver
@@ -105,7 +105,7 @@ async fn push_surfaces_broker_rejection() {
 
 #[tokio::test(start_paused = true)]
 async fn push_fails_when_pool_closed() {
-    let (driver, _transport) = driver().await;
+    let (driver, _transport) = driver();
     driver.close().await;
 
     let error = driver

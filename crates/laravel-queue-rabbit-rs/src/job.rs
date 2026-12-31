@@ -68,6 +68,7 @@ impl laravel::queue::ReservedJob for RabbitRsJob {
         self.attempts
     }
 
+    #[allow(clippy::unused_async, clippy::unused_async_trait_impl)]
     async fn renew(&self) -> laravel::Result<Reservation> {
         // The lease is core's reserved window; the framework's heartbeat
         // renew only asks whether the reservation is still ours.
@@ -78,10 +79,12 @@ impl laravel::queue::ReservedJob for RabbitRsJob {
         })
     }
 
+    #[allow(clippy::unused_async, clippy::unused_async_trait_impl)]
     async fn delete(&self) -> laravel::Result<Reservation> {
         Ok(settle(self.delivery.try_ack()))
     }
 
+    #[allow(clippy::unused_async, clippy::unused_async_trait_impl)]
     async fn release(&self, delay: Duration) -> laravel::Result<Reservation> {
         Ok(settle(self.delivery.try_release(delay)))
     }

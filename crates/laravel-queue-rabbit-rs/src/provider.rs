@@ -22,7 +22,7 @@ impl ServiceProvider for RabbitMqQueueServiceProvider {
         app.queue().extend(
             Self::DRIVER_NAME,
             |_app: Container, definition: ConnectionDefinition| async move {
-                connect_from_settings(definition.settings::<RabbitMqSettings>()?).await
+                connect_from_settings(definition.settings::<RabbitMqSettings>()?)
             },
         );
     }
@@ -36,7 +36,7 @@ impl ServiceProvider for RabbitMqQueueServiceProvider {
 ///
 /// Fails when the connection carries no `RabbitMqSettings` or the settings
 /// do not compile.
-pub async fn connect_from_settings(settings: &RabbitMqSettings) -> laravel::Result<RabbitRsDriver> {
+pub fn connect_from_settings(settings: &RabbitMqSettings) -> laravel::Result<RabbitRsDriver> {
     let config = settings.compile()?;
     Ok(RabbitRsDriver::connect(config))
 }
