@@ -19,6 +19,9 @@ source "${SCRIPT_DIR}/lib-release.sh"
 
 readonly VERSION_RE='^[0-9]+\.[0-9]+\.[0-9]+$'
 readonly CONV_RE='^([a-z]+)(\([^)]*\))?(!)?:'
+# Separates commit messages in the bodies file written by cmd_prepare; a
+# line a commit body cannot practically contain.
+readonly COMMIT_SEP='@@@rabbit-rs-commit@@@'
 
 cmd_infer() {
     local current="$1" subjects="$2" bodies="${3:-}"
@@ -40,9 +43,36 @@ cmd_infer() {
             esac
         fi
     done < <(grep -E '^([a-z]+)(\([^)]*\))?(!)?:|^BREAKING CHANGE:' "${subjects}" || true)
-    # Breaking-change footers live in commit bodies, never in subjects.
-    if [[ -n "${bodies}" ]] && grep -q '^BREAKING CHANGE:' "${bodies}"; then
-        breaking=1
+    # Breaking-change footers live in the trailing paragraph of a commit
+    # message (conventional commits): a BREAKING CHANGE line followed by
+    # prose is body text, not a footer. pending_breaking keeps a marker
+    # alive across the blank line that closes its paragraph, so a marker
+    # at the very end of a message still counts.
+    local footer_breaking=0
+    local pending_breaking=0
+    if [[ -n "${bodies}" ]]; then
+        local line
+        while IFS= read -r line || [[ -n "${line}" ]]; do
+            if [[ "${line}" == "${COMMIT_SEP}"* ]]; then
+                if ((footer_breaking || pending_breaking)); then
+                    breaking=1
+                fi
+                footer_breaking=0
+                pending_breaking=0
+                continue
+            fi
+            if [[ -z "${line}" ]]; then
+                pending_breaking="${footer_breaking}"
+                footer_breaking=0
+            elif [[ "${line}" == 'BREAKING CHANGE:'* || "${line}" == 'BREAKING-CHANGE:'* ]]; then
+                footer_breaking=1
+            else
+                pending_breaking=0
+            fi
+        done < "${bodies}"
+        if ((footer_breaking || pending_breaking)); then
+            breaking=1
+        fi
     fi
     if ((breaking)); then
         minor=1
@@ -341,7 +371,7 @@ cmd_prepare() {
     git log "${tag}..HEAD" --no-merges --format=%s > "${subjects}"
     local bodies
     bodies=$(mktemp "${TMPDIR:-/tmp}/prepare-release-bodies.XXXXXX")
-    git log "${tag}..HEAD" --no-merges --format=%B > "${bodies}"
+    git log "${tag}..HEAD" --no-merges --format="${COMMIT_SEP}%n%B" > "${bodies}"
     if [[ -z "${version}" ]]; then
         current=$(cargo_workspace_version)
         version=$(cmd_infer "${current}" "${subjects}" "${bodies}")

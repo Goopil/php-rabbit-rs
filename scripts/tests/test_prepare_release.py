@@ -361,6 +361,18 @@ class PrepareModeTest(PrepareFixtureMixin):
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertIn("0.5.0", result.stdout)
 
+    def test_breaking_change_example_in_prose_does_not_bump_minor(self):
+        # Only the trailing paragraph of a commit message is a footer block:
+        # a BREAKING CHANGE example followed by prose is body text, and the
+        # docs-only history must still be refused (conventional commits).
+        repo = self.make_git_repo(post_tag_subjects=(
+            "docs: explain release conventions\n"
+            "Example:\n\nBREAKING CHANGE: remove the old API\n\n"
+            "The footer above marks a breaking release.\n",))
+        result = self.run_prepare(repo, "--dry-run")
+        self.assertNotEqual(result.returncode, 0)
+        self.assertNotIn("0.5.0", result.stdout)
+
 
 class ReleasePrWorkflowTest(unittest.TestCase):
     CHECKOUT_PIN = "actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1"
