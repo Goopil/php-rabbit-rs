@@ -17,7 +17,7 @@ integration = []
 
 [dependencies]
 rabbit-rs-core = { path = "../rabbit-rs-core" }
-laravel-rust = "0.7"
+laravel-rust = { version = "0.7", default-features = false }
 bytes = "1.12"
 # Core's publish deadline is a tokio Instant (pausable in tests).
 tokio = { version = "1", default-features = false, features = ["sync", "time"] }

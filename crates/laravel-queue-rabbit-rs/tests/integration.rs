@@ -217,6 +217,55 @@ async fn delayed_job_arrives_after_expiry() {
 }
 
 #[tokio::test]
+async fn release_with_delay_redelivers_after_bucket_expiry() {
+    let queue = lab::unique_queue("release-delay");
+    let driver =
+        RabbitRsDriver::connect(lab::settings(&queue).compile().expect("settings compile"));
+    lab::clear_or_ignore(&driver, &queue).await;
+
+    driver
+        .push(&queue, r#"{"n":1}"#.to_owned(), Duration::ZERO)
+        .await
+        .expect("push");
+
+    let job = tokio::time::timeout(
+        Duration::from_secs(15),
+        driver.reserve(std::slice::from_ref(&queue)),
+    )
+    .await
+    .expect("first reserve")
+    .expect("reserve succeeds")
+    .expect("job");
+    // 500ms rides the 1s bucket: the delayed republish is confirmed, the
+    // original is acked, and the job comes back after the bucket expires.
+    assert_eq!(
+        job.release(Duration::from_millis(500))
+            .await
+            .expect("delayed release"),
+        Reservation::Held
+    );
+
+    let redelivered = tokio::time::timeout(
+        Duration::from_secs(30),
+        driver.reserve(std::slice::from_ref(&queue)),
+    )
+    .await
+    .expect("delayed redelivery")
+    .expect("reserve succeeds")
+    .expect("redelivered job");
+    assert_eq!(redelivered.payload(), r#"{"n":1}"#);
+    assert_eq!(
+        redelivered.attempts(),
+        2,
+        "a delayed release rewrites attempts"
+    );
+    assert_eq!(
+        redelivered.delete().await.expect("delete"),
+        Reservation::Held
+    );
+}
+
+#[tokio::test]
 async fn clear_empties_queue() {
     let queue = lab::unique_queue("clear");
     let driver =

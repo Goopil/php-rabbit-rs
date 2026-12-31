@@ -14,17 +14,28 @@ Application::configure()
     })
 ```
 
-Connections select the driver with `"driver" => "rabbitmq"` and carry their
-settings on the connection:
+Connections select the driver with `"driver" => "rabbitmq"`; the provider
+reads the connection's settings from the framework config:
 
-```json
-{
-    "hosts": [["localhost", 5672]],
-    "vhost": "/orders-eu",
-    "username": "rabbit_rs",
-    "password": "…",
-    "queue": "jobs"
-}
+```rust,ignore
+use laravel_queue_rabbit_rs::{RabbitMqQueueServiceProvider, RabbitMqSettings, TlsSettings};
+
+// Registered by RabbitMqQueueServiceProvider — each `rabbitmq` connection
+// carries its settings as RabbitMqSettings:
+let settings = RabbitMqSettings {
+    hosts: vec![("localhost".to_owned(), 5672)],
+    vhost: "/orders-eu".to_owned(),
+    username: "rabbit_rs".to_owned(),
+    password: "…".to_owned(),
+    queue: "jobs".to_owned(),
+    exchange: None,
+    routing_key: None,
+    prefetch: 10,
+    confirm_timeout: std::time::Duration::from_secs(5),
+    topology: rabbit_rs_core::config::TopologyMode::Declare,
+    queue_kind: rabbit_rs_core::transport::QueueKind::Quorum,
+    tls: None::<TlsSettings>,
+};
 ```
 
 ## Settings
@@ -63,11 +74,14 @@ by the other:
 
 - **Delays snap to buckets.** A delay is served by the first TTL bucket that
   cannot deliver before the requested delay (default buckets: 1s, 5s, 30s,
-  2min). A delay beyond the largest bucket fails the push explicitly instead
-  of creating unbounded delay queues.
+  2min). A push or a job `release` beyond the largest bucket fails
+  explicitly instead of creating unbounded delay queues or dropping the
+  job.
 - **`clear` is an approximation.** The returned count is read immediately
   before the purge; AMQP has no atomic purge-and-count, so jobs published in
-  between are counted but not purged.
+  between are counted but not purged. Delay jobs sitting in TTL delay
+  buckets are not purged either and dead-letter back into the queue
+  afterwards, so a cleared queue can refill itself.
 - **`sizes` reports `pending` only**, marked `approximate`. Delayed jobs sit
   in delay buckets and reserved jobs are unacked deliveries; v0 does not
   attribute them back to the logical queue.

@@ -10,6 +10,7 @@ use rabbit_rs_core::consumer::APPLICATION_ATTEMPTS_HEADER;
 use rabbit_rs_core::publisher::{
     Destination, MessageProperties, PublishOutcome, PublishRequest, PublisherConfig,
 };
+use rabbit_rs_core::topology::delay::DelayStrategy;
 use rabbit_rs_core::transport::HeaderValue;
 use rabbit_rs_core::transport::mock::MockTransport;
 use tokio::time::Instant;
@@ -29,6 +30,19 @@ pub struct RabbitRsDriver {
     pool: ClientPool,
     config: Arc<ValidatedConfig>,
     reserve: ReserveState,
+    /// Largest release delay the compiled delay plan can honor; `None` when
+    /// delay routing is plugin-based and therefore unbounded.
+    max_release_delay: Option<Duration>,
+}
+
+/// Largest delay a delayed release may carry under the compiled plan: a
+/// release beyond it makes core ack-and-drop the delivery (poison
+/// settlement), so the driver refuses it up front instead.
+fn max_release_delay(config: &ValidatedConfig) -> Option<Duration> {
+    match DelayStrategy::compile(config) {
+        DelayStrategy::Plugin => None,
+        DelayStrategy::TtlBuckets(plan) => plan.buckets().iter().max().copied(),
+    }
 }
 
 impl RabbitRsDriver {
@@ -38,9 +52,11 @@ impl RabbitRsDriver {
     /// broker traffic happens until the first push or reserve.
     #[must_use]
     pub fn connect(config: Arc<ValidatedConfig>) -> Self {
+        let max_release_delay = max_release_delay(&config);
         Self {
             pool: ClientPool::production(Arc::clone(&config)),
             config,
+            max_release_delay,
             reserve: ReserveState::default(),
         }
     }
@@ -56,9 +72,11 @@ impl RabbitRsDriver {
             config.publisher().confirm_timeout,
             rabbit_rs_core::config::SafetyMode::Safe,
         );
+        let max_release_delay = max_release_delay(&config);
         Self {
             pool: ClientPool::new_for_tests(Arc::clone(&config), transport, publisher),
             config,
+            max_release_delay,
             reserve: ReserveState::default(),
         }
     }
@@ -100,7 +118,13 @@ impl RabbitRsDriver {
                 ),
             ),
             None => (
-                Arc::from("default"),
+                // Settings always name the single broker; derive the
+                // fallback from the config instead of assuming the name.
+                Arc::from(
+                    self.config.worker_profiles()[0].subscriptions[0]
+                        .broker
+                        .as_str(),
+                ),
                 Destination::new(String::new(), queue.to_owned()),
             ),
         }
@@ -160,7 +184,11 @@ impl laravel::queue::Driver for RabbitRsDriver {
         if std::str::from_utf8(&delivery.payload).is_err() {
             return Err(crate::reserve::poison_payload(&delivery).into());
         }
-        Ok(Some(crate::job::RabbitRsJob::new(delivery, handle)))
+        Ok(Some(crate::job::RabbitRsJob::new(
+            delivery,
+            handle,
+            self.max_release_delay,
+        )))
     }
 
     async fn clear(&self, queue: &str) -> laravel::Result<u64> {

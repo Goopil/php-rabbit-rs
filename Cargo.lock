@@ -2251,38 +2251,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "inertia-laravel-rust"
-version = "0.1.2"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "1841756bd70b60b62797851c51064fd07604bdddc2d9a73dd81df600915ed803"
-dependencies = [
- "axum",
- "futures-util",
- "http",
- "http-body",
- "indexmap",
- "inertia-laravel-rust-macros",
- "jiff",
- "reqwest",
- "serde",
- "serde_json",
- "tower-layer",
- "tower-service",
- "tracing",
-]
-
-[[package]]
-name = "inertia-laravel-rust-macros"
-version = "0.1.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "8439b71c57856c8b250f35070b4a6a2fea830ab8acf49cde0edbdc4572525f9e"
-dependencies = [
- "proc-macro2",
- "quote",
- "syn 2.0.119",
-]
-
-[[package]]
 name = "infer"
 version = "0.19.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2571,10 +2539,8 @@ dependencies = [
  "http-body-util",
  "hyper",
  "hyper-util",
- "inertia-laravel-rust",
  "inventory",
  "jiff",
- "laravel-rust-ai",
  "laravel-rust-cache",
  "laravel-rust-client",
  "laravel-rust-console",
@@ -2595,7 +2561,6 @@ dependencies = [
  "laravel-rust-workflow",
  "laravel-vite-rust",
  "log",
- "minijinja",
  "percent-encoding",
  "regex",
  "rustls",
@@ -2617,49 +2582,6 @@ dependencies = [
  "ulid",
  "url",
  "uuid",
-]
-
-[[package]]
-name = "laravel-rust-ai"
-version = "0.7.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "e761237d4978dfdb417300c2da7610c01a7d8ea75fb3d1240cd491c67f606085"
-dependencies = [
- "base64 0.23.1",
- "futures-util",
- "hex",
- "http",
- "jiff",
- "laravel-rust-ai-macros",
- "laravel-rust-cache",
- "laravel-rust-client",
- "laravel-rust-core",
- "laravel-rust-database",
- "laravel-rust-events",
- "laravel-rust-http",
- "mime_guess",
- "regex",
- "serde",
- "serde_json",
- "sha2 0.11.3",
- "thiserror 2.0.21",
- "tokio",
- "tracing",
- "ulid",
- "url",
- "uuid",
-]
-
-[[package]]
-name = "laravel-rust-ai-macros"
-version = "0.7.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "36601417903628312f9036c32da5e9862e9f25fcf7fb50243ba02203f863ce57"
-dependencies = [
- "laravel-rust-macro-support",
- "proc-macro2",
- "quote",
- "syn 2.0.119",
 ]
 
 [[package]]
@@ -2802,7 +2724,6 @@ dependencies = [
  "getrandom 0.4.4",
  "hex",
  "http",
- "inertia-laravel-rust",
  "inventory",
  "jiff",
  "laravel-rust-core",
@@ -2841,7 +2762,6 @@ dependencies = [
  "futures-util",
  "hex",
  "hmac 0.13.0",
- "inertia-laravel-rust",
  "inventory",
  "laravel-rust-core",
  "laravel-rust-database",
@@ -2898,7 +2818,6 @@ dependencies = [
  "http-body-util",
  "idna",
  "indexmap",
- "inertia-laravel-rust",
  "infer",
  "inventory",
  "ipnet",
@@ -2913,7 +2832,6 @@ dependencies = [
  "matchit",
  "md-5",
  "mime_guess",
- "minijinja",
  "multer",
  "num-bigint 0.5.1",
  "percent-encoding",
@@ -3282,12 +3200,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "4566d79b1fa17cb1520b5ec00f8d8865b2121b8e2e27a6ebbac504f45d86eb36"
 
 [[package]]
-name = "memo-map"
-version = "0.3.4"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "5449c8c750f1a07ea702bbd212bd999fceece9b3d1508b17023b3e174583124b"
-
-[[package]]
 name = "mime"
 version = "0.3.18"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -3301,19 +3213,6 @@ checksum = "f7c44f8e672c00fe5308fa235f821cb4198414e1c77935c1ab6948d3fd78550e"
 dependencies = [
  "mime",
  "unicase",
-]
-
-[[package]]
-name = "minijinja"
-version = "2.24.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "86886cf6dbf4e614b19c9a1eec9775f021869d7eadde0fc73921a81b90c9b4c9"
-dependencies = [
- "indexmap",
- "memo-map",
- "percent-encoding",
- "serde",
- "serde_json",
 ]
 
 [[package]]
@@ -4048,8 +3947,6 @@ dependencies = [
  "rustls",
  "rustls-pki-types",
  "rustls-platform-verifier",
- "serde",
- "serde_json",
  "sync_wrapper",
  "tokio",
  "tokio-rustls",

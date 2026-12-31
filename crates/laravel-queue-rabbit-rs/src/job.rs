@@ -5,6 +5,8 @@ use std::time::Duration;
 use laravel::queue::Reservation;
 use rabbit_rs_core::consumer::{ConsumerHandle, Delivery};
 
+use crate::error::DriverError;
+
 /// A job the driver reserved for a worker.
 ///
 /// Holds the delivery token (settlement authority) and the consumer handle it
@@ -17,6 +19,9 @@ pub struct RabbitRsJob {
     attempts: u32,
     delivery: Delivery,
     consumer: ConsumerHandle,
+    /// Largest delay a `release` may carry before core's delayed release
+    /// would poison the delivery; `None` when release delays are unbounded.
+    max_release_delay: Option<Duration>,
 }
 
 impl std::fmt::Debug for RabbitRsJob {
@@ -32,7 +37,11 @@ impl std::fmt::Debug for RabbitRsJob {
 impl RabbitRsJob {
     /// Builds a job from a UTF-8-validated delivery handed over by the
     /// reserve loop.
-    pub(crate) fn new(delivery: Delivery, consumer: ConsumerHandle) -> Self {
+    pub(crate) fn new(
+        delivery: Delivery,
+        consumer: ConsumerHandle,
+        max_release_delay: Option<Duration>,
+    ) -> Self {
         let payload = String::from_utf8_lossy(&delivery.payload).into_owned();
         Self {
             queue: delivery.subscription.as_str().to_owned(),
@@ -40,19 +49,40 @@ impl RabbitRsJob {
             attempts: delivery.attempts,
             delivery,
             consumer,
+            max_release_delay,
         }
     }
 }
 
 /// Maps a settlement attempt onto the framework's reservation contract: an
 /// accepted settlement (`ack`/`release`/`reject`) keeps the job held, while a
-/// stale-generation, already-settled, or closed token means the framework no
-/// longer owns the job — the broker will redeliver it.
-fn settle(result: Result<(), rabbit_rs_core::consumer::SettlementErrorKind>) -> Reservation {
-    match result {
-        Ok(()) => Reservation::Held,
-        Err(_) => Reservation::Lost,
+/// stale-generation or closed token means the framework no longer owns the
+/// job — the broker will redeliver it.
+///
+/// `AlreadySettled` is the one exception where nothing will redeliver (an
+/// earlier call won the settlement); it still reports `Lost` so the
+/// framework's accounting stays conservative.
+///
+/// `ChannelFull` is retryable — core reverts the token to pending and the
+/// delivery stays unacked on a healthy channel — so it is retried briefly
+/// and surfaced as an error rather than reported lost, which would strand a
+/// live delivery.
+async fn settle(
+    settle: impl Fn() -> Result<(), rabbit_rs_core::consumer::SettlementErrorKind>,
+) -> laravel::Result<Reservation> {
+    for _ in 0..3 {
+        match settle() {
+            Ok(()) => return Ok(Reservation::Held),
+            Err(rabbit_rs_core::consumer::SettlementErrorKind::ChannelFull) => {
+                tokio::task::yield_now().await;
+            }
+            Err(_) => return Ok(Reservation::Lost),
+        }
     }
+    Err(crate::error::DriverError::broker(
+        "settlement command channel stayed full; retry the settlement",
+    )
+    .into())
 }
 
 impl laravel::queue::ReservedJob for RabbitRsJob {
@@ -81,11 +111,31 @@ impl laravel::queue::ReservedJob for RabbitRsJob {
 
     #[allow(clippy::unused_async, clippy::unused_async_trait_impl)]
     async fn delete(&self) -> laravel::Result<Reservation> {
-        Ok(settle(self.delivery.try_ack()))
+        settle(|| self.delivery.try_ack()).await
     }
 
     #[allow(clippy::unused_async, clippy::unused_async_trait_impl)]
     async fn release(&self, delay: Duration) -> laravel::Result<Reservation> {
-        Ok(settle(self.delivery.try_release(delay)))
+        // A release delay the delay plan cannot honor makes core's delayed
+        // release fail terminally and ack-and-drop the delivery (silent
+        // loss). Refuse up front: the job stays reserved and the framework
+        // can retry with a shorter delay, delete, or let the lease lapse.
+        if delay > Duration::ZERO
+            && self
+                .max_release_delay
+                .is_some_and(|largest| delay > largest)
+        {
+            return Err(DriverError::new(
+                "release",
+                format!(
+                    "release delay of {delay:?} exceeds the largest configured TTL bucket \
+                     ({largest:?}); the job stays reserved — release with a shorter delay, \
+                     delete the job, or raise the delay buckets in the settings",
+                    largest = self.max_release_delay.expect("checked above"),
+                ),
+            )
+            .into());
+        }
+        settle(|| self.delivery.try_release(delay)).await
     }
 }

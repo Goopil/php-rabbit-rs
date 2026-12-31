@@ -107,6 +107,36 @@ async fn reserve_errors_when_consumer_closed() {
 }
 
 #[tokio::test(start_paused = true)]
+async fn abandoned_reserve_leaves_no_stranded_job() {
+    let (driver, transport) = driver();
+    transport.keep_delivery_stream_open();
+
+    // The framework drops a pending reserve when the worker stops. The
+    // abandoned poll must not poison the consumer state: the next reserve
+    // still receives deliveries.
+    let driver = std::sync::Arc::new(driver);
+    let task_driver = std::sync::Arc::clone(&driver);
+    let handle = tokio::spawn(async move { task_driver.reserve(&["jobs".to_owned()]).await });
+    for _ in 0..10 {
+        tokio::time::advance(Duration::from_millis(100)).await;
+        tokio::task::yield_now().await;
+    }
+    handle.abort();
+    let _ = handle.await;
+
+    transport.push_delivery(Ok(scripted_delivery(1, br#"{"after":"stop"}"#, 1)));
+    let job = tokio::time::timeout(
+        Duration::from_secs(30),
+        driver.reserve(&["jobs".to_owned()]),
+    )
+    .await
+    .expect("reserve resolves after an abandoned poll")
+    .expect("reserve succeeds")
+    .expect("the delivery is not stranded");
+    assert_eq!(job.payload(), r#"{"after":"stop"}"#);
+}
+
+#[tokio::test(start_paused = true)]
 async fn reserve_reopens_after_a_recovery_generation_change() {
     let (driver, transport) = driver();
     transport.keep_delivery_stream_open();

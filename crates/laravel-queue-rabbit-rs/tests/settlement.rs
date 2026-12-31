@@ -12,7 +12,7 @@ use common::driver;
 use laravel::queue::{Driver as _, Reservation, ReservedJob as _};
 use rabbit_rs_core::consumer::APPLICATION_ATTEMPTS_HEADER;
 use rabbit_rs_core::transport::mock::{MockTransport, TransportOperation};
-use rabbit_rs_core::transport::{Delivery, HeaderValue, TransportError};
+use rabbit_rs_core::transport::{Delivery, HeaderValue, PublishConfirmation, TransportError};
 
 fn scripted_delivery(tag: u64) -> Delivery {
     Delivery {
@@ -96,6 +96,52 @@ async fn release_rejects_requeues_for_redelivery() {
                 requeue: true
             }
         )
+    })
+    .await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn release_beyond_largest_bucket_fails_explicitly() {
+    let (_driver, job, transport) = reserved_job().await;
+
+    // Default buckets are 1s, 5s, 30s, 2min. Core's delayed release cannot
+    // honor a 10-minute delay: it would ack-and-drop the job (silent loss).
+    // The driver must refuse before anything reaches the wire.
+    let error = job
+        .release(Duration::from_secs(600))
+        .await
+        .expect_err("a release beyond the largest bucket must fail explicitly");
+
+    assert!(
+        error.to_string().contains("bucket"),
+        "error must name the delay problem: {error}"
+    );
+    assert!(
+        !transport.operations().iter().any(|operation| matches!(
+            operation,
+            TransportOperation::Reject { .. } | TransportOperation::Publish(_)
+        )),
+        "a refused release must not settle or republish anything: {:?}",
+        transport.operations()
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn release_within_buckets_uses_delayed_release() {
+    let (driver, job, transport) = reserved_job().await;
+    drop(driver);
+
+    // The delayed republish is a confirmed publish; script the confirmation.
+    transport.push_confirmation(Ok(PublishConfirmation::Ack(None)));
+
+    let reservation = job
+        .release(Duration::from_secs(2))
+        .await
+        .expect("release settles");
+
+    assert_eq!(reservation, Reservation::Held);
+    wait_for(&transport, "delayed republish", |operation| {
+        matches!(operation, TransportOperation::Publish(_))
     })
     .await;
 }
