@@ -1,6 +1,7 @@
 """Tests for scripts/prepare-release.sh subcommands."""
 
 from pathlib import Path
+import shutil
 import subprocess
 import tempfile
 import unittest
@@ -204,6 +205,57 @@ class NotesCompleteTest(PrepareFixtureMixin):
             "### Fixed\n\n- Something.\n\n### Known limitations\n\n- None.")
         result = self.run_script(root, "_notes_complete", "0.5.0")
         self.assertEqual(result.returncode, 0, result.stderr)
+
+
+class PrepareModeTest(PrepareFixtureMixin):
+    def make_git_repo(self, post_tag_subjects=("feat: New pool API (#450)\n", "docs: x\n")):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        repo = Path(tmp.name)
+        root = self.make_fixture()
+        for rel in ("Cargo.toml", "packages", "docs", "README.md"):
+            (root / rel)
+        shutil.copytree(root, repo, dirs_exist_ok=True)
+        (repo / "CHANGELOG.md").write_text(FIXTURE_CHANGELOG)
+        def git(*args):
+            subprocess.run(["git", "-c", "commit.gpgsign=false", *args], cwd=repo, check=True,
+                           capture_output=True, text=True)
+        git("init", "-q", "-b", "main")
+        git("add", "-A")
+        git("commit", "-qm", "base")
+        git("tag", "v0.4.0")
+        for subject in post_tag_subjects:
+            git("commit", "--allow-empty", "-qm", subject.strip())
+        return repo
+
+    def run_prepare(self, repo, *args):
+        return subprocess.run(
+            ["bash", str(SCRIPT), *args],
+            text=True, capture_output=True, check=False, cwd=repo,
+        )
+
+    def is_clean(self, repo):
+        result = subprocess.run(["git", "status", "--porcelain"], cwd=repo,
+                                capture_output=True, text=True, check=True)
+        return result.stdout.strip() == ""
+
+    def test_dry_run_infers_and_prints_plan_without_writing(self):
+        repo = self.make_git_repo()
+        result = self.run_prepare(repo, "--dry-run")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("0.5.0", result.stdout)
+        self.assertIn("- New pool API (#450)", result.stdout)
+        self.assertTrue(self.is_clean(repo))
+
+    def test_version_override_rejects_malformed(self):
+        repo = self.make_git_repo()
+        self.assertNotEqual(self.run_prepare(repo, "--version", "v0.5.0").returncode, 0)
+
+    def test_no_feat_fix_refuses_without_override(self):
+        repo = self.make_git_repo(post_tag_subjects=("chore(deps): bump\n",))
+        result = self.run_prepare(repo, "--dry-run")
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("--version", result.stdout + result.stderr)
 
 
 if __name__ == "__main__":

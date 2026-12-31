@@ -247,6 +247,112 @@ cmd_notes_complete() {
     ok "notes for ${version} are editorially complete"
 }
 
+version_gt() {
+    # version_gt A B — true when A is strictly greater than B, numerically.
+    awk -v a="$1" -v b="$2" 'BEGIN {
+        split(a, x, "."); split(b, y, ".")
+        for (i = 1; i <= 3; i++) {
+            if (x[i] + 0 > y[i] + 0) exit 0
+            if (x[i] + 0 < y[i] + 0) exit 1
+        }
+        exit 1
+    }'
+}
+
+last_release_tag() {
+    git describe --tags --abbrev=0 --exclude='*rc*' 2> /dev/null || true
+}
+
+print_plan() {
+    # Shared plan output: version, commits considered, generated section.
+    local version="$1" date="$2" subjects="$3" tag="$4"
+    local preview_dir
+    preview_dir=$(mktemp -d "${TMPDIR:-/tmp}/prepare-release-preview.XXXXXX")
+    cp CHANGELOG.md "${preview_dir}/CHANGELOG.md"
+    (
+        cd "${preview_dir}" \
+            && cmd_changelog "${version}" "${date}" "${subjects}" \
+            && awk -v v="${version}" '
+                index($0, "## [" v "] ") == 1 { f = 1; next }
+                f && /^## \[/ { exit }
+                f { print }' CHANGELOG.md
+    )
+    rm -rf "${preview_dir}"
+    echo "would bump: Cargo.toml, Cargo.lock (cargo update -w), the four ext-rabbit_rs constraint spots, README docker tag"
+    echo "base tag: ${tag}"
+}
+
+cmd_prepare() {
+    local mode="$1" override="${2:-}"
+    local version date subjects tag current
+    date=$(date +%F)
+    need_file "Cargo.toml"
+    need_file "CHANGELOG.md"
+    if [[ -n "${override}" ]]; then
+        if ! grep -qE "${VERSION_RE}" <<<"${override}"; then
+            echo "FAIL: malformed --version '${override}' (expected X.Y.Z)" >&2
+            exit 2
+        fi
+        current=$(cargo_workspace_version)
+        version_gt "${override}" "${current}" \
+            || fail "--version ${override} must be strictly greater than the current version ${current}"
+        version="${override}"
+    fi
+    subjects=$(mktemp "${TMPDIR:-/tmp}/prepare-release-subjects.XXXXXX")
+    if [[ "${mode}" == "--ci" ]]; then
+        [[ "$(git rev-parse --abbrev-ref HEAD)" == "main" ]] || fail "--ci must run on main"
+        [[ -z "$(git status --porcelain)" ]] || fail "--ci requires a clean tree"
+    elif [[ "${mode}" == "--no-pr" ]]; then
+        [[ -z "$(git status --porcelain)" ]] || fail "--no-pr requires a clean tree"
+    fi
+    tag=$(last_release_tag)
+    [[ -n "${tag}" ]] || fail "no release tag found (need at least one vX.Y.Z tag)"
+    git log "${tag}..HEAD" --no-merges --format=%B > "${subjects}"
+    if [[ -z "${version}" ]]; then
+        current=$(cargo_workspace_version)
+        version=$(cmd_infer "${current}" "${subjects}")
+    fi
+    echo "release plan: ${version} (from ${tag}, base version ${current:-inferred})"
+    echo "commits considered:"
+    sed 's/^/  /' "${subjects}"
+    case "${mode}" in
+        --dry-run)
+            print_plan "${version}" "${date}" "${subjects}" "${tag}"
+            echo "dry run: nothing written"
+            ;;
+        --no-pr)
+            cmd_changelog "${version}" "${date}" "${subjects}"
+            cmd_bump "${current}" "${version}"
+            cargo update -w
+            cmd_gates "${version}"
+            echo "changes left uncommitted for review; run: rtk ./scripts/check.sh"
+            ;;
+        --ci)
+            cmd_changelog "${version}" "${date}" "${subjects}"
+            cmd_bump "${current}" "${version}"
+            cargo update -w
+            cmd_gates "${version}"
+            local branch="chore/release-prepare-${version}"
+            git checkout -b "${branch}"
+            git add -A
+            git commit -m "chore(release): Prepare ${version} distribution"
+            git push -u origin "${branch}"
+            cat <<EOF
+Release ${version} prepared from ${tag}.
+
+Commits considered:
+$(sed 's/^/- /' "${subjects}")
+
+Review checklist:
+- [ ] Fill the Known limitations section (the TODO placeholder must be gone).
+- [ ] Asset matrix shape unchanged, or the four matrix files updated together.
+- [ ] Notes read as user-facing prose, not commit subjects.
+EOF
+            echo "PR_VERSION=${version}"
+            ;;
+    esac
+}
+
 usage() {
     cat >&2 <<EOF
 Usage: prepare-release.sh [--dry-run|--no-pr|--ci] [--version X.Y.Z]
@@ -282,7 +388,19 @@ main() {
             cmd_notes_complete "$2"
             ;;
         --dry-run|--no-pr|--ci)
-            fail "mode '${1}' not implemented yet"
+            local mode="$1" override=""
+            shift
+            while [[ $# -gt 0 ]]; do
+                case "$1" in
+                    --version)
+                        [[ $# -ge 2 ]] || usage
+                        override="$2"
+                        shift 2
+                        ;;
+                    *) usage ;;
+                esac
+            done
+            cmd_prepare "${mode}" "${override}"
             ;;
         *)
             usage
