@@ -76,6 +76,103 @@ php artisan rabbit-rs:work
 
 No extra configuration required: pop the queue directly — it is the connection's `queue` key — or declare more queues under the `subscriptions` escape hatch. A pop addressed to one queue of a multi-queue connection gets a dedicated single-queue consumer, so it never draws from the sibling queues (see [packages/laravel-queue/docs/reference.md](packages/laravel-queue/docs/reference.md#implicit-profiles)).
 
+## Smoke test
+
+Run this once after installing — it proves the extension, the broker, and the AMQP path work before you wire anything else. The default delay mode needs the delayed-message plugin; the script switches to TTL mode so it works on a stock broker.
+
+**1. Check the extension loads:**
+
+```bash
+php --ri rabbit_rs
+# rabbit_rs
+#
+# Version => 0.4.0
+```
+
+**2. Publish one confirmed message, consume it, ack it** — save as `rabbit-rs-smoke.php`:
+
+```php
+<?php
+
+// Publish one message, consume it back, ack it. Exits non-zero on failure.
+$hosts = getenv('RABBIT_RS_HOSTS') ?: '127.0.0.1:5672';
+[$host, $port] = array_pad(explode(':', $hosts, 2), 2, '5672');
+// A per-run queue isolates concurrent runs; it is deleted on success.
+$queue = 'rabbit-rs-smoke-' . bin2hex(random_bytes(4));
+
+$pool = new Goopil\RabbitRs\Pool([
+    'brokers' => [[
+        'name' => 'default',
+        'hosts' => [['host' => $host, 'port' => (int) $port]],
+        'vhost' => getenv('RABBIT_RS_VHOST') ?: '/',
+        'credentials' => [
+            'username' => getenv('RABBIT_RS_USERNAME') ?: 'guest',
+            'password' => getenv('RABBIT_RS_PASSWORD') ?: 'guest',
+        ],
+        'tls' => ['enabled' => false],
+        'heartbeat' => 30,
+    ]],
+    'workers' => [[
+        'name' => 'default',
+        'subscriptions' => [[
+            'name' => 'smoke',
+            'broker' => 'default',
+            'queue' => $queue,
+            'weight' => 1,
+            'prefetch' => 16,
+        ]],
+        'scheduler' => ['strategy' => 'weighted_fair'],
+    ]],
+    'topology_mode' => 'declare',
+    'delay' => ['mode' => 'ttl'], // stock brokers have no delayed-message plugin
+]);
+
+$id = bin2hex(random_bytes(16));
+$pool->publish([
+    'broker' => 'default',
+    'exchange' => '',
+    'routing_key' => $queue,
+    'payload' => json_encode(['smoke' => $id]),
+    'message_id' => $id,
+    'timeout_ms' => 5000,
+]);
+$pool->flush();
+
+$consumer = $pool->consumer('default');
+$delivery = $consumer->next(5000);
+if ($delivery === null) {
+    fwrite(STDERR, "FAIL: our message was not delivered within 5 s\n");
+    exit(1);
+}
+$payload = json_decode($delivery->payload(), true);
+$delivery->ack();
+$consumer->close();
+
+if (($payload['smoke'] ?? null) !== $id) {
+    fwrite(STDERR, "FAIL: received a different message than the one published\n");
+    exit(1);
+}
+$pool->deleteQueue('default', $queue);
+$pool->close();
+echo "OK: published, confirmed, consumed and acked ({$payload['smoke']})\n";
+```
+
+```bash
+RABBIT_RS_HOSTS=127.0.0.1:5672 php rabbit-rs-smoke.php
+# OK: published, confirmed, consumed and acked (d66be13991e0e9b8393bf0e317c78141)
+```
+
+**3. Laravel end to end** (driver installed): dispatch a job, drain it once, and look for `DONE` — the job ran and its ack was submitted. Settlement is asynchronous (`ack()` is fire-and-forget): at-least-once means a worker crash right after `DONE` can still cause a redelivery.
+
+```bash
+php artisan tinker --execute="App\Jobs\ProcessOrder::dispatch(42)->onConnection('rabbit-rs');"
+php artisan queue:work rabbit-rs --once
+# App\Jobs\ProcessOrder .. RUNNING
+# App\Jobs\ProcessOrder .. 7.56ms DONE
+```
+
+Anything else — wrong credentials surface as `ACCESS-REFUSED`, an unreachable broker as a connection error naming the message id — see [Troubleshooting](docs/reference.md#troubleshooting).
+
 ## What it does
 
 - **Long-running consumer** — one worker multiplexes subscriptions across many queues on its connection and survives broker restarts without manual intervention
@@ -104,6 +201,18 @@ No extra configuration required: pop the queue directly — it is the connection
 | Delivery | At-least-once in the confirmed delivery path; duplicates are possible and redelivery counters provide partial signals |
 
 - **Rust** 1.98.1 (contributors only — see [Contributing](#contributing))
+
+### Compatibility tiers
+
+Three tiers, from strongest to weakest guarantee — don't infer one from another:
+
+| Tier | PHP | Laravel | Platforms | Broker |
+|------|-----|---------|-----------|--------|
+| **Tested in CI** — broker-level functional proof (scope varies by platform) | 8.4, 8.5, 8.6 | 12, 13 | Every commit: framework tests across the matrix; broker integration + recovery chaos on Linux x86_64 (PHP 8.6). Nightly: Docker smoke on glibc/musl, x86_64/arm64 (PHP 8.4). Manual dispatch only: macOS ARM64 smoke — non-blocking, no recovery | RabbitMQ 4.2.9 |
+| **Supported** — pre-compiled binaries shipped per release, load-smoked and attested; the runtime path is shared with a CI-proven sibling | 8.2–8.5 (NTS + ZTS on Linux, NTS on macOS) | 12, 13 | Linux x86_64/arm64 × glibc/musl; macOS ARM64 | RabbitMQ 4.2.9+ |
+| **Should work** — no binaries, untested by us | 8.2+ (source build) | 12, 13 (enforced by Composer) | anything the source builds on | any AMQP 0-9-1 broker implementing the RabbitMQ extensions your config needs — the default safe mode requires publisher confirms |
+
+PHP 8.6 is CI-tested but its release artifacts ship once upstream publishes NTS 8.6 base images. What each shipped cell is proven for at the broker level (functional vs build-only) is detailed in the [distribution model](docs/reference.md#distribution-model).
 
 ## Distribution channels
 
