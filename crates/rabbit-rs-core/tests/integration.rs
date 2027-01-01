@@ -1644,7 +1644,10 @@ mod integration {
     }
 
     /// Finds the lab container backing `localhost:5672` (the compose project
-    /// names it `rabbitrs-rabbitmq-1`, with profile-dependent suffixes).
+    /// `rabbitrs` names its node `rabbitrs-rabbitmq-1`, with profile-dependent
+    /// variants). The project prefix keeps the restart and
+    /// permission-restoration steps away from any other Compose project's
+    /// broker that happens to run on this machine.
     fn lab_rabbitmq_container() -> String {
         let output = std::process::Command::new("docker")
             .args(["ps", "--format", "{{.Names}}"])
@@ -1652,7 +1655,7 @@ mod integration {
             .expect("docker must be available for the lab integration tests");
         String::from_utf8_lossy(&output.stdout)
             .lines()
-            .filter(|name| name.contains("rabbitmq-1"))
+            .filter(|name| name.starts_with("rabbitrs") && name.contains("rabbitmq-1"))
             .max_by_key(|name| name.len())
             .expect(
                 "lab RabbitMQ node 1 must be running; start the lab with scripts/lab-up.sh with-plugin",
