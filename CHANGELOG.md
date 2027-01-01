@@ -20,7 +20,6 @@ Releases `v0.0.1` and `v0.0.2` predate this changelog; their tags remain availab
 * **release:** address automation review findings ([#460](https://github.com/Goopil/php-rabbit-rs/issues/460)) ([32d0c56](https://github.com/Goopil/php-rabbit-rs/commit/32d0c567609f5d7ea620ef9aaa6392635121fdad))
 * **release:** make Known limitations optional ([#463](https://github.com/Goopil/php-rabbit-rs/issues/463)) ([78a23a9](https://github.com/Goopil/php-rabbit-rs/commit/78a23a98b83e2f183fb3b584672c4ae5ebfd9b1d))
 * **release:** Point split-laravel at the canonical mirror name ([#459](https://github.com/Goopil/php-rabbit-rs/issues/459)) ([47fdef8](https://github.com/Goopil/php-rabbit-rs/commit/47fdef891c8a71d7e0f38b93854c070fc0073ed0)), refs [#395](https://github.com/Goopil/php-rabbit-rs/issues/395)
-
 ## [0.5.0] - 2026-12-31
 
 ### Added
