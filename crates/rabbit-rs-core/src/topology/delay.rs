@@ -4,12 +4,15 @@ use std::{
     time::Duration,
 };
 
+use bytes::Bytes;
 use sha2::{Digest, Sha256};
 
 use crate::{
     config::{DelayConfig, DelayMode, ValidatedConfig},
     publisher::Destination,
-    transport::{ExchangeKind, ExchangeSpec, Headers, QueueKind, QueueSpec, TopologyChannel},
+    transport::{
+        ExchangeKind, ExchangeSpec, HeaderValue, Headers, QueueKind, QueueSpec, TopologyChannel,
+    },
 };
 
 /// Prefix reserved by Rabbit RS for the synthesized TTL delay queues.
@@ -30,6 +33,18 @@ pub fn delayed_exchange_name(exchange: &str) -> String {
     } else {
         format!("{exchange}.delayed")
     }
+}
+
+/// Retry destination that is exclusive to the source queue on its broker.
+#[must_use]
+pub(crate) fn retry_destination(queue: &str) -> Destination {
+    Destination::new(String::new(), queue.to_owned())
+}
+
+/// Resolves a configured route destination for one queue.
+#[must_use]
+pub(crate) fn route_destination(exchange: &str, routing_key: &str, queue: &str) -> Destination {
+    Destination::new(exchange.to_owned(), routing_key.replace("{queue}", queue))
 }
 
 /// The durable `x-delayed-message` (direct) exchange spec for a delayed
@@ -134,8 +149,7 @@ impl TtlBucketPlan {
         &self.buckets
     }
 
-    /// Returns the clamped expiry margin the plan stamps into `x-expires`
-    /// (`bucket + margin`); the keep-alive period derives from it.
+    /// Returns the clamped margin used to schedule passive bucket keep-alives.
     #[must_use]
     pub const fn expiry_margin(&self) -> Duration {
         self.expiry_margin
@@ -143,12 +157,9 @@ impl TtlBucketPlan {
 
     /// Builds the durable delay queue for a destination and rounded bucket.
     ///
-    /// The queue name binds the destination **and** a fingerprint of every
-    /// broker-visible argument (`x-message-ttl`, `x-expires`,
-    /// `x-dead-letter-*`): two configurations with different arguments
-    /// therefore declare two distinct queues instead of fighting over one
-    /// name. This avoids that argument mismatch during rolling deploys; it
-    /// does not protect work in retired queues from `x-expires`.
+    /// The queue name binds the destination and broker-visible arguments.
+    /// Quorum dead-lettering uses `at-least-once` with `reject-publish`, and
+    /// the queue has no `x-expires` so an occupied bucket cannot expire.
     ///
     /// # Errors
     ///
@@ -168,11 +179,20 @@ impl TtlBucketPlan {
             dead_letter_exchange: Some(destination.exchange.to_string()),
             dead_letter_routing_key: Some(destination.routing_key.to_string()),
             message_ttl: Some(bucket),
-            expires: Some(bucket.saturating_add(self.expiry_margin)),
+            expires: None,
             delivery_limit: None,
-            arguments: crate::transport::Headers::new(),
+            arguments: Headers::from([
+                (
+                    "x-dead-letter-strategy".to_owned(),
+                    HeaderValue::Binary(Bytes::from_static(b"at-least-once")),
+                ),
+                (
+                    "x-overflow".to_owned(),
+                    HeaderValue::Binary(Bytes::from_static(b"reject-publish")),
+                ),
+            ]),
         };
-        spec.name = self.stable_queue_name(destination, bucket);
+        spec.name = Self::stable_queue_name(destination, bucket);
         Ok(spec)
     }
 
@@ -184,32 +204,28 @@ impl TtlBucketPlan {
     pub fn expected_queue_names(&self, destination: &Destination) -> Vec<String> {
         self.buckets
             .iter()
-            .map(|bucket| self.stable_queue_name(destination, *bucket))
+            .map(|bucket| Self::stable_queue_name(destination, *bucket))
             .collect()
     }
 
     /// Deterministic queue name binding the destination and the declaring
     /// arguments: `rabbit-rs.delay.{destination}.{args}.{bucket_ms}`.
-    fn stable_queue_name(&self, destination: &Destination, bucket: Duration) -> String {
+    fn stable_queue_name(destination: &Destination, bucket: Duration) -> String {
         format!(
             "{DELAY_QUEUE_PREFIX}{}.{}.{}",
             destination_hash(destination),
-            self.args_fingerprint(destination, bucket),
+            Self::args_fingerprint(destination, bucket),
             bucket.as_millis()
         )
     }
 
     /// Fingerprint of the declaring arguments of a synthesized delay queue.
     ///
-    /// Covers every broker-visible argument `queue_for` sets beyond the
-    /// queue type: the bucket (`x-message-ttl`), the expiry margin
-    /// (`x-expires = bucket + margin`) and the dead-letter target. Any new
-    /// argument added to `queue_for` MUST join this digest, otherwise two
-    /// argument variants would collide on one queue name.
-    fn args_fingerprint(&self, destination: &Destination, bucket: Duration) -> String {
+    /// Covers the bucket and dead-letter target. Any new broker-visible
+    /// argument added to `queue_for` MUST join this digest.
+    fn args_fingerprint(destination: &Destination, bucket: Duration) -> String {
         let mut digest = Sha256::new();
         digest.update(bucket.as_millis().to_be_bytes());
-        digest.update(self.expiry_margin.as_millis().to_be_bytes());
         hash_field(&mut digest, &destination.exchange);
         hash_field(&mut digest, &destination.routing_key);
         hex_prefix(&digest.finalize(), 8)

@@ -9,6 +9,7 @@ use std::time::Duration;
 use bytes::Bytes;
 use common::driver;
 use laravel::queue::{Driver as _, ReservedJob as _};
+use laravel_queue_rabbit_rs::RabbitRsDriver;
 use rabbit_rs_core::consumer::APPLICATION_ATTEMPTS_HEADER;
 use rabbit_rs_core::transport::mock::TransportOperation;
 use rabbit_rs_core::transport::{Delivery, HeaderValue};
@@ -44,6 +45,7 @@ async fn reserve_returns_job_from_mock_delivery() {
     assert_eq!(job.queue(), "jobs");
     assert_eq!(job.payload(), r#"{"job":"App\\Job"}"#);
     assert_eq!(job.attempts(), 3);
+    assert_eq!(job.message_id(), "m-1");
 }
 
 #[tokio::test(start_paused = true)]
@@ -93,7 +95,7 @@ async fn reserve_long_polls_without_busy_loop() {
 }
 
 #[tokio::test(start_paused = true)]
-async fn reserve_rejects_non_utf8_payload_and_fails() {
+async fn reserve_suspends_on_non_utf8_payload_and_leaves_it_for_redelivery() {
     let (driver, transport) = driver();
     transport.keep_delivery_stream_open();
     transport.push_delivery(Ok(scripted_delivery(1, b"\xff\xfe invalid utf8", 1)));
@@ -106,6 +108,38 @@ async fn reserve_rejects_non_utf8_payload_and_fails() {
     assert!(
         error.to_string().to_lowercase().contains("utf-8"),
         "error must name the payload problem: {error}"
+    );
+    assert!(
+        transport
+            .operations()
+            .iter()
+            .any(|operation| matches!(operation, TransportOperation::CloseChannel))
+    );
+    assert!(
+        !transport.operations().iter().any(|operation| matches!(
+            operation,
+            TransportOperation::Reject { requeue: false, .. }
+        ))
+    );
+
+    let open_consumers = transport
+        .operations()
+        .iter()
+        .filter(|operation| matches!(operation, TransportOperation::OpenConsumer))
+        .count();
+    let suspended = driver
+        .reserve(&["jobs".to_owned()])
+        .await
+        .expect_err("repeated reserve stays suspended instead of hot-looping");
+    assert!(suspended.to_string().contains("suspended"));
+    assert_eq!(
+        transport
+            .operations()
+            .iter()
+            .filter(|operation| matches!(operation, TransportOperation::OpenConsumer))
+            .count(),
+        open_consumers,
+        "suspended reserves do not reacquire the source"
     );
 }
 
@@ -191,4 +225,81 @@ async fn reserve_reopens_after_a_recovery_generation_change() {
     .expect("second reserve succeeds")
     .expect("a job is available");
     assert_eq!(second.payload(), r#"{"n":2}"#);
+}
+
+#[tokio::test(start_paused = true)]
+async fn renew_loses_only_when_the_delivery_source_is_replaced() {
+    let config: rabbit_rs_core::config::Config = serde_json::from_value(serde_json::json!({
+        "brokers": [
+            {
+                "name": "primary",
+                "hosts": [{"host": "primary.local", "port": 5672}],
+                "vhost": "/",
+                "credentials": {"username": "guest", "password": "guest"},
+                "tls": {},
+                "heartbeat": 60,
+            },
+            {
+                "name": "secondary",
+                "hosts": [{"host": "secondary.local", "port": 5672}],
+                "vhost": "/",
+                "credentials": {"username": "guest", "password": "guest"},
+                "tls": {},
+                "heartbeat": 60,
+            },
+        ],
+        "workers": [{
+            "name": "main",
+            "subscriptions": [
+                {"name": "jobs", "broker": "primary", "queue": "jobs", "weight": 1, "prefetch": 10},
+                {"name": "billing", "broker": "secondary", "queue": "billing", "weight": 1, "prefetch": 10},
+            ],
+            "scheduler": {"strategy": "weighted_fair"},
+        }],
+        "topology_mode": "external",
+        "routes": {},
+        "delay": {"mode": "ttl"},
+        "publisher": {"safety": "safe", "confirms": true},
+        "consumer": {"max_attempts": null},
+        "queue_type": "quorum",
+        "queue_durable": true,
+    }))
+    .expect("multi-broker config deserializes");
+    let config = Arc::new(config.validate().expect("multi-broker config validates"));
+    let transport = Arc::new(rabbit_rs_core::transport::mock::MockTransport::default());
+    transport.keep_delivery_stream_open();
+    transport.push_delivery(Ok(scripted_delivery(1, br#"{"n":1}"#, 1)));
+    let driver = RabbitRsDriver::connect_with_transport(config, transport.clone())
+        .expect("safe multi-broker config");
+    let job = driver
+        .reserve(&["jobs".to_owned(), "billing".to_owned()])
+        .await
+        .expect("reserve succeeds")
+        .expect("a job is available");
+    assert_eq!(
+        job.renew().await.expect("current source"),
+        laravel::queue::Reservation::Held
+    );
+    let broker = if job.queue() == "jobs" {
+        "primary"
+    } else {
+        "secondary"
+    };
+
+    driver
+        .simulate_connection_loss_for_broker(
+            broker,
+            rabbit_rs_core::transport::TransportError::connection("source replaced"),
+        )
+        .await
+        .expect("source loss reported");
+    for _ in 0..20 {
+        tokio::time::advance(Duration::from_millis(100)).await;
+        tokio::task::yield_now().await;
+    }
+
+    assert_eq!(
+        job.renew().await.expect("stale source is lost"),
+        laravel::queue::Reservation::Lost
+    );
 }

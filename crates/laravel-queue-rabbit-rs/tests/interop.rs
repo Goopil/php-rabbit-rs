@@ -1,14 +1,10 @@
-//! Cross-stack interop tests against the `RabbitMQ` lab: the wire conventions
-//! the PHP driver (`goopil/rabbit-rs-laravel`) and this driver share because
-//! both publish and consume through `rabbit-rs-core`.
-//!
-//! The PHP leg is emulated through the broker's management API with the exact
-//! envelope and headers the PHP driver emits; a full PHP round-trip lives in
-//! the Laravel package's own Integration suite.
+//! Cross-stack transport tests against the `RabbitMQ` lab, using both the real
+//! PHP queue driver and the Rust driver. They do not promise that either
+//! framework can execute the other runtime's job object.
 
 #![cfg(feature = "integration")]
 
-use std::time::Duration;
+use std::{env, path::Path, process::Command, time::Duration};
 
 use laravel::queue::{Driver as _, ReservedJob as _};
 use laravel_queue_rabbit_rs::{RabbitMqSettings, RabbitRsDriver, TlsSettings};
@@ -42,51 +38,49 @@ fn unique_queue(label: &str) -> String {
     )
 }
 
-/// Publishes a Laravel-PHP-shaped envelope through the management API, the
-/// same default-exchange route and conventions the PHP driver uses.
-fn php_style_publish(queue: &str, payload: &str, message_id: &str) {
-    let body = serde_json::json!({
-        "properties": {
-            "content_type": "application/json",
-            "message_id": message_id,
-            "delivery_mode": 2,
-            "headers": { APPLICATION_ATTEMPTS_HEADER: 1 },
-        },
-        "routing_key": queue,
-        "payload": payload,
-        "payload_encoding": "string",
-    });
-    let output = std::process::Command::new("curl")
+fn php_bridge_enabled() -> bool {
+    env::var_os("RABBIT_RS_PHP_BIN").is_some() && env::var_os("RABBIT_RS_PHP_EXTENSION").is_some()
+}
+
+/// Runs a focused Pest test against the real PHP driver when the integration
+/// script provides its built extension and Composer dependencies.
+fn run_php_driver(direction: &str, queue: &str, payload: &str) -> bool {
+    let (Ok(php), Ok(extension)) = (
+        env::var("RABBIT_RS_PHP_BIN"),
+        env::var("RABBIT_RS_PHP_EXTENSION"),
+    ) else {
+        eprintln!("skipping PHP interop leg: integration script did not provide PHP");
+        return false;
+    };
+    let package = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../packages/laravel-queue");
+    let extension_argument = format!("extension={extension}");
+    let output = Command::new(php)
         .args([
-            "-sf",
-            "-u",
-            "admin:admin_lab",
-            "-H",
-            "content-type: application/json",
-            "-X",
-            "POST",
-            "http://localhost:15672/api/exchanges/%2Forders-eu/amq.default/publish",
             "-d",
-            &body.to_string(),
+            &extension_argument,
+            "vendor/bin/pest",
+            "tests/Integration/InteropTest.php",
         ])
+        .env("RABBIT_RS_INTEROP_DIRECTION", direction)
+        .env("RABBIT_RS_INTEROP_QUEUE", queue)
+        .env("RABBIT_RS_INTEROP_PAYLOAD", payload)
+        .current_dir(package)
         .output()
-        .expect("curl must be available in the lab environment");
+        .expect("PHP must run for the integration interop leg");
     assert!(
         output.status.success(),
-        "management publish failed: {}",
+        "PHP driver interop ({direction}) failed:\n{}\n{}",
+        String::from_utf8_lossy(&output.stdout),
         String::from_utf8_lossy(&output.stderr)
     );
-    let response = String::from_utf8_lossy(&output.stdout);
-    assert!(
-        response.contains("\"routed\":true"),
-        "the php-style publish must be routed to the queue: {response}"
-    );
+    true
 }
 
 #[tokio::test]
 async fn rust_push_carries_the_php_visible_conventions() {
     let queue = unique_queue("rust-push");
-    let driver = RabbitRsDriver::connect(settings(&queue).compile().expect("settings compile"));
+    let driver = RabbitRsDriver::connect(settings(&queue).compile().expect("settings compile"))
+        .expect("the driver settings require Safe mode without a core attempt cap");
     let _ = driver.clear(&queue).await;
 
     let payload =
@@ -122,20 +116,15 @@ async fn rust_push_carries_the_php_visible_conventions() {
 }
 
 #[tokio::test]
-async fn php_style_dispatch_is_consumable_by_rust() {
+async fn real_php_driver_publish_is_consumable_by_rust() {
     let queue = unique_queue("php-dispatch");
-    let driver = RabbitRsDriver::connect(settings(&queue).compile().expect("settings compile"));
-    // Declare the queue first (declare-on-use) so the management publish is
-    // routable, then empty it.
-    driver
-        .push(&queue, r#"{"warm":true}"#.to_owned(), Duration::ZERO)
-        .await
-        .expect("declare push");
-    assert_eq!(driver.clear(&queue).await.expect("clear"), 1);
-
     let payload =
         r#"{"displayName":"App\\Jobs\\ShipOrder","job":"App\\Jobs\\ShipOrder","data":{"id":9}}"#;
-    php_style_publish(&queue, payload, "018f1c00-0000-7000-8000-000000000009");
+    if !run_php_driver("publish", &queue, payload) {
+        return;
+    }
+    let driver = RabbitRsDriver::connect(settings(&queue).compile().expect("settings compile"))
+        .expect("the driver settings require Safe mode without a core attempt cap");
 
     let job = tokio::time::timeout(
         Duration::from_secs(15),
@@ -148,8 +137,29 @@ async fn php_style_dispatch_is_consumable_by_rust() {
     assert_eq!(job.payload(), payload);
     assert_eq!(job.queue(), queue);
     assert_eq!(job.attempts(), 1);
+    assert_ne!(job.message_id(), "");
     assert_eq!(
         job.delete().await.expect("delete"),
         laravel::queue::Reservation::Held
     );
+}
+
+#[tokio::test]
+async fn real_php_driver_consumes_rust_publication() {
+    if !php_bridge_enabled() {
+        eprintln!("skipping PHP interop leg: integration script did not provide PHP");
+        return;
+    }
+    let queue = unique_queue("rust-dispatch");
+    let payload =
+        r#"{"displayName":"App\\Jobs\\ShipOrder","job":"App\\Jobs\\ShipOrder","data":{"id":11}}"#;
+    let driver = RabbitRsDriver::connect(settings(&queue).compile().expect("settings compile"))
+        .expect("the driver settings require Safe mode without a core attempt cap");
+    driver
+        .push(&queue, payload.to_owned(), Duration::ZERO)
+        .await
+        .expect("Rust publish confirmed");
+
+    run_php_driver("consume", &queue, payload);
+    driver.close().await;
 }

@@ -4,7 +4,7 @@
 
 **Goal:** Ship `laravel-queue-rabbit-rs`, a RabbitMQ queue driver for Laravel Rust built on `rabbit-rs-core`, implementing the framework's `Driver`/`ReservedJob` traits with push consumption, publisher confirms, TTL delay queues, and recovery-aware reservations.
 
-**Architecture:** A thin adapter crate (`crates/laravel-queue-rabbit-rs/`) mapping laravel-rust's `Driver` trait onto `rabbit-rs-core`'s `ClientPool`: `push` → `publish_batch` (Safe mode, confirms), `reserve` → one `ConsumerHandle` over all configured queues (long-poll `next()`), settlement → `Delivery::try_ack/try_release/try_reject` with stale-generation errors mapped to `Reservation::Lost`. Typed settings compile to core's `ValidatedConfig`; core owns topology, delay buckets, and recovery.
+**Architecture:** A thin adapter crate (`crates/laravel-queue-rabbit-rs/`) mapping laravel-rust's `Driver` trait onto `rabbit-rs-core`'s `ClientPool`: `push` → confirmed `publish_batch` in effective Safe mode, `reserve` → one `ConsumerHandle` over all configured queues (long-poll `next()`), and Rust settlement → additive wait-for-result ACK/reject/release APIs. Explicit Laravel releases, including zero delay, republish with an incremented attempt header, await confirmation, then ACK the original. Typed settings compile to core's `ValidatedConfig`; core owns topology, delay buckets, and recovery.
 
 **Tech Stack:** Rust 1.99 (edition 2024), `rabbit-rs-core` (path dep), `laravel-rust` 0.7, `bytes`, `uuid`, `tokio` (time/sync). Mock transport + paused Tokio time for unit tests; Docker RabbitMQ lab for integration.
 
@@ -80,7 +80,7 @@
 
 **Interfaces:**
 - Consumes: `ClientPool::consumer(profile: &str) -> Result<ConsumerHandle, ClientError>`, `ValidatedConfig::synthesize_auto_profile(name)` (auto profile per route; verify signature at implementation), `ConsumerHandle::next() -> Result<Delivery, ConsumerError>` (long poll), `Delivery { payload: Bytes, attempts: u32, subscription: SubscriptionId, .. }` (pub fields).
-- Produces: `RabbitRsJob { /* driver handle + delivery + queue name */ }` implementing `ReservedJob` (`queue()` = subscription's queue name, `payload()` = `&str` of payload — payload is UTF-8 JSON; invalid UTF-8 → reserve maps to a terminal error and rejects the delivery, `attempts()` = `delivery.attempts`), and `Driver::reserve(queues)` — opens one consumer over the configured profile on first use, then awaits `next()`; long-polls indefinitely (framework cancels on stop); returns `Err` on closed consumer / terminal consumer error. Never busy-polls.
+- Produces: `RabbitRsJob { /* driver handle + delivery + queue name */ }` implementing `ReservedJob` (`queue()` = subscription's queue name, `payload()` = `&str` of payload, `attempts()` = `delivery.attempts`, `message_id()` = stable AMQP identifier). Invalid UTF-8 leaves the delivery unacknowledged, closes the composite source under a bound, and suspends the reserve loop until a new driver is created; it is not rejected without a reliable quarantine destination.
 
 - [ ] **Step 1: Write failing tests** — `tests/reserve.rs` (mock transport, paused time):
   - `reserve_returns_job_from_mock_delivery`: script a delivery on queue Q → `Some(job)` with `payload()`, `attempts()`, `queue()` correct.
@@ -95,8 +95,8 @@
 - Test: `crates/laravel-queue-rabbit-rs/tests/settlement.rs`
 
 **Interfaces:**
-- Consumes: `Delivery::try_ack() -> Result<(), SettlementErrorKind>`, `try_release(Duration)`, `try_reject(bool)` (sync, deterministic — stale-generation/closed errors return immediately).
-- Produces: on `RabbitRsJob`: `delete()` = `try_ack` → `Ok(Held)` / stale-or-closed → `Ok(Lost)`; `release(delay)` = `try_release(delay)` (same mapping); `renew()` = `Ok(Held)` while the underlying consumer handle is open (`is_closed()` false), `Ok(Lost)` otherwise. `try_release` on a delivery whose delay exceeds max bucket → still `Held` (core maps bucket).
+- Consumes: additive `Delivery::{ack_and_wait, release_and_wait, reject_and_wait}` results; legacy `try_*` methods remain for PHP.
+- Produces: on `RabbitRsJob`: `delete()` and `release(delay)` await core settlement; `Held` is returned only after the operation completes, while transport/source errors return `Lost` or a surfaced error. `release(0)` republishes and increments attempts. `renew()` checks the exact source generation. The broker still does not provide an individual confirmation for an AMQP ACK.
 
 - [ ] **Step 1: Write failing tests** — `tests/settlement.rs`:
   - `delete_acks_and_reports_held`: assert wire ack observed + `Reservation::Held`.
@@ -112,8 +112,8 @@
 - Test: `crates/laravel-queue-rabbit-rs/tests/clear_sizes.rs`
 
 **Interfaces:**
-- Consumes: `ClientPool::queue_size(broker, queue) -> Result<u32, ClientError>`, `purge_queue(broker, queue)`, `QueueSizes` (check exact fields on docs.rs 0.7 at implementation; fill what the type exposes).
-- Produces: `clear(queue)` = read `queue_size` → `purge_queue` → return pre-purge count as `u64` (documented approximation); `sizes(queue)` = `Some(QueueSizes { .. })` from `queue_size`.
+- Consumes: `ClientPool::queue_size(broker, queue) -> Result<u32, ClientError>`, `clear_route(broker, queue)`, `QueueSizes` (check exact fields on docs.rs 0.7 at implementation; fill what the type exposes).
+- Produces: `clear(queue)` reads the approximate main-queue count, purges the main queue and safe TTL buckets for the source retry destination/effective configured route, then returns the main count. Shared or externally unverifiable named-exchange destinations fail before purging; concurrent publishes/reservations are not an atomic snapshot. Plugin-stored messages and historical ambiguous buckets require explicit operator drainage.
 
 - [ ] **Step 1: Failing tests** — `tests/clear_sizes.rs`: `clear_purges_and_returns_count` (mock reports size 7 → clear returns 7, purge observed); `sizes_reports_depth` (→ `Some`, depth 7); `sizes_of_unknown_queue_errors` → `Err`. **Step 2: Run** → FAIL. **Step 3: Implement.** **Step 4: Run** → PASS + clippy. **Step 5: Commit** `feat(rust): implement Driver::clear and sizes (#455)`
 
@@ -145,9 +145,19 @@
   - `clear_empties_queue`.
   - `two_workers_reserve_without_duplicate_within_lease` (two consumers, same queue, disjoint deliveries).
   - `ack_survives_reconnect_only_when_generation_current` (kill broker conn mid-job per lab tooling → Lost; after recovery new deliveries ack fine).
-  - `tests/interop.rs` (env-gated): `rust_push_php_style_payload_is_consumable` — publish a Laravel-PHP-shaped envelope (JSON body `displayName`/`job`/`data`, `laravel.attempts` header) from Rust and consume it via the same conventions the PHP driver uses (assert a PHP lab script consumes it OR assert byte-level convention equality with the PHP driver's mapper fixtures — prefer the real round-trip via the lab's PHP leg); `php_dispatch_rust_consumes` — reverse direction.
+  - `tests/interop.rs` (env-gated): use the real PHP queue driver in both directions for raw JSON payload transport; verify PHP raw publish omits the Rust attempts header and Rust resolves the initial attempt. Do not claim cross-runtime job-object execution.
 - [ ] **Step 2: Run** with lab: `./scripts/test-integration.sh` → FAIL (new tests not wired) or tests fail.
 - [ ] **Step 3: Implement** tests + wire into script; write `README.md` (driver name, settings table, wire conventions + documented limits: nearest-bucket delays, clear is approximate, interop guarantees limited).
 - [ ] **Step 4: Run** → PASS.
 - [ ] **Step 5: Gates** — `rtk cargo fmt --all`, `rtk cargo deny check` (new deps `laravel-rust`, `uuid`, `bytes` pass advisories/licenses), `rtk ./scripts/check.sh` → all green.
 - [ ] **Step 6: Commit** `test(rust): integration and PHP interop coverage for laravel-queue-rabbit-rs (#455)`
+
+## PR #458 reliability hardening
+
+The original seven-task implementation above records the crate's initial delivery. The subsequent PR #458 hardening adds the following invariants:
+
+- Rust driver constructors reject non-Safe publication, a non-null core retry cap, and plugin/auto delay modes. Positive delays require declared TTL topology; external topology remains available for immediate work and returns an explicit error for delayed operations.
+- TTL buckets are quorum queues with reliable dead-letter strategy/overflow arguments and no `x-expires`. RabbitMQ version and operator policies remain deployment preconditions; integration must be validated on the supported lab before making a broker-wide guarantee.
+- Retries use the source queue's default-exchange destination, and purge/keep-alive share that resolver. Purge refuses shared or unverifiable destinations; historical buckets must be drained before cleanup.
+- Recovery invalidates only the cached composite handle that reported replacement. Renewal is source-generation-aware; invalid UTF-8 leaves the job unacknowledged and suspends the driver under a bounded close.
+- Settlement error, cancellation, retry count, and source-recovery cases are covered by mock tests. Real PHP/Rust interop is transport-only and requires the integration script's PHP extension bridge.

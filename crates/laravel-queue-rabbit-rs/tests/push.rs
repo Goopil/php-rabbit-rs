@@ -9,6 +9,7 @@ use bytes::Bytes;
 use common::{driver, find_publish};
 use laravel::queue::Driver as _;
 use laravel_queue_rabbit_rs::{RabbitMqSettings, RabbitRsDriver};
+use rabbit_rs_core::config::TopologyMode;
 use rabbit_rs_core::consumer::APPLICATION_ATTEMPTS_HEADER;
 use rabbit_rs_core::transport::mock::{MockTransport, TransportOperation};
 use rabbit_rs_core::transport::{HeaderValue, PublishConfirmation, QueueSpec};
@@ -89,7 +90,8 @@ async fn delayed_push_to_an_unreachable_default_exchange_key_is_refused() {
     .compile()
     .expect("valid settings");
     let transport = Arc::new(MockTransport::default());
-    let driver = RabbitRsDriver::connect_with_transport(config, transport.clone());
+    let driver = RabbitRsDriver::connect_with_transport(config, transport.clone())
+        .expect("settings require Safe mode without a core attempt cap");
 
     // A queue is implicitly bound to the default exchange under its own name
     // only: the TTL bucket dead-letters to `jobs.key`, which nothing
@@ -142,6 +144,50 @@ async fn push_with_delay_routes_to_ttl_bucket() {
         .collect();
     assert_eq!(buckets.len(), 1, "one delay bucket declared: {buckets:?}");
     assert_eq!(buckets[0], Duration::from_secs(5));
+}
+
+#[tokio::test(start_paused = true)]
+async fn positive_submillisecond_push_rounds_up_to_first_ttl_bucket() {
+    let (driver, transport) = driver();
+    transport.push_confirmation(Ok(PublishConfirmation::Ack(None)));
+
+    driver
+        .push("jobs", "{}".to_owned(), Duration::from_nanos(1))
+        .await
+        .expect("positive sub-millisecond delay is preserved");
+
+    let buckets: Vec<Duration> = transport
+        .operations()
+        .into_iter()
+        .filter_map(|operation| match operation {
+            TransportOperation::DeclareQueue(QueueSpec {
+                name, message_ttl, ..
+            }) if name != "jobs" => message_ttl,
+            _ => None,
+        })
+        .collect();
+    assert_eq!(buckets, [Duration::from_secs(1)]);
+    assert_ne!(find_publish(&transport).routing_key.as_ref(), "jobs");
+}
+
+#[tokio::test(start_paused = true)]
+async fn external_topology_rejects_positive_delays_before_broker_operations() {
+    let settings = RabbitMqSettings {
+        topology: TopologyMode::External,
+        ..common::settings()
+    };
+    let config = settings.compile().expect("valid external settings");
+    let transport = Arc::new(MockTransport::default());
+    let driver = RabbitRsDriver::connect_with_transport(config, transport.clone())
+        .expect("external topology still supports immediate work");
+
+    let error = driver
+        .push("jobs", "{}".to_owned(), Duration::from_secs(1))
+        .await
+        .expect_err("delays require core-managed topology declarations");
+
+    assert!(error.to_string().contains("Declare"));
+    assert_eq!(transport.operations().len(), 0);
 }
 
 #[tokio::test(start_paused = true)]

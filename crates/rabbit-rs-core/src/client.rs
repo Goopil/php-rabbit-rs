@@ -8,7 +8,7 @@ use std::{
 use tokio::sync::Mutex as AsyncMutex;
 
 use crate::{
-    config::{SafetyMode, ValidatedConfig, WorkerProfile},
+    config::{SafetyMode, TopologyMode, ValidatedConfig, WorkerProfile},
     consumer::{ConsumerError, ConsumerHandle},
     metrics::{Metrics, MetricsSnapshot},
     pool::{RecoveryCoordinator, RecoveryCoordinatorConfig, RecoveryCoordinatorHandle},
@@ -73,31 +73,67 @@ fn worker_brokers(worker: &crate::config::WorkerProfile) -> Vec<String> {
 }
 
 /// Destinations whose TTL bucket queues can hold deferred jobs for `queue`
-/// on `broker`: the `(queue, queue)` retry destination the consumer-side
-/// delayed release publishes through, plus every configured publish route of
-/// the broker with its `{queue}` template resolved to the cleared queue name
-/// (the destination a delayed publish through that route used). Mirrors the
-/// delay keep-alive's destination derivation, scoped to the cleared queue;
-/// the result is bounded by the configured route count (deduplicated).
+/// on `broker`: its exclusive default-exchange retry destination plus
+/// configured publish routes that can be proven safe to purge.
 fn clear_route_destinations(
     config: &ValidatedConfig,
     broker: &str,
     queue: &str,
-) -> Vec<Destination> {
-    let mut destinations = vec![Destination::new(queue, queue)];
-    for route in config.routes().values() {
-        if route.broker != broker {
-            continue;
-        }
-        let destination = Destination::new(
-            route.exchange.clone(),
-            route.routing_key.replace("{queue}", queue),
-        );
-        if !destinations.contains(&destination) {
-            destinations.push(destination);
-        }
+) -> Result<Vec<Destination>, ClientError> {
+    let retry = crate::topology::delay::retry_destination(queue);
+    let mut destinations = vec![retry.clone()];
+    let route = config
+        .routes()
+        .get(queue)
+        .or_else(|| config.routes().get("default"));
+    let Some(route) = route.filter(|route| route.broker == broker) else {
+        return Ok(destinations);
+    };
+    let routing_key = route.routing_key.replace("{queue}", queue);
+    let destination =
+        crate::topology::delay::route_destination(&route.exchange, &route.routing_key, queue);
+    if destination == retry {
+        return Ok(destinations);
     }
-    destinations
+    if route.exchange.is_empty() && routing_key != queue {
+        return Err(ClientError::new(
+            ClientErrorKind::Configuration,
+            format!(
+                "clear_route cannot safely purge route destination for queue '{queue}' on broker '{broker}': default-exchange routing key '{routing_key}' is not the source queue"
+            ),
+        ));
+    }
+    if config.topology_mode() != TopologyMode::Declare && !route.exchange.is_empty() {
+        return Err(ClientError::new(
+            ClientErrorKind::Configuration,
+            format!(
+                "clear_route cannot prove that named-exchange destination '{}' is exclusive to queue '{queue}' on broker '{broker}' outside declare topology mode",
+                route.exchange
+            ),
+        ));
+    }
+    if config.topology_mode() == TopologyMode::Declare
+        && config.worker_profiles().iter().any(|worker| {
+            worker.subscriptions.iter().any(|subscription| {
+                subscription.broker == broker
+                    && subscription.queue != queue
+                    && crate::topology::delay::route_destination(
+                        &route.exchange,
+                        &route.routing_key,
+                        &subscription.queue,
+                    ) == destination
+            })
+        })
+    {
+        return Err(ClientError::new(
+            ClientErrorKind::Configuration,
+            format!(
+                "clear_route cannot purge shared destination for queue '{queue}' on broker '{broker}'"
+            ),
+        ));
+    }
+    destinations.push(destination);
+    Ok(destinations)
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -730,8 +766,8 @@ impl ClientPool {
     /// [`Self::purge_queue`] leaves deferred jobs sitting in the plan's
     /// synthesized `rabbit-rs.delay.*` bucket queues, where they dead-letter
     /// back into the cleared queue and still execute after the clear. The
-    /// swept buckets are derived from the compiled delay plan for
-    /// [`clear_route_destinations`] of the queue's broker.
+    /// swept buckets include the queue's exclusive retry destination and
+    /// configured publish routes whose destinations can be proven safe.
     ///
     /// In plugin mode there is nothing to purge beyond the queue itself:
     /// plugin-mode delayed messages live on the delayed exchange path and
@@ -748,18 +784,21 @@ impl ClientPool {
     /// # Errors
     ///
     /// Returns a typed error for an unknown broker, connection failure,
-    /// channel failure, or a main-queue/bucket purge failure that is not the
-    /// missing-queue verdict above.
+    /// channel failure, a shared or unverifiable destination, or a
+    /// main-queue/bucket purge failure that is not the missing-queue verdict
+    /// above.
     pub async fn clear_route(&self, broker: &str, queue: &str) -> Result<(), ClientError> {
-        self.purge_queue(broker, queue).await?;
+        self.ensure_open()?;
 
         let DelayStrategy::TtlBuckets(plan) = DelayStrategy::compile(&self.config) else {
             // Plugin and auto strategies route deferred messages through the
             // delayed exchange path; there are no bucket queues to sweep.
-            return Ok(());
+            return self.purge_queue(broker, queue).await;
         };
+        let destinations = clear_route_destinations(&self.config, broker, queue)?;
+        self.purge_queue(broker, queue).await?;
 
-        for destination in clear_route_destinations(&self.config, broker, queue) {
+        for destination in destinations {
             for bucket in plan.buckets() {
                 // `queue_for` only fails for a delay past the largest bucket;
                 // a plan bucket always resolves into a concrete spec.

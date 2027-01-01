@@ -101,7 +101,14 @@ fn batch(message_ids: &[&str]) -> Vec<(std::sync::Arc<str>, PublishRequest)> {
 #[tokio::test(start_paused = true)]
 async fn blind_rejects_invalid_wire_values_before_admission() {
     let transport = Arc::new(MockTransport::default());
-    let pool = blind_pool_with_byte_budget(&transport, 8, 7);
+    let pool = ClientPool::new_for_tests(
+        config_with_delay_mode(DelayMode::Plugin),
+        transport.clone(),
+        PublisherConfig {
+            max_buffered_bytes: 7,
+            ..PublisherConfig::with_safety(8, Duration::from_secs(5), SafetyMode::Blind)
+        },
+    );
     let invalid_id = request(&"s".repeat(256));
     let mut invalid_header = request("header");
     let mut invalid_delayed = request("delayed");
@@ -494,7 +501,7 @@ fn config_with_delay_mode(mode: DelayMode) -> Arc<ValidatedConfig> {
                 heartbeat: Duration::from_secs(30),
             }],
             workers: Vec::new(),
-            topology_mode: TopologyMode::External,
+            topology_mode: TopologyMode::Declare,
             routes: BTreeMap::new(),
             delay: DelayConfig {
                 mode,

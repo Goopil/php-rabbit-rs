@@ -92,6 +92,16 @@ pub(crate) fn route_transport_request(
     strategy: Option<&DelayStrategy>,
     mandatory: bool,
 ) -> Result<crate::transport::PublishRequest, PublishError> {
+    let original = transport_request(
+        request,
+        request.destination.exchange.clone(),
+        request.destination.routing_key.clone(),
+        request.properties.delay_ms,
+        mandatory,
+    );
+    crate::transport::validation::validate_publish_request(&original)
+        .map_err(PublishError::from_transport)?;
+
     let requested_delay = request.properties.delay_ms.unwrap_or(0);
     let routed = if requested_delay == 0 {
         None
@@ -134,7 +144,23 @@ pub(crate) fn route_transport_request(
         ),
     };
 
-    Ok(crate::transport::PublishRequest {
+    Ok(transport_request(
+        request,
+        exchange,
+        routing_key,
+        delay_ms,
+        mandatory,
+    ))
+}
+
+fn transport_request(
+    request: &crate::publisher::PublishRequest,
+    exchange: Arc<str>,
+    routing_key: Arc<str>,
+    delay_ms: Option<u64>,
+    mandatory: bool,
+) -> crate::transport::PublishRequest {
+    crate::transport::PublishRequest {
         exchange,
         routing_key,
         payload: request.payload.clone(),
@@ -150,7 +176,7 @@ pub(crate) fn route_transport_request(
             headers: request.properties.headers.clone(),
             persistent: true,
         },
-    })
+    }
 }
 
 /// Declares the delay infrastructure the compiled strategy routes a delay

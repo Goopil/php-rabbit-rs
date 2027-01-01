@@ -140,6 +140,24 @@ impl ConsumerHandle {
         Arc::ptr_eq(&self.inner, &other.inner)
     }
 
+    /// Returns whether `delivery` still belongs to a live source generation
+    /// in this composite.
+    #[must_use]
+    pub fn is_delivery_current(&self, delivery: &Delivery) -> bool {
+        if self.inner.closed_by_caller.load(Ordering::Acquire)
+            || delivery.state() != super::DeliveryState::Pending
+        {
+            return false;
+        }
+        self.inner
+            .sources
+            .iter()
+            .enumerate()
+            .any(|(index, source)| {
+                !self.is_retired(index) && source.is_current_delivery(delivery.inner_token())
+            })
+    }
+
     #[must_use]
     pub fn metrics_snapshot(&self) -> MetricsSnapshot {
         // Every source shares the pool-level metrics registry, so any
@@ -490,7 +508,8 @@ mod tests {
             TopologyMode,
         },
         consumer::{
-            ConsumerErrorKind, ConsumerSet, DeliveryState, Subscription, SubscriptionPolicy,
+            ConsumerErrorKind, ConsumerSet, DeliveryState, Subscription, SubscriptionId,
+            SubscriptionPolicy,
         },
         metrics::Metrics,
         pool::ConnectionKey,
@@ -844,6 +863,46 @@ mod tests {
             idle.is_err(),
             "the live source must keep the composite waiting after the signal"
         );
+
+        consumer.close().await.expect("composite close");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn delivery_currentness_is_scoped_to_its_source_generation() {
+        let first = MockTransport::default();
+        let second = MockTransport::default();
+        first.push_delivery(Ok(delivery(1, b"from-first")));
+        second.push_delivery(Ok(delivery(1, b"from-second")));
+
+        let left = ConsumerSet::spawn_with_metrics(
+            vec![subscription(&first, "jobs-first", connection_key("first")).await],
+            Metrics::default(),
+        )
+        .await
+        .expect("first source set");
+        let right = ConsumerSet::spawn_with_metrics(
+            vec![subscription(&second, "jobs-second", connection_key("second")).await],
+            Metrics::default(),
+        )
+        .await
+        .expect("second source set");
+        let consumer = super::ConsumerHandle::from_sources(vec![left.clone(), right.clone()]);
+
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        let first_delivery = consumer.next().await.expect("first delivery");
+        let second_delivery = consumer.next().await.expect("second delivery");
+        let (live_delivery, retired_delivery) =
+            if first_delivery.subscription == SubscriptionId::new("jobs-first") {
+                (first_delivery, second_delivery)
+            } else {
+                (second_delivery, first_delivery)
+            };
+
+        assert!(consumer.is_delivery_current(&live_delivery));
+        assert!(consumer.is_delivery_current(&retired_delivery));
+        right.close().await.expect("close second source");
+        assert!(consumer.is_delivery_current(&live_delivery));
+        assert!(!consumer.is_delivery_current(&retired_delivery));
 
         consumer.close().await.expect("composite close");
     }

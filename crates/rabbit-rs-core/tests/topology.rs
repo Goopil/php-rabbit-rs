@@ -1436,21 +1436,36 @@ fn delay_queues_with_different_arguments_get_different_names() {
         .queue_for(&destination, Duration::from_secs(5))
         .expect("queue for long margin");
 
-    assert_ne!(
+    assert_eq!(
         short.name, long.name,
-        "distinct delay arguments must not declare the same queue name: \
-         rolling deploys would fight over one declaration (406 storms)"
+        "keep-alive cadence is not a broker queue argument"
     );
     assert!(short.name.starts_with("rabbit-rs.delay."));
-    assert!(long.name.starts_with("rabbit-rs.delay."));
-    assert!(
-        short.name.ends_with(".5000") && long.name.ends_with(".5000"),
-        "the bucket stays readable in the name: {} vs {}",
-        short.name,
-        long.name
+    assert!(short.name.ends_with(".5000"));
+    assert_eq!(short.expires, None);
+    assert_eq!(long.expires, None);
+}
+
+#[test]
+fn ttl_bucket_requires_confirmed_quorum_dead_lettering_and_does_not_expire() {
+    let plan = ttl_plan_with_margin(Duration::from_mins(1));
+    let queue = plan
+        .queue_for(&Destination::new("jobs", "high"), Duration::from_secs(5))
+        .expect("queue");
+
+    assert_eq!(queue.kind, QueueKind::Quorum);
+    assert_eq!(queue.message_ttl, Some(Duration::from_secs(5)));
+    assert_eq!(queue.expires, None);
+    assert_eq!(queue.dead_letter_exchange.as_deref(), Some("jobs"));
+    assert_eq!(queue.dead_letter_routing_key.as_deref(), Some("high"));
+    assert_eq!(
+        queue.arguments.get("x-dead-letter-strategy"),
+        Some(&HeaderValue::Binary(Bytes::from_static(b"at-least-once")))
     );
-    assert_eq!(short.expires, Some(Duration::from_secs(65)));
-    assert_eq!(long.expires, Some(Duration::from_secs(125)));
+    assert_eq!(
+        queue.arguments.get("x-overflow"),
+        Some(&HeaderValue::Binary(Bytes::from_static(b"reject-publish")))
+    );
 }
 
 #[test]

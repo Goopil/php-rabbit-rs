@@ -1,9 +1,9 @@
 //! Reserved-job state: settlement authority over one delivery.
 
-use std::time::Duration;
+use std::{future::Future, time::Duration};
 
 use laravel::queue::Reservation;
-use rabbit_rs_core::consumer::{ConsumerHandle, Delivery};
+use rabbit_rs_core::consumer::{ConsumerError, ConsumerErrorKind, ConsumerHandle, Delivery};
 
 use crate::error::DriverError;
 
@@ -22,12 +22,10 @@ pub struct RabbitRsJob {
     /// Largest delay a `release` may carry before core's delayed release
     /// would poison the delivery; `None` when release delays are unbounded.
     max_release_delay: Option<Duration>,
-    /// Attempt cap the consumer config hands to core; `None` when unlimited.
+    /// Attempt cap from the validated config; the public driver constructor
+    /// currently requires it to be disabled so Laravel owns this limit.
     max_attempts: Option<u32>,
-    /// Whether a delayed release of this delivery can route at expiry: the
-    /// subscription's route on the default exchange with a foreign routing
-    /// key dead-letters into nothing.
-    delay_route_reachable: bool,
+    delayed_release_supported: bool,
 }
 
 impl std::fmt::Debug for RabbitRsJob {
@@ -48,7 +46,7 @@ impl RabbitRsJob {
         consumer: ConsumerHandle,
         max_release_delay: Option<Duration>,
         max_attempts: Option<u32>,
-        delay_route_reachable: bool,
+        delayed_release_supported: bool,
         queue: String,
     ) -> Self {
         let payload = String::from_utf8_lossy(&delivery.payload).into_owned();
@@ -60,40 +58,45 @@ impl RabbitRsJob {
             consumer,
             max_release_delay,
             max_attempts,
-            delay_route_reachable,
+            delayed_release_supported,
         }
+    }
+
+    /// Returns the stable AMQP message identifier associated with this job.
+    #[must_use]
+    pub fn message_id(&self) -> &str {
+        self.delivery.id.as_str()
     }
 }
 
-/// Maps a settlement attempt onto the framework's reservation contract: an
-/// accepted settlement (`ack`/`release`/`reject`) keeps the job held, while a
-/// stale-generation or closed token means the framework no longer owns the
-/// job — the broker will redeliver it.
-///
-/// `AlreadySettled` is the one exception where nothing will redeliver (an
-/// earlier call won the settlement); it still reports `Lost` so the
-/// framework's accounting stays conservative.
-///
-/// `ChannelFull` is retryable — core reverts the token to pending and the
-/// delivery stays unacked on a healthy channel — so it is retried briefly
-/// and surfaced as an error rather than reported lost, which would strand a
-/// live delivery.
+/// Maps the completed core operation onto the framework's reservation
+/// contract. Transport or generation errors mean the framework no longer
+/// owns the delivery; rejected requests remain visible as errors.
 async fn settle(
-    settle: impl Fn() -> Result<(), rabbit_rs_core::consumer::SettlementErrorKind>,
+    operation: impl Future<Output = Result<rabbit_rs_core::consumer::DeliveryState, ConsumerError>>,
 ) -> laravel::Result<Reservation> {
-    for _ in 0..3 {
-        match settle() {
-            Ok(()) => return Ok(Reservation::Held),
-            Err(rabbit_rs_core::consumer::SettlementErrorKind::ChannelFull) => {
-                tokio::task::yield_now().await;
-            }
-            Err(_) => return Ok(Reservation::Lost),
+    match operation.await {
+        Ok(
+            rabbit_rs_core::consumer::DeliveryState::Acked
+            | rabbit_rs_core::consumer::DeliveryState::Rejected,
+        ) => Ok(Reservation::Held),
+        Ok(_) => Ok(Reservation::Lost),
+        Err(error)
+            if matches!(
+                error.kind(),
+                ConsumerErrorKind::AlreadySettled
+                    | ConsumerErrorKind::AlreadySettling
+                    | ConsumerErrorKind::Closed
+                    | ConsumerErrorKind::InvalidSubscription
+                    | ConsumerErrorKind::SourceReplaced
+                    | ConsumerErrorKind::StaleGeneration
+                    | ConsumerErrorKind::Transport
+            ) =>
+        {
+            Ok(Reservation::Lost)
         }
+        Err(error) => Err(DriverError::broker(error.to_string()).into()),
     }
-    Err(crate::error::DriverError::broker(
-        "settlement command channel stayed full; retry the settlement",
-    )
-    .into())
 }
 
 impl laravel::queue::ReservedJob for RabbitRsJob {
@@ -111,22 +114,30 @@ impl laravel::queue::ReservedJob for RabbitRsJob {
 
     #[allow(clippy::unused_async, clippy::unused_async_trait_impl)]
     async fn renew(&self) -> laravel::Result<Reservation> {
-        // The lease is core's reserved window; the framework's heartbeat
-        // renew only asks whether the reservation is still ours.
-        Ok(if self.consumer.is_closed() {
-            Reservation::Lost
-        } else {
+        // The framework's heartbeat asks whether this exact delivery still
+        // belongs to a live source generation, not merely whether another
+        // broker in the composite remains open.
+        Ok(if self.consumer.is_delivery_current(&self.delivery) {
             Reservation::Held
+        } else {
+            Reservation::Lost
         })
     }
 
     #[allow(clippy::unused_async, clippy::unused_async_trait_impl)]
     async fn delete(&self) -> laravel::Result<Reservation> {
-        settle(|| self.delivery.try_ack()).await
+        settle(self.delivery.ack_and_wait()).await
     }
 
     #[allow(clippy::unused_async, clippy::unused_async_trait_impl)]
     async fn release(&self, delay: Duration) -> laravel::Result<Reservation> {
+        if delay > Duration::ZERO && !self.delayed_release_supported {
+            return Err(DriverError::settings(
+                "delay.mode",
+                "positive release delays require Declare topology mode and the TTL delay strategy",
+            )
+            .into());
+        }
         // A release delay the delay plan cannot honor makes core's delayed
         // release fail terminally and ack-and-drop the delivery (silent
         // loss). Refuse up front: the job stays reserved and the framework
@@ -147,46 +158,25 @@ impl laravel::queue::ReservedJob for RabbitRsJob {
             )
             .into());
         }
-        // A delayed release routes through the subscription's compiled route:
-        // on the default exchange a foreign routing key dead-letters into
-        // nothing, and core acks the original once the bucket publication
-        // confirms — the job would drop at expiry under a `Held` report.
-        // Refuse up front, in any topology mode (no binding to a foreign key
-        // can exist on the default exchange).
-        if delay > Duration::ZERO && !self.delay_route_reachable {
-            return Err(DriverError::new(
-                "release",
-                format!(
-                    "delayed release of queue {queue:?} has no reachable destination: the \
-                     subscription routes the default exchange under a foreign routing key — \
-                     delete the job or use the queue's own name as the routing key",
-                    queue = self.queue,
-                ),
-            )
-            .into());
-        }
-        // A delayed release at the attempt cap makes core republish attempt
-        // cap+1 and settle THIS delivery terminally (ack-and-drop without a
-        // dead-letter queue) after the command was already accepted — the
-        // driver would have reported `Held` over a dropped job. Refuse up
-        // front; an immediate release is a requeue and consumes no attempt.
-        if delay > Duration::ZERO
-            && self
-                .max_attempts
-                .is_some_and(|maximum| self.attempts >= maximum)
+        // A confirmed release always republishes with the next attempt. Keep
+        // this guard as a defense in depth if a future construction path ever
+        // permits a core cap; the public constructor rejects that config.
+        if self
+            .max_attempts
+            .is_some_and(|maximum| self.attempts >= maximum)
         {
             return Err(DriverError::new(
                 "release",
                 format!(
-                    "delayed release at attempt {attempts} would exceed the configured max \
-                     attempts ({maximum}); core would settle the delivery terminally — delete \
-                     the job or raise consumer.max_attempts in the settings",
+                    "release at attempt {attempts} would exceed the configured core max \
+                     attempts ({maximum}); the driver requires this cap disabled so Laravel \
+                     can own its retry limit",
                     attempts = self.attempts,
                     maximum = self.max_attempts.expect("checked above"),
                 ),
             )
             .into());
         }
-        settle(|| self.delivery.try_release(delay)).await
+        settle(self.delivery.release_and_wait(delay)).await
     }
 }

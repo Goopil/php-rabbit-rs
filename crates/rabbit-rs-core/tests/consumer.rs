@@ -300,6 +300,100 @@ async fn applies_broker_qos_per_subscription_and_streams_deliveries() {
 }
 
 #[tokio::test(start_paused = true)]
+async fn legacy_zero_release_keeps_requeue_semantics() {
+    let transport = MockTransport::default();
+    transport.push_delivery(Ok(delivery(1, b"legacy release")));
+    let consumer = ConsumerSet::spawn_with_metrics(
+        vec![subscription(&transport, "jobs", connection_key("jobs", "/"), 4).await],
+        Metrics::default(),
+    )
+    .await
+    .expect("consumer set");
+    let delivery = consumer.next().await.expect("delivery");
+
+    delivery
+        .release(Duration::ZERO)
+        .await
+        .expect("legacy release command is admitted");
+
+    for _ in 0..100 {
+        if transport.operations().iter().any(|operation| {
+            matches!(
+                operation,
+                TransportOperation::Reject {
+                    delivery_tag: 1,
+                    requeue: true,
+                }
+            )
+        }) {
+            break;
+        }
+        tokio::task::yield_now().await;
+    }
+    assert!(transport.operations().iter().any(|operation| matches!(
+        operation,
+        TransportOperation::Reject {
+            delivery_tag: 1,
+            requeue: true,
+        }
+    )));
+    assert_eq!(delivery.state(), DeliveryState::Rejected);
+}
+
+#[tokio::test(start_paused = true)]
+async fn canceling_settlement_waiter_does_not_cancel_core_ack() {
+    let transport = MockTransport::default();
+    transport.push_delivery(Ok(delivery(1, b"cancelled waiter")));
+    let consumer = ConsumerSet::spawn_with_metrics(
+        vec![subscription(&transport, "jobs", connection_key("jobs", "/"), 4).await],
+        Metrics::default(),
+    )
+    .await
+    .expect("consumer set");
+    let delivery = consumer.next().await.expect("delivery");
+    let ack_gate = transport.push_ack_gate();
+    let mut settlement = Box::pin(delivery.ack_and_wait());
+
+    tokio::select! {
+        result = &mut settlement => panic!("settlement returned before the wire ACK: {result:?}"),
+        () = ack_gate.wait_entered() => {}
+    }
+    drop(settlement);
+    assert!(ack_gate.release(), "the mock ACK should still be gated");
+
+    for _ in 0..100 {
+        if delivery.state() == DeliveryState::Acked {
+            break;
+        }
+        tokio::task::yield_now().await;
+    }
+    assert_eq!(delivery.state(), DeliveryState::Acked);
+}
+
+#[tokio::test(start_paused = true)]
+async fn stalled_settlement_times_out_and_closes_its_channel() {
+    let transport = MockTransport::default();
+    transport.push_delivery(Ok(delivery(1, b"stalled ack")));
+    let consumer = ConsumerSet::spawn_with_metrics(
+        vec![subscription(&transport, "jobs", connection_key("jobs", "/"), 4).await],
+        Metrics::default(),
+    )
+    .await
+    .expect("consumer set");
+    let delivery = consumer.next().await.expect("delivery");
+    let _ack_gate = transport.push_ack_gate();
+
+    let error = delivery
+        .ack_and_wait()
+        .await
+        .expect_err("a stalled transport operation must time out");
+
+    assert_eq!(error.kind(), ConsumerErrorKind::Transport);
+    assert_eq!(delivery.state(), DeliveryState::Lost);
+    assert!(close_channel_count(&transport) > 0);
+}
+
+#[tokio::test(start_paused = true)]
 async fn expired_next_waiter_does_not_consume_the_following_delivery() {
     let transport = MockTransport::default();
     transport.push_delivery(Ok(delivery(1, b"first")));
@@ -770,6 +864,50 @@ async fn delayed_release_ttl_declares_the_delay_queue_before_publishing() {
         transport_request.properties.delay_ms, None,
         "TTL deferral goes through the queue TTL, not an x-delay header"
     );
+}
+
+#[tokio::test(start_paused = true)]
+async fn confirmed_release_rounds_positive_submillisecond_delay_up() {
+    let transport = MockTransport::default();
+    transport.push_delivery(Ok(delivery(14, b"job")));
+    transport.push_confirmation(Ok(PublishConfirmation::Ack(None)));
+    let plan = TtlBucketPlan::compile(&DelayConfig::default()).expect("TTL plan");
+    let publisher =
+        publisher_with_strategy(&transport, Some(DelayStrategy::TtlBuckets(plan.clone()))).await;
+    let subscription = subscription(&transport, "jobs", connection_key("jobs", "/"), 4)
+        .await
+        .delayed_publisher(publisher, Destination::new("jobs", "high"))
+        .delay_strategy(DelayStrategy::TtlBuckets(plan));
+    let consumer = ConsumerSet::spawn_with_metrics(vec![subscription], Metrics::default())
+        .await
+        .expect("consumer set");
+    let item = consumer.next().await.expect("delivery");
+
+    assert_eq!(
+        item.release_and_wait(Duration::from_nanos(1))
+            .await
+            .expect("release confirmed"),
+        DeliveryState::Acked
+    );
+
+    let operations = transport.operations();
+    assert!(operations.iter().any(|operation| matches!(
+        operation,
+        TransportOperation::DeclareQueue(spec)
+            if spec.message_ttl == Some(Duration::from_secs(1))
+    )));
+    assert!(operations.iter().any(|operation| matches!(
+        operation,
+        TransportOperation::Publish(request)
+            if request.routing_key.starts_with("rabbit-rs.delay.")
+    )));
+    assert!(operations.iter().any(|operation| matches!(
+        operation,
+        TransportOperation::Ack {
+            delivery_tag: 14,
+            ..
+        }
+    )));
 }
 
 #[tokio::test(start_paused = true)]

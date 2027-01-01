@@ -94,30 +94,100 @@ mod lab {
     }
 
     /// Finds the lab container backing `localhost:5672`: the one container
-    /// that binds host port 5672, the broker the tests actually reach. Panics
-    /// unless the match is unique, so no other Compose project's broker can
-    /// silently receive the restart command.
+    /// owned by this repository's Compose project and service, with the
+    /// expected host-port binding. Refuses to restart a container unless its
+    /// Compose identity is verified.
     fn rabbitmq_container() -> String {
+        let compose_file = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../lab/rabbitmq/compose.yaml")
+            .canonicalize()
+            .expect("RabbitMQ lab Compose file must exist");
+        let compose_file = compose_file
+            .to_str()
+            .expect("RabbitMQ lab Compose path must be UTF-8");
         let output = std::process::Command::new("docker")
-            .args(["ps", "--format", "{{.Names}}\t{{.Ports}}"])
+            .args([
+                "compose",
+                "--project-name",
+                "rabbitrs",
+                "--file",
+                compose_file,
+                "--profile",
+                "with-plugin",
+                "--profile",
+                "without-plugin",
+                "--profile",
+                "with-tls",
+                "ps",
+                "--quiet",
+            ])
             .output()
-            .expect("docker must be available for the lab integration tests");
-        let listing = String::from_utf8_lossy(&output.stdout);
-        let candidates: Vec<&str> = listing
-            .lines()
-            // A `host:5672->` binding, not a foreign mapping like
-            // `32774->5672` or a management port such as `15672`.
-            .filter(|line| line.contains(":5672->"))
-            .filter_map(|line| line.split('\t').next())
-            .collect();
+            .expect("docker Compose must be available for the lab integration tests");
+        assert!(
+            output.status.success(),
+            "docker Compose could not inspect the rabbitrs lab: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+
+        let ids = String::from_utf8_lossy(&output.stdout);
+        let mut candidates = Vec::new();
+        for id in ids.lines().filter(|id| !id.is_empty()) {
+            let inspection = std::process::Command::new("docker")
+                .args([
+                    "inspect",
+                    "--format",
+                    r#"{{.Id}}|{{index .Config.Labels "com.docker.compose.project"}}|{{index .Config.Labels "com.docker.compose.service"}}|{{json .NetworkSettings.Ports}}"#,
+                    id,
+                ])
+                .output()
+                .expect("docker inspect must run for the Compose-owned container");
+            assert!(
+                inspection.status.success(),
+                "docker inspect failed for Compose container {id}: {}",
+                String::from_utf8_lossy(&inspection.stderr)
+            );
+            let details = String::from_utf8_lossy(&inspection.stdout);
+            let mut fields = details.trim().splitn(4, '|');
+            let (Some(container_id), Some(project), Some(service), Some(ports)) =
+                (fields.next(), fields.next(), fields.next(), fields.next())
+            else {
+                panic!("docker inspect returned an invalid identity for container {id}");
+            };
+            if container_id == id && is_lab_node(project, service, ports) {
+                candidates.push(container_id.to_owned());
+            }
+        }
+
         match candidates.as_slice() {
-            [name] => name.to_string(),
-            [] => panic!("no container binds host port 5672; start the lab with scripts/lab-up.sh"),
-            candidates => panic!(
-                "several containers bind host port 5672: {candidates:?}; \
-                 stop the unrelated ones before running the lab tests"
+            [container] => container.clone(),
+            [] => panic!(
+                "no rabbitrs Compose service binds host port 5672; start the lab with scripts/lab-up.sh"
+            ),
+            _ => panic!(
+                "multiple rabbitrs Compose services bind host port 5672: {candidates:?}; refusing to restart"
             ),
         }
+    }
+
+    fn is_lab_node(project: &str, service: &str, ports: &str) -> bool {
+        project == "rabbitrs"
+            && matches!(service, "rabbitmq-1" | "rabbitmq-1-np")
+            && ports.contains("\"HostPort\":\"5672\"")
+    }
+
+    #[test]
+    fn container_guard_requires_the_expected_compose_identity() {
+        let ports = r#"{"5672/tcp":[{"HostIp":"0.0.0.0","HostPort":"5672"}]}"#;
+
+        assert!(is_lab_node("rabbitrs", "rabbitmq-1", ports));
+        assert!(is_lab_node("rabbitrs", "rabbitmq-1-np", ports));
+        assert!(!is_lab_node("foreign-project", "rabbitmq-1", ports));
+        assert!(!is_lab_node("rabbitrs", "unrelated-service", ports));
+        assert!(!is_lab_node(
+            "rabbitrs",
+            "rabbitmq-1",
+            r#"{"5672/tcp":[{"HostPort":"5673"}]}"#
+        ));
     }
 }
 
@@ -125,7 +195,8 @@ mod lab {
 async fn push_reserve_delete_happy_path() {
     let queue = lab::unique_queue("happy");
     let driver =
-        RabbitRsDriver::connect(lab::settings(&queue).compile().expect("settings compile"));
+        RabbitRsDriver::connect(lab::settings(&queue).compile().expect("settings compile"))
+            .expect("the driver settings require Safe mode without a core attempt cap");
     lab::clear_or_ignore(&driver, &queue).await;
 
     driver
@@ -159,7 +230,8 @@ async fn push_reserve_delete_happy_path() {
 async fn release_redelivers_to_second_reserve() {
     let queue = lab::unique_queue("release");
     let driver =
-        RabbitRsDriver::connect(lab::settings(&queue).compile().expect("settings compile"));
+        RabbitRsDriver::connect(lab::settings(&queue).compile().expect("settings compile"))
+            .expect("the driver settings require Safe mode without a core attempt cap");
     lab::clear_or_ignore(&driver, &queue).await;
 
     driver
@@ -204,7 +276,8 @@ async fn release_redelivers_to_second_reserve() {
 async fn delayed_job_arrives_after_expiry() {
     let queue = lab::unique_queue("delay");
     let driver =
-        RabbitRsDriver::connect(lab::settings(&queue).compile().expect("settings compile"));
+        RabbitRsDriver::connect(lab::settings(&queue).compile().expect("settings compile"))
+            .expect("the driver settings require Safe mode without a core attempt cap");
     lab::clear_or_ignore(&driver, &queue).await;
 
     let started = std::time::Instant::now();
@@ -237,7 +310,8 @@ async fn delayed_job_arrives_after_expiry() {
 async fn release_with_delay_redelivers_after_bucket_expiry() {
     let queue = lab::unique_queue("release-delay");
     let driver =
-        RabbitRsDriver::connect(lab::settings(&queue).compile().expect("settings compile"));
+        RabbitRsDriver::connect(lab::settings(&queue).compile().expect("settings compile"))
+            .expect("the driver settings require Safe mode without a core attempt cap");
     lab::clear_or_ignore(&driver, &queue).await;
 
     driver
@@ -286,7 +360,8 @@ async fn release_with_delay_redelivers_after_bucket_expiry() {
 async fn clear_empties_queue() {
     let queue = lab::unique_queue("clear");
     let driver =
-        RabbitRsDriver::connect(lab::settings(&queue).compile().expect("settings compile"));
+        RabbitRsDriver::connect(lab::settings(&queue).compile().expect("settings compile"))
+            .expect("the driver settings require Safe mode without a core attempt cap");
     lab::clear_or_ignore(&driver, &queue).await;
 
     for n in 0..3 {
@@ -309,9 +384,11 @@ async fn clear_empties_queue() {
 async fn two_workers_reserve_without_duplicate_within_lease() {
     let queue = lab::unique_queue("two-workers");
     let driver_a =
-        RabbitRsDriver::connect(lab::settings(&queue).compile().expect("settings compile"));
+        RabbitRsDriver::connect(lab::settings(&queue).compile().expect("settings compile"))
+            .expect("the driver settings require Safe mode without a core attempt cap");
     let driver_b =
-        RabbitRsDriver::connect(lab::settings(&queue).compile().expect("settings compile"));
+        RabbitRsDriver::connect(lab::settings(&queue).compile().expect("settings compile"))
+            .expect("the driver settings require Safe mode without a core attempt cap");
     lab::clear_or_ignore(&driver_a, &queue).await;
 
     for n in 0..4 {
@@ -358,7 +435,8 @@ async fn two_workers_reserve_without_duplicate_within_lease() {
 async fn ack_survives_reconnect_only_when_generation_current() {
     let queue = lab::unique_queue("reconnect");
     let driver =
-        RabbitRsDriver::connect(lab::settings(&queue).compile().expect("settings compile"));
+        RabbitRsDriver::connect(lab::settings(&queue).compile().expect("settings compile"))
+            .expect("the driver settings require Safe mode without a core attempt cap");
     lab::clear_or_ignore(&driver, &queue).await;
 
     driver

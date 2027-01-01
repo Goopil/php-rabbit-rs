@@ -22,12 +22,12 @@ A new Rust crate, `laravel-queue-rabbit-rs`, providing a RabbitMQ queue driver f
 - `ReservedJob`: `renew`, `delete`, `release` (ack / reject+requeue semantics).
 - Push consumption: dedicated consumer per queue with prefetch; `reserve` pulls from an in-memory delivery buffer — no `basic.get` polling.
 - Publisher confirms: `push` resolves after broker acceptance.
-- Delayed jobs via per-delay TTL queues (`<queue>.delay.<ms>`, `x-message-ttl` + `x-expires`, DLX back to main queue) — bounded delay buckets, no plugin dependency.
-- Attempts carried in a message header (set on push, incremented on `release`), matching `laravel.attempts` conventions.
-- Recovery: rabbit-rs-core reconnects; stale acks/rejects map to `Reservation::Lost` so the framework redelivers — at-least-once preserved.
+- Delayed jobs via bounded quorum TTL queues with `x-message-ttl`, `x-dead-letter-strategy=at-least-once`, and `x-overflow=reject-publish`; occupied buckets have no `x-expires`. This requires a RabbitMQ version/policy that supports reliable quorum dead-lettering; the driver does not promise unconditional transfer on unsupported brokers.
+- Attempts carried in `x-rabbit-rs-attempts`. Each explicit Laravel release, including `release(0)`, republishes with the next count, waits for publisher confirmation, then acknowledges the original. A crash between confirmation and ACK can duplicate a job; classic-queue redeliveries caused by crashes cannot always be counted exactly.
+- Recovery: rabbit-rs-core reconnects; settlement results are available through additive async APIs, and stale delivery sources map to `Reservation::Lost` so the framework redelivers. Existing PHP-facing settlement calls retain their admission semantics.
 - TLS via rustls (core already supports it).
 - `ServiceProvider` registering the `rabbitmq` driver via `app.queue().extend(...)`, with typed settings (`hosts`, `vhost`, `queue`, `exchange` routing, `prefetch`, `confirm_timeout`, `tls`, `timeout`).
-- **PHP cross-stack interop (light)**: one integration test in the Docker lab exercising dispatch-from-PHP → consume-in-Rust and the reverse, plus documented wire conventions (headers, topology). Guarantees limited and documented as such.
+- **PHP cross-stack interop (light)**: integration tests use both real drivers for raw-payload transport in both directions and document the shared wire conventions. This does not claim that either runtime can execute the other framework's serialized job object.
 - Workspace integration: `crates/laravel-queue-rabbit-rs/`, quality gates (`fmt`, `clippy`, `nextest`, `cargo deny`) applied to the new crate.
 
 **Out of v0** (each is a cheap follow-up once real users ask):
@@ -40,7 +40,9 @@ A new Rust crate, `laravel-queue-rabbit-rs`, providing a RabbitMQ queue driver f
 ## Key design decisions
 
 - **Crate name** `laravel-queue-rabbit-rs` (crates.io search pattern `laravel-queue-*`), crate dir `crates/laravel-queue-rabbit-rs/`.
-- **No visibility timeout problem**: RabbitMQ holds an unacked delivery indefinitely, so `renew()` returns `Reservation::Held` while the channel is alive; only a recovery generation mismatch turns `renew`/`delete`/`release` into `Reservation::Lost`. The framework's HEARTBEAT/LEASE machinery stays untouched.
+- **Source-aware reservation health**: RabbitMQ holds an unacked delivery indefinitely, but `renew()` checks the exact subscription, connection key, and source generation for that job. A surviving broker in a composite consumer cannot make a delivery from a replaced source appear held. The framework's HEARTBEAT/LEASE machinery stays untouched.
+- **Observable settlement**: the Rust driver uses additive wait-for-result ACK/reject/release APIs. A completed ACK transport operation is not an individual broker confirmation; failures close the affected source under a bound so the unacked original can be redelivered. Existing settlement methods remain unchanged for the PHP extension.
+- **Invalid payloads**: non-UTF-8 deliveries are left unacknowledged, the composite consumer is closed under a bounded deadline, and the Rust driver's reserve loop is suspended until a new driver is created. No rejection is attempted without a reliable quarantine destination.
 - **One connection per vhost, dedicated consumer channels, pooled publisher channels** — per the existing reliability invariants; the driver adds no new concurrency model of its own.
 - **Framework churn containment**: depend on `laravel-rust` with a caret-pinned minor, CI runs the integration suite against the current stable framework version, and releases are cut per framework minor rather than batching.
 - **Errors**: typed `BrokerError` distinguishing recoverable (retry once after reconnect) from terminal, reusing core's error taxonomy.

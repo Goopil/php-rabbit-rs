@@ -38,5 +38,5 @@ impl ServiceProvider for RabbitMqQueueServiceProvider {
 /// do not compile.
 pub fn connect_from_settings(settings: &RabbitMqSettings) -> laravel::Result<RabbitRsDriver> {
     let config = settings.compile()?;
-    Ok(RabbitRsDriver::connect(config))
+    Ok(RabbitRsDriver::connect(config)?)
 }

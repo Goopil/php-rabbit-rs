@@ -5,7 +5,7 @@ use std::time::Duration;
 
 use bytes::Bytes;
 use rabbit_rs_core::client::ClientPool;
-use rabbit_rs_core::config::{TopologyMode, ValidatedConfig};
+use rabbit_rs_core::config::{SafetyMode, TopologyMode, ValidatedConfig};
 use rabbit_rs_core::consumer::APPLICATION_ATTEMPTS_HEADER;
 #[cfg(feature = "test-support")]
 use rabbit_rs_core::publisher::PublisherConfig;
@@ -32,11 +32,12 @@ pub struct RabbitRsDriver {
     config: Arc<ValidatedConfig>,
     reserve: ReserveState,
     /// Largest release delay the compiled delay plan can honor; `None` when
-    /// delay routing is plugin-based and therefore unbounded.
+    /// the compiled delay plan has no bounded TTL buckets.
     max_release_delay: Option<Duration>,
-    /// Attempt cap the compiled config hands to core's consumer; a delayed
-    /// release at the cap would settle terminally (poison settlement), so
-    /// `RabbitRsJob::release` refuses it up front.
+    /// Delays require core-managed topology declarations and a TTL plan.
+    delayed_operations_supported: bool,
+    /// Attempt cap from the validated config; normally `None` because the
+    /// public constructor requires Laravel to own the retry limit.
     max_attempts: Option<u32>,
 }
 
@@ -50,44 +51,64 @@ fn max_release_delay(config: &ValidatedConfig) -> Option<Duration> {
     }
 }
 
+fn delay_millis_ceil(delay: Duration) -> Result<u64, DriverError> {
+    let millis = delay.as_nanos().div_ceil(1_000_000);
+    u64::try_from(millis)
+        .map_err(|_| DriverError::new("delay", "delay is too large to represent in milliseconds"))
+}
+
 impl RabbitRsDriver {
     /// Connects the driver to the brokers named by the compiled configuration.
     ///
     /// Connections are lazy and process-local (core registry semantics); no
     /// broker traffic happens until the first push or reserve.
-    #[must_use]
-    pub fn connect(config: Arc<ValidatedConfig>) -> Self {
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the configuration does not use confirmed,
+    /// mandatory publication or leaves the core delivery-attempt cap enabled.
+    pub fn connect(config: Arc<ValidatedConfig>) -> Result<Self, DriverError> {
+        validate_driver_config(&config)?;
         let max_release_delay = max_release_delay(&config);
-        Self {
+        let delayed_operations_supported = delayed_operations_supported(&config);
+        Ok(Self {
             pool: ClientPool::production(Arc::clone(&config)),
             max_attempts: config.consumer().max_attempts,
             config,
             max_release_delay,
+            delayed_operations_supported,
             reserve: ReserveState::default(),
-        }
+        })
     }
 
     /// Test constructor: same wiring over a mock transport.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the supplied config does not use effective Safe
+    /// publication or retains the core attempt cap.
     #[cfg(feature = "test-support")]
     #[doc(hidden)]
-    #[must_use]
     pub fn connect_with_transport(
         config: Arc<ValidatedConfig>,
         transport: Arc<MockTransport>,
-    ) -> Self {
+    ) -> Result<Self, DriverError> {
+        validate_driver_config(&config)?;
         let publisher = PublisherConfig::with_safety(
             1024,
             config.publisher().confirm_timeout,
             rabbit_rs_core::config::SafetyMode::Safe,
         );
         let max_release_delay = max_release_delay(&config);
-        Self {
+        let delayed_operations_supported = delayed_operations_supported(&config);
+        Ok(Self {
             pool: ClientPool::new_for_tests(Arc::clone(&config), transport, publisher),
             max_attempts: config.consumer().max_attempts,
             config,
             max_release_delay,
+            delayed_operations_supported,
             reserve: ReserveState::default(),
-        }
+        })
     }
 
     /// Closes the pool: publishers stop accepting, consumers shut down.
@@ -107,6 +128,22 @@ impl RabbitRsDriver {
         error: rabbit_rs_core::transport::TransportError,
     ) -> Result<(), rabbit_rs_core::client::ClientError> {
         let broker = &self.config.worker_profiles()[0].subscriptions[0].broker;
+        self.simulate_connection_loss_for_broker(broker, error)
+            .await
+    }
+
+    /// Test constructor: injects a broker loss into the named pool source.
+    ///
+    /// # Errors
+    ///
+    /// Fails when the broker is unknown to the pool.
+    #[cfg(feature = "test-support")]
+    #[doc(hidden)]
+    pub async fn simulate_connection_loss_for_broker(
+        &self,
+        broker: &str,
+        error: rabbit_rs_core::transport::TransportError,
+    ) -> Result<(), rabbit_rs_core::client::ClientError> {
         self.pool
             .simulate_connection_loss_for_tests(broker, error)
             .await
@@ -126,17 +163,6 @@ impl RabbitRsDriver {
                 || subscription_id.to_owned(),
                 |subscription| subscription.queue.clone(),
             )
-    }
-
-    /// Whether a delayed release of a delivery from `queue` can route at
-    /// expiry: on the default exchange a queue is only implicitly bound
-    /// under its own name, so a foreign routing key dead-letters into
-    /// nothing regardless of topology mode. Named-exchange routes bind
-    /// through the subscription's compiled route.
-    fn delay_route_reachable(&self, queue: &str) -> bool {
-        self.config.routes().get(queue).is_none_or(|route| {
-            !(route.exchange.is_empty() && route.routing_key.replace("{queue}", queue) != queue)
-        })
     }
 
     /// Resolves the publish destination and broker for a queue.
@@ -180,23 +206,83 @@ impl RabbitRsDriver {
     }
     /// Resolves the broker and queue for admin operations (`clear`, `sizes`).
     ///
-    /// Admin paths are strict: the queue must be a configured route, because
-    /// an unconfigured queue has no declared broker to ask.
+    /// Admin paths require a configured subscription or route. When a queue
+    /// is consumed, its source broker takes precedence over a homonymous
+    /// route; multiple source brokers make the operation ambiguous.
     fn admin_target(&self, queue: &str) -> Result<(String, String), DriverError> {
-        match self.config.routes().get(queue) {
-            Some(route) => Ok((route.broker.clone(), queue.to_owned())),
-            None => Err(DriverError::settings(
+        let mut brokers = Vec::new();
+        for subscription in self
+            .config
+            .worker_profiles()
+            .iter()
+            .flat_map(|worker| worker.subscriptions.iter())
+            .filter(|subscription| subscription.queue == queue)
+        {
+            if !brokers.contains(&subscription.broker.as_str()) {
+                brokers.push(subscription.broker.as_str());
+            }
+        }
+        match brokers.as_slice() {
+            [broker] => Ok(((*broker).to_owned(), queue.to_owned())),
+            [] => self
+                .config
+                .routes()
+                .get(queue)
+                .map(|route| (route.broker.clone(), queue.to_owned()))
+                .ok_or_else(|| {
+                    DriverError::settings(
+                        "queue",
+                        format!("queue {queue:?} is not configured on this connection"),
+                    )
+                }),
+            _ => Err(DriverError::settings(
                 "queue",
-                format!("queue {queue:?} is not configured on this connection"),
+                format!(
+                    "queue {queue:?} is configured on multiple brokers and cannot be cleared unambiguously"
+                ),
             )),
         }
     }
+}
+
+fn validate_driver_config(config: &ValidatedConfig) -> Result<(), DriverError> {
+    if config.publisher().effective_safety() != SafetyMode::Safe {
+        return Err(DriverError::settings(
+            "publisher.safety",
+            "the Laravel Rust driver requires effective Safe mode (confirms and mandatory routing)",
+        ));
+    }
+    if config.consumer().max_attempts.is_some() {
+        return Err(DriverError::settings(
+            "consumer.max_attempts",
+            "must be null for the Laravel Rust driver so Laravel owns the retry limit",
+        ));
+    }
+    if matches!(DelayStrategy::compile(config), DelayStrategy::Plugin) {
+        return Err(DriverError::settings(
+            "delay.mode",
+            "the Laravel Rust driver requires TTL delays; plugin routing and purge cannot be guaranteed",
+        ));
+    }
+    Ok(())
+}
+
+fn delayed_operations_supported(config: &ValidatedConfig) -> bool {
+    config.topology_mode() == TopologyMode::Declare
+        && matches!(DelayStrategy::compile(config), DelayStrategy::TtlBuckets(_))
 }
 
 impl laravel::queue::Driver for RabbitRsDriver {
     type Job = crate::job::RabbitRsJob;
 
     async fn push(&self, queue: &str, payload: String, delay: Duration) -> laravel::Result<()> {
+        if delay > Duration::ZERO && !self.delayed_operations_supported {
+            return Err(DriverError::settings(
+                "delay.mode",
+                "positive delays require Declare topology mode and the TTL delay strategy",
+            )
+            .into());
+        }
         // A delayed push is confirmed into a TTL delay bucket before it
         // reaches its destination, so nothing checks it on the wire and an
         // unreachable destination drops the job at expiry. Immediate pushes
@@ -242,7 +328,7 @@ impl laravel::queue::Driver for RabbitRsDriver {
             HeaderValue::Integer(1),
         );
         if delay > Duration::ZERO {
-            properties.delay_ms = Some(u64::try_from(delay.as_millis()).unwrap_or(u64::MAX));
+            properties.delay_ms = Some(delay_millis_ceil(delay)?);
         }
         let deadline = Instant::now() + self.config.publisher().confirm_timeout;
         let request = PublishRequest::new(destination, Bytes::from(payload), properties, deadline);
@@ -295,16 +381,15 @@ impl laravel::queue::Driver for RabbitRsDriver {
             .next_delivery(&self.pool, &profile.name)
             .await?;
         if std::str::from_utf8(&delivery.payload).is_err() {
-            return Err(crate::reserve::poison_payload(&delivery).into());
+            return Err(self.reserve.suspend_invalid_payload(&handle).await.into());
         }
         let queue = self.queue_of(delivery.subscription.as_str());
-        let delay_route_reachable = self.delay_route_reachable(&queue);
         Ok(Some(crate::job::RabbitRsJob::new(
             delivery,
             handle,
             self.max_release_delay,
             self.max_attempts,
-            delay_route_reachable,
+            self.delayed_operations_supported,
             queue,
         )))
     }
@@ -316,7 +401,7 @@ impl laravel::queue::Driver for RabbitRsDriver {
         // counted — the returned count undercounts (AMQP has no atomic
         // purge-and-count).
         let count = u64::from(self.pool.queue_size(&broker, &name).await?);
-        self.pool.purge_queue(&broker, &name).await?;
+        self.pool.clear_route(&broker, &name).await?;
         Ok(count)
     }
 

@@ -138,6 +138,9 @@ impl RabbitMqSettings {
                 "safety": "safe",
                 "confirm_timeout": self.confirm_timeout.as_millis(),
             },
+            "consumer": {
+                "max_attempts": null,
+            },
             "queue_type": queue_kind,
             "queue_durable": true,
         })

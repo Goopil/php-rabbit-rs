@@ -314,9 +314,9 @@ impl TopologyPlan {
 
         let mut exchanges = Vec::new();
         let mut bindings = Vec::new();
-        if matches!(config.topology_mode(), TopologyMode::Declare)
-            && matches!(DelayStrategy::compile(config), DelayStrategy::Plugin)
-        {
+        let plugin_delays = matches!(config.topology_mode(), TopologyMode::Declare)
+            && matches!(DelayStrategy::compile(config), DelayStrategy::Plugin);
+        if plugin_delays {
             exchanges.push(delayed_exchange_spec(DELAYED_EXCHANGE_NAME));
             bindings.extend(subscriptions.iter().map(|sub| BindingSpec {
                 queue: sub.queue.clone(),
@@ -351,6 +351,26 @@ impl TopologyPlan {
                         routing_key: route.routing_key.replace("{queue}", &sub.queue),
                     }),
             );
+            if plugin_delays {
+                let delayed_exchange =
+                    crate::topology::delay::delayed_exchange_name(&route.exchange);
+                if !exchanges
+                    .iter()
+                    .any(|exchange| exchange.name == delayed_exchange)
+                {
+                    exchanges.push(delayed_exchange_spec(&delayed_exchange));
+                }
+                bindings.extend(
+                    subscriptions
+                        .iter()
+                        .filter(|sub| sub.broker == route.broker)
+                        .map(|sub| BindingSpec {
+                            queue: sub.queue.clone(),
+                            exchange: delayed_exchange.clone(),
+                            routing_key: route.routing_key.replace("{queue}", &sub.queue),
+                        }),
+                );
+            }
         }
 
         let mut topology = TopologyDefinition::new(exchanges, queues, bindings);
@@ -406,9 +426,9 @@ mod tests {
 
     use super::TopologyPlan;
     use crate::config::{
-        BrokerConfig, Config, ConsumerConfigSection, Credentials, DelayConfig, Endpoint,
-        PrefetchConfig, PublisherConfigSection, SchedulerConfig, SubscriptionConfig, TlsConfig,
-        TopologyMode, ValidatedConfig, WorkerProfile,
+        BrokerConfig, Config, ConsumerConfigSection, Credentials, DelayConfig, DelayMode, Endpoint,
+        PrefetchConfig, PublisherConfigSection, RouteConfig, SchedulerConfig, SubscriptionConfig,
+        TlsConfig, TopologyMode, ValidatedConfig, WorkerProfile,
     };
     use crate::transport::QueueKind;
 
@@ -456,6 +476,63 @@ mod tests {
 
     fn auto_worker(name: &str, queue: &str) -> WorkerProfile {
         worker_profile(name, "default", queue)
+    }
+
+    #[test]
+    fn plugin_plan_binds_named_delayed_exchanges_to_their_queues() {
+        let config = Config {
+            brokers: vec![BrokerConfig {
+                name: "default".to_owned(),
+                hosts: vec![Endpoint::new("rabbit.local", 5672)],
+                vhost: "/".to_owned(),
+                credentials: Credentials::new("guest", "super-secret"),
+                tls: TlsConfig::disabled(),
+                heartbeat: Duration::from_secs(30),
+            }],
+            workers: vec![
+                worker_profile("main", "default", "orders"),
+                worker_profile("billing", "default", "billing"),
+            ],
+            topology_mode: TopologyMode::Declare,
+            routes: BTreeMap::from([(
+                "orders".to_owned(),
+                RouteConfig {
+                    broker: "default".to_owned(),
+                    exchange: "orders.events".to_owned(),
+                    routing_key: "{queue}".to_owned(),
+                },
+            )]),
+            delay: DelayConfig {
+                mode: DelayMode::Plugin,
+                ..DelayConfig::default()
+            },
+            dead_letter: None,
+            delivery_limit: None,
+            publisher: PublisherConfigSection::default(),
+            consumer: ConsumerConfigSection::default(),
+            queue_type: QueueKind::Quorum,
+            queue_durable: true,
+        }
+        .validate()
+        .expect("valid plugin config");
+
+        let plan = TopologyPlan::from_config(&config);
+
+        assert!(
+            plan.exchanges()
+                .iter()
+                .any(|exchange| { exchange.name == "orders.events.delayed" })
+        );
+        assert!(plan.bindings().iter().any(|binding| {
+            binding.queue == "orders"
+                && binding.exchange == "orders.events.delayed"
+                && binding.routing_key == "orders"
+        }));
+        assert!(plan.bindings().iter().any(|binding| {
+            binding.queue == "billing"
+                && binding.exchange == "orders.events.delayed"
+                && binding.routing_key == "billing"
+        }));
     }
 
     #[test]

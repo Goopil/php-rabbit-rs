@@ -45,7 +45,8 @@ pub fn find_publish(transport: &MockTransport) -> PublishRequest {
 pub fn driver() -> (RabbitRsDriver, Arc<MockTransport>) {
     let config: Arc<ValidatedConfig> = settings().compile().expect("valid settings");
     let transport = Arc::new(MockTransport::default());
-    let driver = RabbitRsDriver::connect_with_transport(config, transport.clone());
+    let driver = RabbitRsDriver::connect_with_transport(config, transport.clone())
+        .expect("test driver config uses safe confirms without a core retry cap");
     (driver, transport)
 }
 
