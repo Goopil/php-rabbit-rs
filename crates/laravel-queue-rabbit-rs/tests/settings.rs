@@ -70,12 +70,16 @@ fn configured_exchange_overrides_default() {
 }
 
 #[test]
-fn debug_masks_password() {
+fn debug_masks_credentials() {
     let settings = settings_with_hosts();
     let rendered = format!("{settings:?}");
     assert!(
         !rendered.contains("s3cret"),
         "password leaked in Debug: {rendered}"
+    );
+    assert!(
+        !rendered.contains(&settings.username),
+        "username leaked in Debug: {rendered}"
     );
 }
 

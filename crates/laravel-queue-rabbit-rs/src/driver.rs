@@ -7,11 +7,12 @@ use bytes::Bytes;
 use rabbit_rs_core::client::ClientPool;
 use rabbit_rs_core::config::ValidatedConfig;
 use rabbit_rs_core::consumer::APPLICATION_ATTEMPTS_HEADER;
-use rabbit_rs_core::publisher::{
-    Destination, MessageProperties, PublishOutcome, PublishRequest, PublisherConfig,
-};
+#[cfg(feature = "test-support")]
+use rabbit_rs_core::publisher::PublisherConfig;
+use rabbit_rs_core::publisher::{Destination, MessageProperties, PublishOutcome, PublishRequest};
 use rabbit_rs_core::topology::delay::DelayStrategy;
 use rabbit_rs_core::transport::HeaderValue;
+#[cfg(feature = "test-support")]
 use rabbit_rs_core::transport::mock::MockTransport;
 use tokio::time::Instant;
 use uuid::Uuid;
@@ -33,6 +34,10 @@ pub struct RabbitRsDriver {
     /// Largest release delay the compiled delay plan can honor; `None` when
     /// delay routing is plugin-based and therefore unbounded.
     max_release_delay: Option<Duration>,
+    /// Attempt cap the compiled config hands to core's consumer; a delayed
+    /// release at the cap would settle terminally (poison settlement), so
+    /// `RabbitRsJob::release` refuses it up front.
+    max_attempts: Option<u32>,
 }
 
 /// Largest delay a delayed release may carry under the compiled plan: a
@@ -55,6 +60,7 @@ impl RabbitRsDriver {
         let max_release_delay = max_release_delay(&config);
         Self {
             pool: ClientPool::production(Arc::clone(&config)),
+            max_attempts: config.consumer().max_attempts,
             config,
             max_release_delay,
             reserve: ReserveState::default(),
@@ -62,6 +68,8 @@ impl RabbitRsDriver {
     }
 
     /// Test constructor: same wiring over a mock transport.
+    #[cfg(feature = "test-support")]
+    #[doc(hidden)]
     #[must_use]
     pub fn connect_with_transport(
         config: Arc<ValidatedConfig>,
@@ -75,6 +83,7 @@ impl RabbitRsDriver {
         let max_release_delay = max_release_delay(&config);
         Self {
             pool: ClientPool::new_for_tests(Arc::clone(&config), transport, publisher),
+            max_attempts: config.consumer().max_attempts,
             config,
             max_release_delay,
             reserve: ReserveState::default(),
@@ -108,26 +117,39 @@ impl RabbitRsDriver {
     /// Queues beyond the configured default publish through the AMQP default
     /// exchange keyed by queue name — core's own empty-routes rule — so jobs
     /// dispatched to secondary queues of the same connection still land.
-    fn route(&self, queue: &str) -> (Arc<str>, Destination) {
-        match self.config.routes().get(queue) {
-            Some(route) => (
+    fn route(&self, queue: &str) -> Result<(Arc<str>, Destination), DriverError> {
+        if let Some(route) = self.config.routes().get(queue) {
+            return Ok((
                 Arc::from(route.broker.as_str()),
                 Destination::new(
                     route.exchange.clone(),
                     route.routing_key.replace("{queue}", queue),
                 ),
-            ),
-            None => (
-                // Settings always name the single broker; derive the
-                // fallback from the config instead of assuming the name.
-                Arc::from(
-                    self.config.worker_profiles()[0].subscriptions[0]
-                        .broker
-                        .as_str(),
-                ),
-                Destination::new(String::new(), queue.to_owned()),
-            ),
+            ));
         }
+        // Settings always name the single broker; derive the fallback from
+        // the config instead of assuming the name. A publisher-only
+        // configuration has no consumer profile to derive the broker from:
+        // fail with a settings error instead of panicking on the missing
+        // first profile.
+        let broker = self
+            .config
+            .worker_profiles()
+            .iter()
+            .flat_map(|worker| worker.subscriptions.iter())
+            .map(|subscription| Arc::from(subscription.broker.as_str()))
+            .next()
+            .ok_or_else(|| {
+                DriverError::settings(
+                    "queue",
+                    format!(
+                        "queue {queue:?} has no configured route and no consumer profile \
+                         names a broker to publish through; route the queue in the \
+                         connection topology"
+                    ),
+                )
+            })?;
+        Ok((broker, Destination::new(String::new(), queue.to_owned())))
     }
     /// Resolves the broker and queue for admin operations (`clear`, `sizes`).
     ///
@@ -148,7 +170,22 @@ impl laravel::queue::Driver for RabbitRsDriver {
     type Job = crate::job::RabbitRsJob;
 
     async fn push(&self, queue: &str, payload: String, delay: Duration) -> laravel::Result<()> {
-        let (broker, destination) = self.route(queue);
+        // A delayed push is confirmed into a TTL delay bucket before it
+        // reaches its destination: an undeclared destination queue cannot be
+        // checked by the mandatory flag at that point, so the job would be
+        // confirmed and then dropped at expiry. Immediate pushes stay
+        // permissive — core's mandatory returns make them fail loudly.
+        if delay > Duration::ZERO && !self.config.routes().contains_key(queue) {
+            return Err(DriverError::settings(
+                "queue",
+                format!(
+                    "delayed push to queue {queue:?} requires a configured route; declare the \
+                     queue in the connection topology or push without a delay"
+                ),
+            )
+            .into());
+        }
+        let (broker, destination) = self.route(queue)?;
         let mut properties = MessageProperties::new(Uuid::new_v4().to_string());
         properties.content_type = Some(Arc::from("application/json"));
         properties.headers.insert(
@@ -171,16 +208,42 @@ impl laravel::queue::Driver for RabbitRsDriver {
     }
 
     // Stubs until the reserve/clear tasks; async stays per the trait contract.
-    async fn reserve(&self, _queues: &[String]) -> laravel::Result<Option<Self::Job>> {
-        // v0 consumes the single configured profile; the framework's queue
-        // list is advisory (the connection's own settings define the queues).
+    async fn reserve(&self, queues: &[String]) -> laravel::Result<Option<Self::Job>> {
         let profile = self
             .config
             .worker_profiles()
             .first()
-            .map(|worker| worker.name.clone())
             .ok_or_else(|| DriverError::settings("queue", "no consumer profile configured"))?;
-        let (delivery, handle) = self.reserve.next_delivery(&self.pool, &profile).await?;
+        // The framework's queue list is the worker's request, not advisory:
+        // silently serving another queue's jobs would process the wrong work.
+        // v0 opens the single configured profile, so every requested queue
+        // must be one this connection consumes; an empty list means
+        // "whatever this connection consumes".
+        if let Some(unhandled) = queues.iter().find(|queue| {
+            !profile
+                .subscriptions
+                .iter()
+                .any(|subscription| &subscription.queue == *queue)
+        }) {
+            return Err(DriverError::settings(
+                "queue",
+                format!(
+                    "worker requested queue {unhandled:?} but this connection consumes {:?}; \
+                     add the queue to the connection settings or point the worker at a \
+                     consumed queue",
+                    profile
+                        .subscriptions
+                        .iter()
+                        .map(|subscription| subscription.queue.as_str())
+                        .collect::<Vec<_>>()
+                ),
+            )
+            .into());
+        }
+        let (delivery, handle) = self
+            .reserve
+            .next_delivery(&self.pool, &profile.name)
+            .await?;
         if std::str::from_utf8(&delivery.payload).is_err() {
             return Err(crate::reserve::poison_payload(&delivery).into());
         }
@@ -188,14 +251,16 @@ impl laravel::queue::Driver for RabbitRsDriver {
             delivery,
             handle,
             self.max_release_delay,
+            self.max_attempts,
         )))
     }
 
     async fn clear(&self, queue: &str) -> laravel::Result<u64> {
         let (broker, name) = self.admin_target(queue)?;
         // Documented approximation: the count is read just before the purge,
-        // so concurrent publishers between the two calls are counted but not
-        // purged (AMQP has no atomic purge-and-count).
+        // so jobs published between the two calls are purged without being
+        // counted — the returned count undercounts (AMQP has no atomic
+        // purge-and-count).
         let count = u64::from(self.pool.queue_size(&broker, &name).await?);
         self.pool.purge_queue(&broker, &name).await?;
         Ok(count)

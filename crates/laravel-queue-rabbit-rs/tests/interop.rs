@@ -90,7 +90,7 @@ async fn rust_push_carries_the_php_visible_conventions() {
     let _ = driver.clear(&queue).await;
 
     let payload =
-        r#"{"displayName":"App\Jobs\ShipOrder","job":"App\Jobs\ShipOrder","data":{"id":7}}"#;
+        r#"{"displayName":"App\\Jobs\\ShipOrder","job":"App\\Jobs\\ShipOrder","data":{"id":7}}"#;
     driver
         .push(&queue, payload.to_owned(), Duration::ZERO)
         .await
@@ -134,7 +134,7 @@ async fn php_style_dispatch_is_consumable_by_rust() {
     assert_eq!(driver.clear(&queue).await.expect("clear"), 1);
 
     let payload =
-        r#"{"displayName":"App\Jobs\ShipOrder","job":"App\Jobs\ShipOrder","data":{"id":9}}"#;
+        r#"{"displayName":"App\\Jobs\\ShipOrder","job":"App\\Jobs\\ShipOrder","data":{"id":9}}"#;
     php_style_publish(&queue, payload, "018f1c00-0000-7000-8000-000000000009");
 
     let job = tokio::time::timeout(

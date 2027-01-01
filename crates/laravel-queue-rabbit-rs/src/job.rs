@@ -22,6 +22,8 @@ pub struct RabbitRsJob {
     /// Largest delay a `release` may carry before core's delayed release
     /// would poison the delivery; `None` when release delays are unbounded.
     max_release_delay: Option<Duration>,
+    /// Attempt cap the consumer config hands to core; `None` when unlimited.
+    max_attempts: Option<u32>,
 }
 
 impl std::fmt::Debug for RabbitRsJob {
@@ -41,6 +43,7 @@ impl RabbitRsJob {
         delivery: Delivery,
         consumer: ConsumerHandle,
         max_release_delay: Option<Duration>,
+        max_attempts: Option<u32>,
     ) -> Self {
         let payload = String::from_utf8_lossy(&delivery.payload).into_owned();
         Self {
@@ -50,6 +53,7 @@ impl RabbitRsJob {
             delivery,
             consumer,
             max_release_delay,
+            max_attempts,
         }
     }
 }
@@ -132,6 +136,29 @@ impl laravel::queue::ReservedJob for RabbitRsJob {
                      ({largest:?}); the job stays reserved — release with a shorter delay, \
                      delete the job, or raise the delay buckets in the settings",
                     largest = self.max_release_delay.expect("checked above"),
+                ),
+            )
+            .into());
+        }
+        // A delayed release at the attempt cap makes core republish attempt
+        // cap+1 and settle THIS delivery terminally (ack-and-drop without a
+        // dead-letter queue) after the command was already accepted — the
+        // driver would have reported `Held` over a dropped job. Refuse up
+        // front; an immediate release is a requeue and consumes no attempt.
+        if delay > Duration::ZERO
+            && self
+                .max_attempts
+                .is_some_and(|maximum| self.attempts >= maximum)
+        {
+            return Err(DriverError::new(
+                "release",
+                format!(
+                    "delayed release at attempt {attempts} would exceed the configured max \
+                     attempts ({maximum}); core would settle the delivery terminally — delete \
+                     the job, release without a delay, or raise consumer.max_attempts in the \
+                     settings",
+                    attempts = self.attempts,
+                    maximum = self.max_attempts.expect("checked above"),
                 ),
             )
             .into());

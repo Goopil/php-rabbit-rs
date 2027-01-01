@@ -14,7 +14,7 @@ use rabbit_rs_core::consumer::APPLICATION_ATTEMPTS_HEADER;
 use rabbit_rs_core::transport::mock::{MockTransport, TransportOperation};
 use rabbit_rs_core::transport::{Delivery, HeaderValue, PublishConfirmation, TransportError};
 
-fn scripted_delivery(tag: u64) -> Delivery {
+fn scripted_delivery(tag: u64, attempts: i64) -> Delivery {
     Delivery {
         delivery_tag: tag,
         exchange: String::new(),
@@ -24,7 +24,7 @@ fn scripted_delivery(tag: u64) -> Delivery {
         correlation_id: None,
         headers: Arc::new(BTreeMap::from([(
             APPLICATION_ATTEMPTS_HEADER.to_owned(),
-            HeaderValue::Integer(1),
+            HeaderValue::Integer(attempts),
         )])),
         payload: Bytes::from_static(br#"{"job":"App\Job"}"#),
     }
@@ -35,9 +35,19 @@ async fn reserved_job() -> (
     laravel_queue_rabbit_rs::RabbitRsJob,
     Arc<rabbit_rs_core::transport::mock::MockTransport>,
 ) {
+    reserved_job_with_attempts(1).await
+}
+
+async fn reserved_job_with_attempts(
+    attempts: i64,
+) -> (
+    laravel_queue_rabbit_rs::RabbitRsDriver,
+    laravel_queue_rabbit_rs::RabbitRsJob,
+    Arc<rabbit_rs_core::transport::mock::MockTransport>,
+) {
     let (driver, transport) = driver();
     transport.keep_delivery_stream_open();
-    transport.push_delivery(Ok(scripted_delivery(1)));
+    transport.push_delivery(Ok(scripted_delivery(1, attempts)));
     let job = driver
         .reserve(&["jobs".to_owned()])
         .await
@@ -124,6 +134,41 @@ async fn release_beyond_largest_bucket_fails_explicitly() {
         "a refused release must not settle or republish anything: {:?}",
         transport.operations()
     );
+}
+
+#[tokio::test(start_paused = true)]
+async fn delayed_release_at_the_attempt_limit_fails_explicitly() {
+    let (_driver, job, transport) = reserved_job_with_attempts(20).await;
+
+    // Core caps attempts at 20 by default: a delayed release at attempt 20
+    // would republish attempt 21, breach the cap, and settle THIS delivery
+    // terminally (ack-and-drop without a dead-letter queue) after the driver
+    // already reported `Held`. The driver must refuse up front.
+    let error = job
+        .release(Duration::from_secs(5))
+        .await
+        .expect_err("a delayed release at the attempt cap must fail explicitly");
+
+    assert!(
+        error.to_string().contains("max attempts"),
+        "error must name the attempt cap: {error}"
+    );
+    assert!(
+        !transport.operations().iter().any(|operation| matches!(
+            operation,
+            TransportOperation::Reject { .. } | TransportOperation::Publish(_)
+        )),
+        "a refused release must not settle or republish anything: {:?}",
+        transport.operations()
+    );
+
+    // An immediate release is a requeue and consumes no attempt, so it stays
+    // allowed at the cap.
+    let reservation = job
+        .release(Duration::ZERO)
+        .await
+        .expect("an immediate release at the cap still settles");
+    assert_eq!(reservation, Reservation::Held);
 }
 
 #[tokio::test(start_paused = true)]

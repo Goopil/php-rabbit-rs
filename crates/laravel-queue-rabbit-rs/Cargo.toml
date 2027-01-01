@@ -10,8 +10,9 @@ description = "RabbitMQ queue driver for Laravel Rust, powered by Rabbit RS"
 publish = false
 
 [features]
-# Mirrors core's gate: exposes broker-fault injection for integration tests.
-test-support = []
+# Mirrors core's gate: exposes broker-fault injection and the mock-transport
+# constructor for integration tests; forwards to core's own gate.
+test-support = ["rabbit-rs-core/test-support"]
 # Real-broker tests, run by scripts/test-integration.sh against the lab.
 integration = []
 

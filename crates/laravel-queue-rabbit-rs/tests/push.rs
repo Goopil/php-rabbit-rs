@@ -44,6 +44,41 @@ async fn push_publishes_payload_with_confirms() {
 }
 
 #[tokio::test(start_paused = true)]
+async fn delayed_push_to_an_unconfigured_queue_is_refused() {
+    let (driver, transport) = driver();
+
+    let error = driver
+        .push("undeclared", "{}".to_owned(), Duration::from_secs(5))
+        .await
+        .expect_err("a delayed push to an unconfigured queue must be refused");
+
+    assert!(
+        error.to_string().contains("undeclared"),
+        "error must name the queue: {error}"
+    );
+    assert!(
+        transport.operations().is_empty(),
+        "a refused delayed push must not reach the transport: {:?}",
+        transport.operations()
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn immediate_push_to_an_unconfigured_queue_still_publishes() {
+    let (driver, transport) = driver();
+    transport.push_confirmation(Ok(PublishConfirmation::Ack(None)));
+
+    driver
+        .push("undeclared", "{}".to_owned(), Duration::ZERO)
+        .await
+        .expect("an immediate push rides the default exchange like core's empty-routes rule");
+
+    let publish = find_publish(&transport);
+    assert_eq!(publish.exchange.as_ref(), "");
+    assert_eq!(publish.routing_key.as_ref(), "undeclared");
+}
+
+#[tokio::test(start_paused = true)]
 async fn push_with_delay_routes_to_ttl_bucket() {
     let (driver, transport) = driver();
     transport.push_confirmation(Ok(PublishConfirmation::Ack(None)));

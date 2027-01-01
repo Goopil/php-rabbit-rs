@@ -47,6 +47,21 @@ async fn reserve_returns_job_from_mock_delivery() {
 }
 
 #[tokio::test(start_paused = true)]
+async fn reserve_rejects_queues_the_connection_does_not_consume() {
+    let (driver, _transport) = driver();
+
+    let error = driver
+        .reserve(&["other-queue".to_owned()])
+        .await
+        .expect_err("reserve must refuse queues outside the connection's subscriptions");
+
+    assert!(
+        error.to_string().contains("other-queue"),
+        "error must name the offending queue: {error}"
+    );
+}
+
+#[tokio::test(start_paused = true)]
 async fn reserve_long_polls_without_busy_loop() {
     let (driver, transport) = driver();
     transport.keep_delivery_stream_open();

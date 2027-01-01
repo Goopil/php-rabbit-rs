@@ -150,7 +150,7 @@ impl std::fmt::Debug for RabbitMqSettings {
             .debug_struct("RabbitMqSettings")
             .field("hosts", &self.hosts)
             .field("vhost", &self.vhost)
-            .field("username", &self.username)
+            .field("username", &"[redacted]")
             .field("password", &"[redacted]")
             .field("queue", &self.queue)
             .field("exchange", &self.exchange)

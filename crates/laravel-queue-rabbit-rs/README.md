@@ -79,7 +79,8 @@ by the other:
   job.
 - **`clear` is an approximation.** The returned count is read immediately
   before the purge; AMQP has no atomic purge-and-count, so jobs published in
-  between are counted but not purged. Delay jobs sitting in TTL delay
+  between are purged without being counted — the returned count undercounts.
+  Delay jobs sitting in TTL delay
   buckets are not purged either and dead-letter back into the queue
   afterwards, so a cleared queue can refill itself.
 - **`sizes` reports `pending` only**, marked `approximate`. Delayed jobs sit
