@@ -32,22 +32,25 @@ bumps the minor version before 1.0, `fix` bumps the patch, and breaking
 changes bump the minor before 1.0 and the major after 1.0. The PR title is
 `chore(release): Prepare X.Y.Z distribution`.
 
-Release Please's Rust strategy updates the workspace version and
-`Cargo.lock`. Configured extra-file updaters synchronize the Laravel
+The repository root is a virtual Cargo workspace, so Release Please uses
+the `simple` strategy and `version.txt` as its version source. After it
+creates or updates the PR, `scripts/sync-release-please-references.py`
+prevalidates and synchronizes the workspace version, `Cargo.lock`, Laravel
 constraint and docblock, Composer suggestion, the five version mentions in
 `docs/reference.md`, and the version-pinned Docker example in `README.md`.
 The private `zend-link-stubs` workspace crate intentionally remains at
-`0.0.0`; a reconciliation step restores that version after Release Please
-updates the workspace. `scripts/check-release-references.py` verifies all
-these values in CI and again before a tag.
+`0.0.0`. `scripts/check-release-references.py` verifies the version file,
+manifest, workspace, lockfile, and distribution references in CI and again
+before a tag.
 
 The generated top section of `CHANGELOG.md` is the release note. Review the
 automatically grouped commit sections in the PR; Release Please owns those
 sections and their links. Put human-authored changes in `### Known limitations`,
 and replace the `TODO: fill before merge` placeholder (use `- None.` when
-there are no known limitations). The workflow preserves this editorial section when Release
-Please regenerates the PR after another push to `main`. CI and the tag gate
-reject the section if it is missing, empty, or still contains the placeholder.
+there are no known limitations). The workflow preserves this editorial
+section when Release Please regenerates the PR after another push to `main`.
+CI and the tag gate reject the section if it is missing, empty, or still
+contains the placeholder.
 `scripts/release-notes.sh` accepts Release Please's linked version heading
 and extracts that section for the existing draft-release pipeline.
 
@@ -64,12 +67,13 @@ them and the checker rejects drift:
 
 | # | File | Version reference |
 |---|------|-------------------|
-| 1 | `Cargo.toml` | `[workspace.package] version = "X.Y.Z"` |
-| 2 | `Cargo.lock` | local workspace package versions |
-| 3 | `packages/laravel-queue/src/RabbitMqServiceProvider.php` | `EXTENSION_CONSTRAINT = '^X.Y.Z'` |
-| 4 | `packages/laravel-queue/src/Support/ExtensionConstraint.php` | docblock constraint |
-| 5 | `packages/laravel-queue/composer.json` | `ext-rabbit_rs` suggestion |
-| 6 | `docs/reference.md` | five `^X.Y.Z` constraints |
+| 1 | `version.txt` + `.release-please-manifest.json` | canonical Release Please version |
+| 2 | `Cargo.toml` | `[workspace.package] version = "X.Y.Z"` |
+| 3 | `Cargo.lock` | local workspace package versions; `zend-link-stubs` stays `0.0.0` |
+| 4 | `packages/laravel-queue/src/RabbitMqServiceProvider.php` | `EXTENSION_CONSTRAINT = '^X.Y.Z'` |
+| 5 | `packages/laravel-queue/src/Support/ExtensionConstraint.php` | docblock constraint |
+| 6 | `packages/laravel-queue/composer.json` | `ext-rabbit_rs` suggestion |
+| 7 | `docs/reference.md` | five `^X.Y.Z` constraints |
 | — | `README.md` | version-pinned Docker tag `vX.Y.Z-phpA.B-alpine` |
 
 After the release PR is green and editorially complete, squash-merge it.
@@ -85,10 +89,12 @@ the image is NTS before pinning. Run `rtk ./scripts/check.sh` and
 
 Merging the release PR triggers `release-tag.yml`. It verifies version
 reference coherence, Cargo/tag parity, strict version ordering, and note
-completeness, then pushes `vX.Y.Z` to the merge commit. The workflow records
-the Release Please PR as tagged only after the tag exists. It is safe to
-rerun if that tag already points to the same merge commit; a tag pointing
-elsewhere is a hard failure.
+completeness, then pushes `vX.Y.Z` to the merge commit. The workflow finds
+the merged PR associated with the commit SHA (not only a `(#PR)` squash
+suffix), records the Release Please PR as tagged after the tag exists, and
+dispatches `release-pr.yml` to process any later `main` commits that were
+deferred while the tag was pending. It is safe to rerun if that tag already
+points to the same merge commit; a tag pointing elsewhere is a hard failure.
 
 The tag must be pushed with `MIRROR_TOKEN`, not `GITHUB_TOKEN`, so the tag
 event starts the existing `release.yml` pipeline. Configure the repository

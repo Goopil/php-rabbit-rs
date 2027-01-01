@@ -7,13 +7,10 @@ on:
     branches: [main]
 
 permissions:
+  actions: write
   contents: read
   issues: write
   pull-requests: read
-
-concurrency:
-  group: release-automation
-  cancel-in-progress: false
 
 jobs:
   tag:
@@ -28,19 +25,42 @@ jobs:
       - name: Tag the release and resolve Release Please state
         env:
           GH_TOKEN: ${{ github.token }}
-          HEAD_MESSAGE: ${{ github.event.head_commit.message }}
           MIRROR_TOKEN: ${{ secrets.MIRROR_TOKEN }}
         run: |
-          readonly RELEASE_RE='^chore\(release\): Prepare ([0-9]+\.[0-9]+\.[0-9]+) distribution( \(#([0-9]+)\))?$'
-          FIRST_LINE=$(head -n1 <<<"${HEAD_MESSAGE}")
-          if ! [[ "${FIRST_LINE}" =~ ${RELEASE_RE} ]]; then
-            echo "OK: not a release commit — nothing to tag."
-            exit 0
+          CURRENT_SHA=$(git rev-parse HEAD)
+          ASSOCIATED_PRS=$(gh api "repos/${GITHUB_REPOSITORY}/commits/${CURRENT_SHA}/pulls")
+          RELEASE_PRS=$(jq -c '[.[] | select(.merged_at != null and .base.ref == "main" and any(.labels[]?; .name == "autorelease: pending" or .name == "autorelease: tagged"))]' <<<"${ASSOCIATED_PRS}")
+          PR_COUNT=$(jq 'length' <<<"${RELEASE_PRS}")
+          if ((PR_COUNT > 1)); then
+            echo "::error::Multiple tagged Release Please PRs are associated with ${CURRENT_SHA}."
+            exit 1
           fi
-          VERSION="${BASH_REMATCH[1]}"
-          PR_NUMBER="${BASH_REMATCH[3]:-}"
+
+          if ((PR_COUNT == 0)); then
+            if git diff --quiet "${CURRENT_SHA}^" "${CURRENT_SHA}" -- version.txt; then
+              echo "OK: no release PR or version-file change at this commit."
+              exit 0
+            else
+              diff_status=$?
+              if ((diff_status != 1)); then
+                echo "::error::Could not inspect version.txt changes at ${CURRENT_SHA}."
+                exit 1
+              fi
+              echo "::error::version.txt changed at ${CURRENT_SHA}, but no merged Release Please PR is associated with it."
+              exit 1
+            fi
+          else
+            PR_NUMBER=$(jq -r '.[0].number' <<<"${RELEASE_PRS}")
+          fi
+
+          VERSION=$(tr -d '\r\n' < version.txt)
+          if [[ ! "${VERSION}" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+            echo "::error::version.txt does not contain a valid release version: ${VERSION}"
+            exit 1
+          fi
 
           python3 scripts/check-release-references.py
+          python3 scripts/check-release-tag-state.py --expect-current "${VERSION}" --output "${RUNNER_TEMP}/release-tag-state"
           bash scripts/release-notes.sh --check-complete "${VERSION}" CHANGELOG.md > /dev/null
           CARGO_VERSION=$(grep '^version' Cargo.toml | head -1 | cut -d'"' -f2)
           if [[ "${CARGO_VERSION}" != "${VERSION}" ]]; then
@@ -48,7 +68,6 @@ jobs:
             exit 1
           fi
 
-          CURRENT_SHA=$(git rev-parse HEAD)
           TAG_SHA=""
           if git rev-parse -q --verify "refs/tags/v${VERSION}" > /dev/null; then
             TAG_SHA=$(git rev-list -n1 "v${VERSION}")
@@ -65,7 +84,7 @@ jobs:
             exit 1
           fi
           if ! awk -v a="${VERSION}" -v b="${LAST_TAG#v}" 'BEGIN {
-              split(a, x, "."); split(b, y, ".")
+              split(a, x, "[.]"); split(b, y, "[.]")
               for (i = 1; i <= 3; i++) {
                   if (x[i] + 0 > y[i] + 0) exit 0
                   if (x[i] + 0 < y[i] + 0) exit 1
@@ -86,14 +105,8 @@ jobs:
             echo "OK: tagged v${VERSION} — release.yml takes over."
           fi
 
-          if [[ -n "${PR_NUMBER}" ]]; then
-            PR=$(gh pr view "${PR_NUMBER}" --json title,state,labels)
-            EXPECTED_TITLE="chore(release): Prepare ${VERSION} distribution"
-            if [[ "$(jq -r '.state' <<<"${PR}")" != "MERGED" || "$(jq -r '.title' <<<"${PR}")" != "${EXPECTED_TITLE}" ]]; then
-              echo "::error::Release PR #${PR_NUMBER} is not merged with the expected title."
-              exit 1
-            fi
-            LABELS=$(jq -c '[.labels[].name]' <<<"${PR}")
+          if ((PR_COUNT == 1)); then
+            LABELS=$(gh pr view "${PR_NUMBER}" --json labels --jq '[.labels[].name]')
             if ! jq -e 'index("autorelease: tagged") != null' <<<"${LABELS}" > /dev/null; then
               gh pr edit "${PR_NUMBER}" --add-label "autorelease: tagged"
             fi
@@ -101,4 +114,10 @@ jobs:
               gh pr edit "${PR_NUMBER}" --remove-label "autorelease: pending"
             fi
             echo "Release Please state for PR #${PR_NUMBER} is tagged."
+          else
+            echo "No merged release PR is associated with this direct release commit."
           fi
+
+          # A main push can have been deferred while this release was untagged.
+          # workflow_dispatch is explicitly allowed to trigger a new run with GITHUB_TOKEN.
+          gh workflow run release-pr.yml --ref main

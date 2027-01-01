@@ -20,8 +20,15 @@ def version_matches(text, pattern, expected, count, label):
 
 
 def check(root):
+    version = (root / "version.txt").read_text().strip()
+    if not re.fullmatch(r"\d+\.\d+\.\d+", version):
+        fail(f"version.txt: expected X.Y.Z, found {version}")
+
     cargo = tomllib.loads((root / "Cargo.toml").read_text())
-    version = cargo["workspace"]["package"]["version"]
+    if "package" in cargo:
+        fail("Cargo.toml: expected a virtual workspace root")
+    if cargo["workspace"]["package"]["version"] != version:
+        fail(f"Cargo.toml: expected workspace version {version}, found {cargo['workspace']['package']['version']}")
 
     manifest = json.loads((root / ".release-please-manifest.json").read_text())
     if manifest.get(".") != version:
@@ -33,6 +40,12 @@ def check(root):
         package_manifest = tomllib.loads((root / member / "Cargo.toml").read_text())
         package = package_manifest["package"]
         expected = "0.0.0" if package["name"] == "zend-link-stubs" else version
+        member_version = package["version"]
+        if expected == "0.0.0":
+            if member_version != expected:
+                fail(f"{member}/Cargo.toml: private package version must remain {expected}")
+        elif member_version != {"workspace": True} and member_version != expected:
+            fail(f"{member}/Cargo.toml: expected version {expected} or workspace inheritance, found {member_version}")
         member_names.append((package["name"], expected))
     for name, expected in member_names:
         local_versions = [

@@ -13,13 +13,17 @@ existing distribution pipeline.
 
 ## Chosen architecture
 
-- Use `googleapis/release-please-action` with a manifest entry for the Rust
-  workspace. Enable `bump-minor-pre-major`: `feat` is a minor bump, `fix` is
-  a patch bump, breaking changes are minor before 1.0 and major afterward.
-- Let the Rust release strategy update the workspace version and
-  `Cargo.lock`. Generic extra-file markers cover the Laravel extension
-  constraint and docblock, the Composer suggestion, the five references in
-  `docs/reference.md`, and the version-pinned Docker example in `README.md`.
+- Use `googleapis/release-please-action` with a root manifest entry and the
+  `simple` strategy backed by `version.txt`; the Cargo root is a virtual
+  workspace, not a Rust package. Enable `bump-minor-pre-major`: `feat` is a
+  minor bump, `fix` is a patch bump, breaking changes are minor before 1.0
+  and major afterward.
+- A project-specific synchronizer prevalidates and updates the Cargo
+  workspace version and `Cargo.lock`, plus the Laravel extension constraint
+  and docblock, Composer suggestion, the five references in `docs/reference.md`,
+  and the version-pinned Docker example in `README.md`. Do not use generic
+  marker replacements for those files: they can alter unrelated numbers or
+  consume the Docker PHP-version suffix.
 - Keep `zend-link-stubs` at its intentional `0.0.0` version. A narrow
   post-action reconciliation restores its manifest and lockfile entry;
   version-coherence checks cover every workspace package and distribution
@@ -42,6 +46,9 @@ existing distribution pipeline.
   stops automation for explicit cleanup instead of creating a duplicate.
 - A rerun accepts an existing tag only when it points to the same merge
   commit. A moved or conflicting tag is a hard failure.
+- Do not share a concurrency group between release PR updates and tagging.
+  Tag runs must not be replaced by later `main` pushes; Release Please uses
+  a separate bounded queue, and `release-tag.yml` dispatches it after a tag.
 - GitHub release creation, artifact generation, publication, and the RC
   pipeline remain unchanged.
 - Human release notes stay in `CHANGELOG.md`; edits belong in the

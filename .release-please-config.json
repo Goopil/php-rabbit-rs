@@ -7,30 +7,8 @@
   "pull-request-title-pattern": "chore(release): Prepare ${version} distribution",
   "packages": {
     ".": {
-      "release-type": "rust",
-      "extra-files": [
-        {
-          "type": "generic",
-          "path": "packages/laravel-queue/src/RabbitMqServiceProvider.php"
-        },
-        {
-          "type": "generic",
-          "path": "packages/laravel-queue/src/Support/ExtensionConstraint.php"
-        },
-        {
-          "type": "json",
-          "path": "packages/laravel-queue/composer.json",
-          "jsonpath": "$.suggest.ext-rabbit_rs"
-        },
-        {
-          "type": "generic",
-          "path": "docs/reference.md"
-        },
-        {
-          "type": "generic",
-          "path": "README.md"
-        }
-      ]
+      "release-type": "simple",
+      "version-file": "version.txt"
     }
   }
 }

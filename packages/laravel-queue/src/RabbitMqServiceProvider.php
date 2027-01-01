@@ -30,7 +30,7 @@ class RabbitMqServiceProvider extends ServiceProvider
      * connection resolution. The `ext-rabbit_rs` suggest entry in
      * composer.json must reference this constraint.
      */
-    public const EXTENSION_CONSTRAINT = '^0.5.0'; // x-release-please-version
+    public const EXTENSION_CONSTRAINT = '^0.5.0';
 
     public function register(): void
     {

@@ -31,7 +31,8 @@ The delivery contract is at-least-once: silent loss is unacceptable, while dupli
 - `scripts/check.sh`: Rust quality gate (fmt + clippy + nextest + composer validate).
 - `.release-please-config.json` + `.release-please-manifest.json`: automatic release PR configuration and current Rust workspace version.
 - `scripts/release-please-notes.py`: preserve the human-edited Known limitations section across generated release PR updates.
-- `scripts/normalize-release-please-workspace.py`: retain the unpublished Zend linker stub's `0.0.0` version.
+- `scripts/sync-release-please-references.py`: prevalidate and synchronize `version.txt` to Cargo, Laravel, Composer, docs, and README while retaining the Zend linker stub's `0.0.0` version.
+- `scripts/check-release-tag-state.py`: defer Release Please until merged release commits are tagged; validate same-commit tag retries.
 - `scripts/check-release-references.py`: verify Cargo, Laravel, Composer, docs, and README release versions agree.
 - `scripts/watch-release.sh`: watch `release.yml` and `install-images.yml` by tag SHA; supports explicit run IDs for version-checked manual recovery.
 - `scripts/coverage.sh`: local coverage orchestrator (Rust + PHP ext + Laravel).

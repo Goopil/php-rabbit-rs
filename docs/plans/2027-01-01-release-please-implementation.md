@@ -8,15 +8,19 @@ until the external gates below are complete.
 
 - [x] Replace manual release preparation with an automatic Release Please
   workflow on pushes to `main`; skip GitHub release creation.
-- [x] Configure one Rust workspace release, pre-1.0 SemVer behavior, labels,
-  and extra-file updates for Laravel, Composer, docs, and README.
+- [x] Configure a `simple` release backed by `version.txt`, pre-1.0 SemVer
+  behavior, labels, and a prevalidated synchronizer for Cargo, Laravel,
+  Composer, docs, and README.
 - [x] Preserve edited release limitations through generated PR updates and
-  reject missing, empty, or placeholder notes at tag time.
-- [x] Restore the unpublished `zend-link-stubs` package and lock entry to
+  reject missing, empty, or placeholder notes in CI and at tag time.
+- [x] Keep the unpublished `zend-link-stubs` package and lock entry at
   `0.0.0`; validate all other workspace package and distribution versions.
 - [x] Keep the tag pipeline idempotent for a rerun on the same merge commit,
   reject conflicting tags, and transition the Release Please PR label only
   after a valid tag exists.
+- [x] Gate Release Please on untagged release commits, keep tag runs outside
+  the release-PR concurrency queue, and dispatch release-PR reconciliation
+  after a tag completes.
 - [x] Update release documentation and mark the previous self-hosted design
   and implementation plan as historical.
 - [x] Add focused tests for generated release headings, note preservation,
@@ -27,7 +31,7 @@ until the external gates below are complete.
 
 - [x] `rtk ./scripts/check.sh` — passed; 579 tests passed and 2 were skipped.
 - [x] `rtk ./scripts/check-docs.sh` — passed.
-- [x] `python3 -m unittest discover -s scripts/tests -v` — 39 tests passed.
+- [x] `python3 -m unittest discover -s scripts/tests -v` — 45 tests passed.
 - [x] `actionlint` — passed for `release-pr.yml`, `release-tag.yml`, and `ci.yml`.
 - [x] Release references and strict notes check — passed at the current
   `0.5.0` version.
