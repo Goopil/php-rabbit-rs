@@ -14,6 +14,8 @@
 
 **Operator diagnostics, 2026-12-31:** Pauses expose a fixed, sanitized cause and a SHA-256 hash when the producer supplied a nonempty message ID. The fallback ID for messages without one is not stable across redelivery. Logs remain best-effort and operator supervision remains required.
 
+**Shutdown follow-up, 2027-01-01:** Reliable delayed releases are tracked while queued, in flight or waiting to retry. Unfinished releases become `Lost` after the bounded close drain; releases completed within the budget retain their terminal outcome. Pending reliable poison ACKs and rejects also use that same drain before any remaining work is abandoned for broker redelivery.
+
 ## Global constraints
 
 - Preserve existing `auto`, `plugin` and `ttl` behavior and every existing delay queue; never sweep, delete or purge old buckets during migration.

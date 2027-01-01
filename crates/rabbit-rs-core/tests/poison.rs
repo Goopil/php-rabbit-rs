@@ -553,6 +553,39 @@ async fn reliable_byte_budget_does_not_block_other_subscription() {
 }
 
 #[tokio::test(start_paused = true)]
+async fn close_allows_in_flight_poison_ack_to_finish_within_budget() {
+    let transport = MockTransport::default();
+    let gate = transport.push_ack_gate();
+    let metrics = Metrics::default();
+    transport.push_delivery(Ok(delivery_with_attempts(91, "25")));
+    let consumer = ConsumerSet::spawn_with_metrics(
+        vec![
+            subscription(&transport, "jobs", connection_key("jobs", "/"))
+                .await
+                .delay_strategy(reliable_strategy()),
+        ],
+        metrics.clone(),
+    )
+    .await
+    .unwrap();
+    gate.wait_entered().await;
+    let close = tokio::spawn(async move { consumer.close().await });
+    for _ in 0..30 {
+        tokio::task::yield_now().await;
+    }
+    assert!(
+        !close.is_finished(),
+        "close must wait for an in-flight poison ACK within its budget"
+    );
+    assert!(
+        gate.release(),
+        "the poison ACK must still be active during the close drain"
+    );
+    close.await.unwrap().unwrap();
+    assert_eq!(metrics.snapshot().acks_total, 1);
+}
+
+#[tokio::test(start_paused = true)]
 async fn closing_reliable_consumer_cancels_a_blocked_poison_ack() {
     let transport = MockTransport::default();
     let ack_gate = transport.push_ack_gate();

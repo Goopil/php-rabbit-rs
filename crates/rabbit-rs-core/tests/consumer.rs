@@ -1013,6 +1013,184 @@ fn reliable_jobs_strategy() -> DelayStrategy {
 }
 
 #[tokio::test(start_paused = true)]
+async fn reliable_queued_first_release_is_lost_when_close_drain_times_out() {
+    let transport = MockTransport::default();
+    transport.push_delivery(Ok(delivery(1, b"first")));
+    transport.push_delivery(Ok(delivery(2, b"second")));
+    let strategy = reliable_jobs_strategy();
+    let publisher = publisher_with_strategy(&transport, Some(strategy.clone())).await;
+    let subscription = subscription(&transport, "jobs", connection_key("jobs", "/"), 4)
+        .await
+        .delayed_publisher(publisher, Destination::new("", "jobs"))
+        .delay_strategy(strategy);
+    let consumer = ConsumerSet::spawn_with_metrics(vec![subscription], Metrics::default())
+        .await
+        .unwrap();
+    let first = consumer.next().await.unwrap();
+    let second = consumer.next().await.unwrap();
+    let gate = transport.push_ack_gate();
+    first.ack().await.unwrap();
+    gate.wait_entered().await;
+    second.release(Duration::from_secs(5)).await.unwrap();
+    for _ in 0..30 {
+        tokio::task::yield_now().await;
+    }
+    consumer.close().await.unwrap();
+    assert_eq!(second.state(), DeliveryState::Lost);
+    assert!(!gate.release());
+    assert!(
+        !transport
+            .operations()
+            .iter()
+            .any(|op| matches!(op, TransportOperation::Publish(_)))
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn reliable_in_flight_first_release_is_lost_when_close_drain_times_out() {
+    let transport = MockTransport::default();
+    transport.push_delivery(Ok(delivery(1, b"job")));
+    let confirmation = transport.push_controlled_confirmation();
+    let strategy = reliable_jobs_strategy();
+    let publisher = publisher_with_strategy(&transport, Some(strategy.clone())).await;
+    let subscription = subscription(&transport, "jobs", connection_key("jobs", "/"), 4)
+        .await
+        .delayed_publisher(publisher, Destination::new("", "jobs"))
+        .delay_strategy(strategy);
+    let consumer = ConsumerSet::spawn_with_metrics(vec![subscription], Metrics::default())
+        .await
+        .unwrap();
+    let item = consumer.next().await.unwrap();
+    item.release(Duration::from_secs(5)).await.unwrap();
+    for _ in 0..100 {
+        if transport
+            .operations()
+            .iter()
+            .any(|op| matches!(op, TransportOperation::Publish(_)))
+        {
+            break;
+        }
+        tokio::task::yield_now().await;
+    }
+    assert!(
+        transport
+            .operations()
+            .iter()
+            .any(|op| matches!(op, TransportOperation::Publish(_)))
+    );
+    consumer.close().await.unwrap();
+    assert_eq!(item.state(), DeliveryState::Lost);
+    let _ = confirmation.resolve(Ok(PublishConfirmation::Ack(None)));
+}
+
+#[tokio::test(start_paused = true)]
+async fn reliable_in_flight_retry_can_finish_during_close_drain() {
+    let transport = MockTransport::default();
+    transport.push_delivery(Ok(delivery(1, b"job")));
+    transport.push_confirmation(Ok(PublishConfirmation::Nack(None)));
+    let confirmation = transport.push_controlled_confirmation();
+    let strategy = reliable_jobs_strategy();
+    let publisher = publisher_with_strategy(&transport, Some(strategy.clone())).await;
+    let subscription = subscription(&transport, "jobs", connection_key("jobs", "/"), 4)
+        .await
+        .delayed_publisher(publisher, Destination::new("", "jobs"))
+        .delay_strategy(strategy);
+    let consumer = ConsumerSet::spawn_with_metrics(vec![subscription], Metrics::default())
+        .await
+        .unwrap();
+    let item = consumer.next().await.unwrap();
+    item.release(Duration::from_secs(5)).await.unwrap();
+    for _ in 0..100 {
+        if !consumer.drain_errors().is_empty() {
+            break;
+        }
+        tokio::task::yield_now().await;
+    }
+    tokio::time::advance(Duration::from_secs(2)).await;
+    for _ in 0..100 {
+        if transport
+            .operations()
+            .iter()
+            .filter(|op| matches!(op, TransportOperation::Publish(_)))
+            .count()
+            == 2
+        {
+            break;
+        }
+        tokio::task::yield_now().await;
+    }
+    assert_eq!(
+        transport
+            .operations()
+            .iter()
+            .filter(|op| matches!(op, TransportOperation::Publish(_)))
+            .count(),
+        2
+    );
+    let close = tokio::spawn(async move { consumer.close().await });
+    for _ in 0..30 {
+        tokio::task::yield_now().await;
+    }
+    assert!(!close.is_finished());
+    assert!(confirmation.resolve(Ok(PublishConfirmation::Ack(None))));
+    close.await.unwrap().unwrap();
+    assert_eq!(item.state(), DeliveryState::Acked);
+}
+
+#[tokio::test(start_paused = true)]
+async fn reliable_in_flight_retry_is_lost_when_close_drain_times_out() {
+    let transport = MockTransport::default();
+    transport.push_delivery(Ok(delivery(1, b"job")));
+    transport.push_confirmation(Ok(PublishConfirmation::Nack(None)));
+    let confirmation = transport.push_controlled_confirmation();
+    let strategy = reliable_jobs_strategy();
+    let publisher = publisher_with_strategy(&transport, Some(strategy.clone())).await;
+    let subscription = subscription(&transport, "jobs", connection_key("jobs", "/"), 4)
+        .await
+        .delayed_publisher(publisher, Destination::new("", "jobs"))
+        .delay_strategy(strategy);
+    let consumer = ConsumerSet::spawn_with_metrics(vec![subscription], Metrics::default())
+        .await
+        .unwrap();
+    let item = consumer.next().await.unwrap();
+    item.release(Duration::from_secs(5)).await.unwrap();
+    for _ in 0..100 {
+        if !consumer.drain_errors().is_empty() {
+            break;
+        }
+        tokio::task::yield_now().await;
+    }
+    tokio::time::advance(Duration::from_secs(2)).await;
+    for _ in 0..100 {
+        if transport
+            .operations()
+            .iter()
+            .filter(|op| matches!(op, TransportOperation::Publish(_)))
+            .count()
+            == 2
+        {
+            break;
+        }
+        tokio::task::yield_now().await;
+    }
+    assert_eq!(
+        transport
+            .operations()
+            .iter()
+            .filter(|op| matches!(op, TransportOperation::Publish(_)))
+            .count(),
+        2
+    );
+    consumer.close().await.unwrap();
+    assert_eq!(
+        item.state(),
+        DeliveryState::Lost,
+        "a timed-out in-flight retry must not remain pending"
+    );
+    let _ = confirmation.resolve(Ok(PublishConfirmation::Ack(None)));
+}
+
+#[tokio::test(start_paused = true)]
 async fn reliable_queued_retry_does_not_publish_during_close() {
     let transport = MockTransport::default();
     transport.push_delivery(Ok(delivery(1, b"first")));

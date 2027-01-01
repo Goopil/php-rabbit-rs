@@ -183,7 +183,7 @@ struct ActorState {
     pending_capacity: usize,
     pending_settlements: futures_util::stream::FuturesUnordered<SettlementFuture>,
     pending_retries: futures_util::stream::FuturesUnordered<RetryFuture>,
-    pending_retry_tokens: HashMap<(ChannelKey, u64), Arc<DeliveryTokenInner>>,
+    pending_reliable_releases: HashMap<(ChannelKey, u64), Arc<DeliveryTokenInner>>,
     paused_subscriptions: HashMap<SubscriptionId, PausedSubscription>,
     paused_tokens: Vec<Arc<DeliveryTokenInner>>,
     closing: bool,
@@ -299,7 +299,7 @@ impl ActorState {
             pending_capacity,
             pending_settlements: futures_util::stream::FuturesUnordered::new(),
             pending_retries: futures_util::stream::FuturesUnordered::new(),
-            pending_retry_tokens: HashMap::new(),
+            pending_reliable_releases: HashMap::new(),
             paused_subscriptions: HashMap::new(),
             paused_tokens: Vec::new(),
             closing: false,
@@ -1049,6 +1049,9 @@ pub(crate) async fn run_actor(
                 if !state.pending_settlements.is_empty() => {
                 let channel_key = settlement_result.channel_key;
                 state.settlement_in_flight.remove(&channel_key);
+                if settlement_result.retry.is_some() {
+                    state.pending_reliable_releases.remove(&(channel_key.clone(), settlement_result.token.delivery_tag));
+                }
 
                 if let Err(error) = &settlement_result.result
                     && error.is_retryable_publish()
@@ -1062,7 +1065,7 @@ pub(crate) async fn run_actor(
                     token.state.store(DeliveryState::Pending as u8, std::sync::atomic::Ordering::Release);
                     let attempts = attempts.saturating_add(1);
                     let seconds = 1_u64 << attempts.saturating_sub(1).min(5);
-                    state.pending_retry_tokens.insert((channel_key.clone(), token.delivery_tag), token.clone());
+                    state.pending_reliable_releases.insert((channel_key.clone(), token.delivery_tag), token.clone());
                     let retry_key = channel_key.clone();
                     state.pending_retries.push(Box::pin(async move {
                         tokio::time::sleep(Duration::from_secs(seconds)).await;
@@ -1279,7 +1282,6 @@ pub(crate) async fn run_actor(
             }
             Some((channel_key, params)) = state.pending_retries.next(),
                 if !state.pending_retries.is_empty() => {
-                state.pending_retry_tokens.remove(&(channel_key.clone(), params.token.delivery_tag));
                 if state.settlement_in_flight.contains(&channel_key) {
                     state.settlement_queues.entry(channel_key).or_default().push_back(params);
                 } else {
@@ -1294,38 +1296,7 @@ pub(crate) async fn run_actor(
                 complete_settle_through(&mut state, settle_through_result);
             }
             Some(poison) = state.pending_poison.next(), if !state.pending_poison.is_empty() => {
-                state.pending_poison_tokens.remove(&(poison.channel_key.clone(), poison.delivery_tag));
-                if let Some(token) = &poison.token {
-                    token.settling.store(false, std::sync::atomic::Ordering::Release);
-                }
-                match poison.result {
-                    Ok(()) => {
-                        if let Some(ledger) = state.channel_ledgers.get_mut(&poison.channel_key) {
-                            ledger.pending.remove(&poison.delivery_tag);
-                        }
-                        if let Some(token) = &poison.token {
-                            token.state.store(if poison.has_dead_letter { DeliveryState::Rejected } else { DeliveryState::Acked } as u8, std::sync::atomic::Ordering::Release);
-                            let bytes = u64::try_from(token.payload.len()).unwrap_or(u64::MAX);
-                            if let Some(buffered) = state.buffered_bytes.get_mut(&token.subscription) {
-                                *buffered = buffered.saturating_sub(bytes);
-                            }
-                        }
-                        state.record_poison_metrics(poison.has_dead_letter, poison.settled_for);
-                        let action = if poison.has_dead_letter { "rejected toward dead-letter exchange" } else { "acknowledged without dead-letter exchange" };
-                        let digest = sha2::Sha256::digest(poison.message_id.as_str().as_bytes());
-                        let digest = digest.iter().fold(String::with_capacity(64), |mut hex, byte| {
-                            write!(hex, "{byte:02x}").expect("writing to String is infallible");
-                            hex
-                        });
-                        state.record_settlement_error(SettlementError { delivery_tag: poison.delivery_tag, subscription: poison.channel_key.0, kind: ConsumerErrorKind::MaxAttempts, message: format!("{}; message_id_sha256={digest}; {action}", poison.detail) });
-                    }
-                    Err(error) => {
-                        if let Some(token) = &poison.token {
-                            token.state.store(DeliveryState::Lost as u8, std::sync::atomic::Ordering::Release);
-                        }
-                        state.record_settlement_error(SettlementError { delivery_tag: poison.delivery_tag, subscription: poison.channel_key.0, kind: ConsumerErrorKind::Transport, message: error.to_string() });
-                    }
-                }
+                complete_poison(&mut state, poison);
                 state.try_drain_pending();
             }
         }
@@ -1333,15 +1304,6 @@ pub(crate) async fn run_actor(
 
     state.closing = true;
     state.pending_retries = futures_util::stream::FuturesUnordered::new();
-    for token in state.pending_retry_tokens.drain().map(|(_, token)| token) {
-        token.state.store(
-            DeliveryState::Lost as u8,
-            std::sync::atomic::Ordering::Release,
-        );
-        token
-            .settling
-            .store(false, std::sync::atomic::Ordering::Release);
-    }
     for token in state.paused_tokens.drain(..) {
         token.state.store(
             DeliveryState::Lost as u8,
@@ -1351,17 +1313,66 @@ pub(crate) async fn run_actor(
             .settling
             .store(false, std::sync::atomic::Ordering::Release);
     }
-    state.pending_poison = futures_util::stream::FuturesUnordered::new();
-    for token in state.pending_poison_tokens.drain().map(|(_, token)| token) {
-        token.state.store(
-            DeliveryState::Lost as u8,
-            std::sync::atomic::Ordering::Release,
-        );
+    close_set(&mut state, &mut control_rx).await;
+}
+
+fn complete_poison(state: &mut ActorState, poison: PoisonResult) {
+    state
+        .pending_poison_tokens
+        .remove(&(poison.channel_key.clone(), poison.delivery_tag));
+    if let Some(token) = &poison.token {
         token
             .settling
             .store(false, std::sync::atomic::Ordering::Release);
     }
-    close_set(&mut state, &mut control_rx).await;
+    match poison.result {
+        Ok(()) => {
+            if let Some(ledger) = state.channel_ledgers.get_mut(&poison.channel_key) {
+                ledger.pending.remove(&poison.delivery_tag);
+            }
+            if let Some(token) = &poison.token {
+                token.state.store(
+                    if poison.has_dead_letter {
+                        DeliveryState::Rejected
+                    } else {
+                        DeliveryState::Acked
+                    } as u8,
+                    std::sync::atomic::Ordering::Release,
+                );
+                let bytes = u64::try_from(token.payload.len()).unwrap_or(u64::MAX);
+                if let Some(buffered) = state.buffered_bytes.get_mut(&token.subscription) {
+                    *buffered = buffered.saturating_sub(bytes);
+                }
+            }
+            state.record_poison_metrics(poison.has_dead_letter, poison.settled_for);
+            let action = if poison.has_dead_letter {
+                "rejected toward dead-letter exchange"
+            } else {
+                "acknowledged without dead-letter exchange"
+            };
+            let digest = sha256_hex(poison.message_id.as_str());
+            state.record_settlement_error(SettlementError {
+                delivery_tag: poison.delivery_tag,
+                subscription: poison.channel_key.0,
+                kind: ConsumerErrorKind::MaxAttempts,
+                message: format!("{}; message_id_sha256={digest}; {action}", poison.detail),
+            });
+        }
+        Err(error) => {
+            if let Some(token) = &poison.token {
+                token.state.store(
+                    DeliveryState::Lost as u8,
+                    std::sync::atomic::Ordering::Release,
+                );
+            }
+            state.record_settlement_error(SettlementError {
+                delivery_tag: poison.delivery_tag,
+                subscription: poison.channel_key.0,
+                kind: ConsumerErrorKind::Transport,
+                message: error.to_string(),
+            });
+        }
+    }
 }
 
 fn pause_source_capacity(state: &mut ActorState, subscription: &SubscriptionId, delivery_tag: u64) {
@@ -1529,6 +1540,16 @@ fn handle_settle(
         settlement,
         attempts: 0,
     };
+    if matches!(settlement, Settlement::Release(delay) if !delay.is_zero())
+        && state.subscriptions.get(&params.token.subscription).is_some_and(|runtime| {
+            matches!(&runtime.delay_strategy, Some(DelayStrategy::TtlBuckets(plan)) if !plan.expires())
+        })
+    {
+        state.pending_reliable_releases.insert(
+            (channel_key.clone(), params.token.delivery_tag),
+            Arc::clone(&params.token),
+        );
+    }
     if state.settlement_in_flight.contains(&channel_key) {
         state
             .settlement_queues
@@ -1953,6 +1974,25 @@ async fn close_set(state: &mut ActorState, control_rx: &mut mpsc::Receiver<Contr
             | ControlCommand::SourceCapacity { .. } => {}
         }
     }
+    drain_close_settlements(state).await;
+
+    // Close every subscription channel concurrently under one total bound:
+    // each close gets at most the fan-out budget, and N stalled channels
+    // cost that budget once instead of once per subscription.
+    let channels: Vec<_> = state
+        .subscriptions
+        .values()
+        .map(|runtime| Arc::clone(&runtime.channel))
+        .collect();
+    let _ = tokio::time::timeout(
+        CLOSE_CHANNEL_FANOUT_BUDGET,
+        futures_util::future::join_all(channels.iter().map(|channel| channel.close())),
+    )
+    .await;
+    signal_close_completion(state);
+}
+
+async fn drain_close_settlements(state: &mut ActorState) {
     // Recorded acks join the bounded drain like any queued settlement.
     flush_acked(state);
 
@@ -1964,13 +2004,17 @@ async fn close_set(state: &mut ActorState, control_rx: &mut mpsc::Receiver<Contr
     loop {
         let drain_settlements = !state.pending_settlements.is_empty();
         let drain_throughs = !state.pending_settle_throughs.is_empty();
-        if !drain_settlements && !drain_throughs {
+        let drain_poison = !state.pending_poison.is_empty();
+        if !drain_settlements && !drain_throughs && !drain_poison {
             break;
         }
         tokio::select! {
             result = state.pending_settlements.next(), if drain_settlements => {
                 if let Some(result) = result {
                     state.settlement_in_flight.remove(&result.channel_key);
+                    if result.retry.is_some() {
+                        state.pending_reliable_releases.remove(&(result.channel_key.clone(), result.token.delivery_tag));
+                    }
                     match &result.result {
                         Ok(terminal) => result.token.state.store(
                             *terminal as u8,
@@ -2020,26 +2064,32 @@ async fn close_set(state: &mut ActorState, control_rx: &mut mpsc::Receiver<Contr
                     drain_settlement_queue(state, result.channel_key);
                 }
             }
+            result = state.pending_poison.next(), if drain_poison => {
+                if let Some(result) = result {
+                    complete_poison(state, result);
+                }
+            }
             () = tokio::time::sleep_until(deadline) => break,
         }
     }
 
     abandon_queued_retries(state);
-
-    // Close every subscription channel concurrently under one total bound:
-    // each close gets at most the fan-out budget, and N stalled channels
-    // cost that budget once instead of once per subscription.
-    let channels: Vec<_> = state
-        .subscriptions
-        .values()
-        .map(|runtime| Arc::clone(&runtime.channel))
-        .collect();
-    let _ = tokio::time::timeout(
-        CLOSE_CHANNEL_FANOUT_BUDGET,
-        futures_util::future::join_all(channels.iter().map(|channel| channel.close())),
-    )
-    .await;
-    signal_close_completion(state);
+    state.pending_settlements = futures_util::stream::FuturesUnordered::new();
+    state.pending_poison = futures_util::stream::FuturesUnordered::new();
+    for token in state
+        .pending_reliable_releases
+        .drain()
+        .map(|(_, token)| token)
+        .chain(state.pending_poison_tokens.drain().map(|(_, token)| token))
+    {
+        token.state.store(
+            DeliveryState::Lost as u8,
+            std::sync::atomic::Ordering::Release,
+        );
+        token
+            .settling
+            .store(false, std::sync::atomic::Ordering::Release);
+    }
 }
 
 fn signal_close_completion(state: &ActorState) {
