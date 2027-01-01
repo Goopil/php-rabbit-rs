@@ -3201,7 +3201,7 @@ mod tests {
             .iter()
             .map(|error| error.message_id.as_str())
             .collect();
-        assert!(!ids.is_empty());
+        assert_ne!(ids.len(), 0);
         assert!(ids.iter().all(|id| *id == "0"));
         assert_eq!(fixture.wire_count("0"), 0);
         assert!(held.resolve(Ok(PublishConfirmation::Ack(None))));

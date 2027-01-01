@@ -72,7 +72,7 @@ async fn synthesizes_and_declares_auto_queue() {
         .await
         .expect("auto profile resolves");
 
-    assert!(!transport.declared_queues().is_empty());
+    assert_ne!(transport.declared_queues().len(), 0);
     assert!(
         transport
             .declared_queues()
@@ -238,7 +238,7 @@ async fn verify_mode_does_not_declare_auto_queues() {
         !verified_auto,
         "synthesized queue must not join the verify plan: the passive verify 404s and stalls every recovery generation"
     );
-    assert!(transport.declared_queues().is_empty());
+    assert_eq!(transport.declared_queues().len(), 0);
 
     drop(consumer);
 }

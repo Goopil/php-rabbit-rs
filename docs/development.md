@@ -370,7 +370,7 @@ The lab scripts remove their Compose volumes. Use an isolated disposable lab;
 do not run the local orchestrator against a shared lab or one with data to keep.
 
 - Docker (daemon running) and the usual shell tooling (`jq`, `curl`, `git`)
-- Rust 1.98 (pinned by `rust-toolchain.toml`)
+- Rust 1.99 (pinned by `rust-toolchain.toml`)
 - PHP 8.4+ with `php-config` (and `php-fpm` for tier 5)
 - `/etc/hosts` mapping for the SAN-negative TLS case —
   `sudo sh -c 'echo "127.0.0.1 wrong.internal" >> /etc/hosts'` (CI adds the
