@@ -4,11 +4,14 @@ set -euo pipefail
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 # shellcheck source=lib-extension.sh
 source "${SCRIPT_DIR}/lib-extension.sh"
+# shellcheck source=lib-php-ext-coverage.sh
+source "${SCRIPT_DIR}/lib-php-ext-coverage.sh"
 
 ROOT="$(ext_project_root)"
 COVERAGE_DIR="${ROOT}/target/coverage"
 PHP_EXT_DIR="${ROOT}/crates/rabbit-rs-php"
 PHP_BIN="${PHP_BIN:-php}"
+cd "${ROOT}"
 
 echo "=== PHP Extension Coverage (instrumented build + PHP tests) ==="
 
@@ -32,6 +35,10 @@ if [[ ! -f "${ARTIFACT}" ]]; then
     echo "ERROR: extension artifact not found after build: ${ARTIFACT}" >&2
     exit 1
 fi
+
+LLVM_BIN_DIR="$(php_ext_coverage_llvm_bin_dir "${ROOT}")"
+PROFILE_DIR="$(php_ext_coverage_create_profile_dir "${COVERAGE_DIR}")"
+trap 'rm -rf -- "${PROFILE_DIR}"' EXIT
 
 if [[ ! -d "${PHP_EXT_DIR}/vendor" ]]; then
     echo "Installing PHP extension dependencies..."
@@ -57,27 +64,16 @@ export RABBIT_RS_EXPECTED_VERSION="$({
 echo "Running Pest tests with coverage instrumentation..."
 (
     cd "${PHP_EXT_DIR}"
-    LLVM_PROFILE_FILE="${ROOT}/target/debug/rabbit-rs-php-%p.profraw" \
+    LLVM_PROFILE_FILE="${PROFILE_DIR}/rabbit-rs-php-%p.profraw" \
         "${PHP_BIN}" -d "extension=${ARTIFACT}" vendor/bin/pest \
         --log-junit="${COVERAGE_DIR}/php-ext-junit.xml"
 )
 
-echo "Resolving llvm-profdata/llvm-cov from the rustup toolchain..."
-# The profraw/profdata format must match the toolchain that built the
-# instrumented artifact (Rust 1.99), so system LLVM must not be used
-# (see AGENTS.md). This script is the canonical implementation; the CI
-# job in .github/workflows/coverage.yml calls it.
-LLVM_BIN_DIR="$(dirname "$(find "${HOME}/.rustup" -name llvm-profdata -type f 2>/dev/null | head -1)")"
-if [[ -z "${LLVM_BIN_DIR}" || ! -x "${LLVM_BIN_DIR}/llvm-profdata" ]]; then
-    echo "ERROR: llvm-profdata not found under ~/.rustup." >&2
-    echo "       Install it with: rustup component add llvm-tools-preview" >&2
-    exit 1
-fi
-
 echo "Merging profraw files..."
+php_ext_coverage_collect_profraw "${PROFILE_DIR}"
 "${LLVM_BIN_DIR}/llvm-profdata" merge \
     -sparse \
-    "${ROOT}"/target/debug/rabbit-rs-php-*.profraw \
+    "${PHP_EXT_COVERAGE_PROFRAW_FILES[@]}" \
     -o "${COVERAGE_DIR}/php-ext.profdata"
 
 echo "Exporting LCOV (excluding rabbit-rs-core)..."
