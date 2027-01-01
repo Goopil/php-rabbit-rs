@@ -95,10 +95,11 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        # 8.6 distribution deferred (refs #395) — every upstream 8.6 Docker image is
-        # a ZTS build (checked 2026-12-20); NTS cells return when upstream ships
-        # real NTS images.
-        php: ["8.2", "8.3", "8.4", "8.5"]
+        # 8.6 NTS cells pin the dedicated `php:8.6-nts*` tags: for 8.6, the
+        # default `cli`/`fpm`/`apache` tags alias the ZTS build (docker-library/php
+        # #1722, #1686) — the build smoke's thread-safety assertion catches a
+        # wrong-tag pin.
+        php: ["8.2", "8.3", "8.4", "8.5", "8.6"]
         arch: ["x86_64", "arm64"]
         ts: ["nts", "zts"]
         libc: ["glibc", "musl"]
@@ -125,18 +126,22 @@ jobs:
             "8.3-glibc-nts") image='php@sha256:98d555ff97b3865140ad31032508c3ca089fa97a8944b14ca9dc03ea05d788cd' ;;
             "8.4-glibc-nts") image='php@sha256:a545b9041fb0e378cb597b4d0509f77c6a4d996dd485763af92e5b7e59c469cc' ;;
             "8.5-glibc-nts") image='php@sha256:9ebdf4c28ab12c02085e171c31e22ac5f7bbb6a9f6927e3bc3dfe7ee23df51e0' ;;
+            "8.6-glibc-nts") image='php@sha256:81ac9db135b8c8772ca54b4251176aa5faf94ae212c24a5b9accf92836db0800' ;;
             "8.2-musl-nts") image='php@sha256:8854cc5e636820f38267855e97d0825659bc6acaf0891aa9701ec7e5c9ecc165' ;;
             "8.3-musl-nts") image='php@sha256:86a7a8f46bbf73120a19cf72246f606b6de9aaa84a00971c25d187fbae44c211' ;;
             "8.4-musl-nts") image='php@sha256:2f389f933c3cc58cc622bd243bb4ecff7e6553e2de4387a239bca640c988be19' ;;
             "8.5-musl-nts") image='php@sha256:763e2dc50d4b0cf8d02a1d8fbeedd43f9be879c0be928b1d6f247d45c81fa28f' ;;
+            "8.6-musl-nts") image='php@sha256:1ab51fb2615ed13804353dba0274f93d6a3834773030cf3aead1d996ea19574f' ;;
             "8.2-glibc-zts") image='php@sha256:0227eab4966ad23febbd819a9d4deeb3e694bdf667890eb69fbefd74993c6986' ;;
             "8.3-glibc-zts") image='php@sha256:84012f0a33e747a6b45f32bb605b1788e61a4c0be842fa123edf28082edc0db6' ;;
             "8.4-glibc-zts") image='php@sha256:0c7d3ed951840347bef318bdd4b2e0181a13781c95d80a3cbe158ce37be78e45' ;;
             "8.5-glibc-zts") image='php@sha256:0923ee6f3cf3bb447440e67b226d11b248423f3f94fb0192341cee1e64684bc8' ;;
+            "8.6-glibc-zts") image='php@sha256:a0db6ef9e38b73a8f87ea30c1797bbb7425f4213488c98d43a25d989916b0a50' ;;
             "8.2-musl-zts") image='php@sha256:af08a63c3aea47f69f6d9dd2a924c283a85d74206dec86922db2c6acc3cafe04' ;;
             "8.3-musl-zts") image='php@sha256:71d48884d946d9316401e221e6f04ee5d5226334c0fc1938b0f277b294e48e47' ;;
             "8.4-musl-zts") image='php@sha256:64cbfa66653e4ed4024b5c8764c74e9cee3a5521ff8283367cc3f57c97283477' ;;
             "8.5-musl-zts") image='php@sha256:8fda3ebc575cff9f5565896534afee1686aaf752e3781ac0ad0afc61099506d3' ;;
+            "8.6-musl-zts") image='php@sha256:f8de47c5fe9444c5f58d92e16955465c31a6fe7667e0324eaf6d72ac8e54905a' ;;
             *) echo "::error::No pinned base image for PHP ${PHP} (${LIBC}, ${TS}). Add a digest to the map above."; exit 1 ;;
           esac
           echo "image=${image}" >> "$GITHUB_OUTPUT"
@@ -224,7 +229,7 @@ jobs:
       # macOS ZTS deliberately deferred — ZTS demand is Linux/Docker
       # (FrankenPHP official images); revisit on demand.
       matrix:
-        php: ["8.2", "8.3", "8.4", "8.5"]
+        php: ["8.2", "8.3", "8.4", "8.5", "8.6"]
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
 
@@ -312,22 +317,23 @@ jobs:
           echo "Found ${ASSET_COUNT} assets:"
           echo "${ASSETS_JSON}"
 
-          # Asset arithmetic: 36 matrix cells x 3 assets per cell (ZIP +
-          # SHA256 + SBOM) = 108. 36 = 32 Linux build cells (4 PHP versions
+          # Asset arithmetic: 45 matrix cells x 3 assets per cell (ZIP +
+          # SHA256 + SBOM) = 135. 45 = 40 Linux build cells (5 PHP versions
           # x 2 arches x 2 libcs x 2 thread-safety modes — the same Linux
-          # grid grpc-php-rs ships) + 4 macOS cells (NTS). 8.6 distribution deferred (refs #395): every upstream 8.6 Docker image
-          # is a ZTS build (checked 2026-12-20); NTS cells return when upstream ships real NTS images.
-          if [[ "${ASSET_COUNT}" -ne 108 ]]; then
-            echo "::error::Expected 108 assets (36 ZIP + 36 SHA256 + 36 SBOM), found ${ASSET_COUNT}"
+          # grid grpc-php-rs ships) + 5 macOS cells (NTS). 8.6 NTS cells pin
+          # the dedicated php:8.6-nts* tags — the default 8.6 cli/fpm tags
+          # alias the ZTS build (refs #395, docker-library/php #1722).
+          if [[ "${ASSET_COUNT}" -ne 135 ]]; then
+            echo "::error::Expected 135 assets (45 ZIP + 45 SHA256 + 45 SBOM), found ${ASSET_COUNT}"
             exit 1
           fi
 
           ZIP_COUNT="$(echo "${ASSETS_JSON}" | grep -c '\.zip$')"
           SHA_COUNT="$(echo "${ASSETS_JSON}" | grep -c '\.sha256$')"
           SBOM_COUNT="$(echo "${ASSETS_JSON}" | grep -c '\.sbom\.json$')"
-          [[ "${ZIP_COUNT}" -eq 36 ]] || { echo "::error::Expected 36 ZIPs, found ${ZIP_COUNT}"; exit 1; }
-          [[ "${SHA_COUNT}" -eq 36 ]] || { echo "::error::Expected 36 SHA256, found ${SHA_COUNT}"; exit 1; }
-          [[ "${SBOM_COUNT}" -eq 36 ]] || { echo "::error::Expected 36 SBOMs, found ${SBOM_COUNT}"; exit 1; }
+          [[ "${ZIP_COUNT}" -eq 45 ]] || { echo "::error::Expected 45 ZIPs, found ${ZIP_COUNT}"; exit 1; }
+          [[ "${SHA_COUNT}" -eq 45 ]] || { echo "::error::Expected 45 SHA256, found ${SHA_COUNT}"; exit 1; }
+          [[ "${SBOM_COUNT}" -eq 45 ]] || { echo "::error::Expected 45 SBOMs, found ${SBOM_COUNT}"; exit 1; }
 
           # Verify every ZIP has matching SHA256 and SBOM
           for zip in $(echo "${ASSETS_JSON}" | grep '\.zip$'); do
@@ -354,8 +360,8 @@ jobs:
               || { echo "::error::Attestation verification failed for ${name}"; exit 1; }
           done
 
-          echo "OK: 36 ZIPs + 36 SHA256 + 36 SBOMs verified"
-          echo "OK: 36 provenance + 36 SBOM attestations verified"
+          echo "OK: 45 ZIPs + 45 SHA256 + 45 SBOMs verified"
+          echo "OK: 45 provenance + 45 SBOM attestations verified"
 
   verify-pie-install:
     name: PIE install end-to-end (${{ matrix.label }})
@@ -367,19 +373,21 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          # Install-path validation. All 36 build cells (32 Linux + 4 macOS)
+          # Install-path validation. All 45 build cells (40 Linux + 5 macOS)
           # are compiled and smoke-tested in build-linux; these jobs prove
           # that a real `pie install` selects and loads the matching
           # pre-packaged binary from the published release. The primary
-          # glibc x86_64 NTS combination is exercised on all four PHP
+          # glibc x86_64 NTS combination is exercised on all five PHP
           # versions (8.2 and 8.3 close the install-path gap tracked in
           # issue #366); every other platform/libc combination is exercised
-          # on PHP 8.4 (its build cell already covers PHP 8.5). The two ZTS
-          # cells run inside the digest-pinned php:N-zts images: the
+          # on PHP 8.4 (its build cell already covers PHP 8.5 and 8.6). The
+          # ZTS cells run inside the digest-pinned php:N-zts images: the
           # runners' setup-php PHP is NTS, so a ZTS target PHP is only
-          # reachable through the docker_image mechanism. The macOS cell
+          # reachable through the docker_image mechanism. For 8.6 the NTS
+          # cell pins the dedicated php:8.6-nts image (the default 8.6
+          # cli/fpm tags alias the ZTS build — refs #395). The macOS cell
           # proves PIE resolves the darwin-bsdlibc asset on an Apple Silicon
-          # runner (build-macos compiles and smoke-loads 8.2-8.5). GitHub
+          # runner (build-macos compiles and smoke-loads 8.2-8.6). GitHub
           # macOS runners ship no Docker for the lab, so the
           # macOS cell stops at PIE install + load + version match; broker
           # smoke for the darwin binary is covered by the RC functional
@@ -400,6 +408,16 @@ jobs:
             runner: ubuntu-latest
             php: "8.5"
             docker_image: ""
+          - label: Linux glibc x86_64 PHP 8.6
+            runner: ubuntu-latest
+            php: "8.6"
+            docker_image: ""
+          - label: Linux glibc x86_64 PHP 8.6 ZTS
+            runner: ubuntu-latest
+            php: ""
+            # Digest-pinned multi-arch index, same pin as build-linux
+            # (8.6-glibc-zts).
+            docker_image: php@sha256:a0db6ef9e38b73a8f87ea30c1797bbb7425f4213488c98d43a25d989916b0a50
           - label: Linux glibc arm64 PHP 8.4
             runner: ubuntu-24.04-arm
             php: ""
@@ -474,8 +492,8 @@ jobs:
           # confirm `gh attestation verify --owner php` still passes.
           # The checksum is computed portably: macOS runners (macos cell)
           # ship `shasum`, Linux runners ship `sha256sum`.
-          curl --proto "=https" -fL --output /tmp/pie.phar https://github.com/php/pie/releases/download/1.4.10/pie.phar
-          PIE_SHA256="b88792235c8e80be568436d4cb043b49fd1869c89b64e83d23e2882ae19d70a8"
+          curl --proto "=https" -fL --output /tmp/pie.phar https://github.com/php/pie/releases/download/1.6.4/pie.phar
+          PIE_SHA256="16e87b4e3870dc3045690afaf0b6833dab4af23b418cebd121aedb96ffe1946d"
           if command -v sha256sum >/dev/null 2>&1; then
             ACTUAL_SHA256="$(sha256sum /tmp/pie.phar | awk '{print $1}')"
           else
@@ -554,8 +572,8 @@ jobs:
               fi
               # Same pinned PIE phar as the runner cells; its provenance is
               # attestation-verified there, so the sha256 pin suffices here.
-              curl --proto "=https" -fL --output /tmp/pie.phar https://github.com/php/pie/releases/download/1.4.10/pie.phar
-              echo "b88792235c8e80be568436d4cb043b49fd1869c89b64e83d23e2882ae19d70a8  /tmp/pie.phar" | sha256sum --strict --check -
+              curl --proto "=https" -fL --output /tmp/pie.phar https://github.com/php/pie/releases/download/1.6.4/pie.phar
+              echo "16e87b4e3870dc3045690afaf0b6833dab4af23b418cebd121aedb96ffe1946d  /tmp/pie.phar" | sha256sum --strict --check -
               install -m 0755 /tmp/pie.phar /usr/local/bin/pie
               pie --version
               # Packagist serves the package with a dist URL pointing at the
@@ -609,8 +627,8 @@ jobs:
           # Bump deliberately: update the tag, recompute the checksum
           # (`shasum -a 256 pie.phar` on the tagged asset), and confirm
           # `gh attestation verify --owner php` still passes.
-          curl --proto "=https" -fL --output /tmp/pie.phar https://github.com/php/pie/releases/download/1.4.10/pie.phar
-          echo "b88792235c8e80be568436d4cb043b49fd1869c89b64e83d23e2882ae19d70a8  /tmp/pie.phar" | sha256sum --strict --check -
+          curl --proto "=https" -fL --output /tmp/pie.phar https://github.com/php/pie/releases/download/1.6.4/pie.phar
+          echo "16e87b4e3870dc3045690afaf0b6833dab4af23b418cebd121aedb96ffe1946d  /tmp/pie.phar" | sha256sum --strict --check -
           gh attestation verify --owner php /tmp/pie.phar
           sudo mv /tmp/pie.phar /usr/local/bin/pie
           sudo chmod +x /usr/local/bin/pie
@@ -792,7 +810,7 @@ jobs:
           export GIT_ASKPASS="${askpass}"
           export GIT_TERMINAL_PROMPT=0
 
-          git remote add origin "https://x-access-token@github.com/Goopil/rabbit-rs-laravel.git"
+          git remote add origin "https://x-access-token@github.com/Goopil/php-rabbit-rs-laravel.git"
 
           # Never force-push the mirror: stack the split content on top of the
           # mirror's current main so the push is a fast-forward, then push
@@ -811,7 +829,7 @@ jobs:
         if: steps.check.outputs.skip == 'false' && steps.check.outputs.has_packagist == 'true'
         env:
           PACKAGIST_TOKEN: ${{ secrets.PACKAGIST_TOKEN }}
-        run: ./scripts/trigger-packagist-update.sh --repository https://github.com/Goopil/rabbit-rs-laravel
+        run: ./scripts/trigger-packagist-update.sh --repository https://github.com/Goopil/php-rabbit-rs-laravel
 
       - name: Summary
         if: steps.check.outputs.skip == 'true'
