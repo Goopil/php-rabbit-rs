@@ -154,11 +154,19 @@ mod helper {
         delay: DelayConfig,
         routes: BTreeMap<String, RouteConfig>,
     ) -> Arc<rabbit_rs_core::config::ValidatedConfig> {
+        config_with_delay_mode(delay, routes, TopologyMode::Declare)
+    }
+
+    pub fn config_with_delay_mode(
+        delay: DelayConfig,
+        routes: BTreeMap<String, RouteConfig>,
+        topology_mode: TopologyMode,
+    ) -> Arc<rabbit_rs_core::config::ValidatedConfig> {
         Arc::new(
             Config {
                 brokers: vec![broker("primary", "/", "guest")],
                 workers: vec![worker_profile("main", "primary", "jobs", 4)],
-                topology_mode: TopologyMode::Declare,
+                topology_mode,
                 routes,
                 delay,
                 dead_letter: None,
@@ -2059,6 +2067,140 @@ async fn admin_operation_timeout_reports_the_typed_coordinator_error() {
 // their own `x-expires`.
 // ---------------------------------------------------------------------------
 
+fn retry_destination_config() -> Arc<rabbit_rs_core::config::ValidatedConfig> {
+    Arc::new(
+        Config {
+            brokers: vec![
+                broker("primary", "/", "guest"),
+                broker("secondary", "/", "guest"),
+            ],
+            workers: vec![
+                worker_profile("main", "primary", "orders", 4),
+                worker_profile("billing", "primary", "billing", 4),
+            ],
+            topology_mode: TopologyMode::Declare,
+            routes: BTreeMap::from([
+                (
+                    "orders".to_owned(),
+                    RouteConfig {
+                        broker: "secondary".to_owned(),
+                        exchange: "foreign.events".to_owned(),
+                        routing_key: "shared".to_owned(),
+                    },
+                ),
+                (
+                    "shared".to_owned(),
+                    RouteConfig {
+                        broker: "primary".to_owned(),
+                        exchange: "events".to_owned(),
+                        routing_key: "shared".to_owned(),
+                    },
+                ),
+            ]),
+            delay: ttl_delay(Duration::from_secs(2)),
+            dead_letter: None,
+            delivery_limit: None,
+            publisher: PublisherConfigSection::default(),
+            consumer: ConsumerConfigSection::default(),
+            queue_type: QueueKind::Quorum,
+            queue_durable: true,
+        }
+        .validate()
+        .expect("valid retry destination config"),
+    )
+}
+
+#[tokio::test(start_paused = true)]
+async fn retry_uses_source_queue_despite_homonymous_and_shared_routes() {
+    let config = retry_destination_config();
+    let transport = Arc::new(MockTransport::default());
+    transport.keep_delivery_stream_open();
+    let pool = ClientPool::new(config.clone(), transport.clone() as Arc<dyn Transport>);
+    let consumer = pool.consumer("main").await.expect("consumer");
+    transport.push_delivery(Ok(helper::delivery(1, b"order")));
+    let delivery = consumer.next().await.expect("source delivery");
+    assert_eq!(delivery.subscription, SubscriptionId::new("orders"));
+    transport.push_confirmation(Ok(PublishConfirmation::Ack(None)));
+
+    delivery
+        .release_and_wait(Duration::from_secs(1))
+        .await
+        .expect("retry is confirmed");
+
+    let plan = TtlBucketPlan::compile(config.delay()).expect("TTL plan");
+    let retry_bucket = plan
+        .queue_for(&Destination::new("", "orders"), Duration::from_secs(1))
+        .expect("exclusive retry bucket")
+        .name;
+    let foreign_bucket = plan
+        .queue_for(
+            &Destination::new("foreign.events", "shared"),
+            Duration::from_secs(1),
+        )
+        .expect("homonymous route bucket")
+        .name;
+    let shared_bucket = plan
+        .queue_for(
+            &Destination::new("events", "shared"),
+            Duration::from_secs(1),
+        )
+        .expect("shared route bucket")
+        .name;
+    let published_buckets: Vec<String> = transport
+        .operations()
+        .into_iter()
+        .filter_map(|operation| match operation {
+            TransportOperation::Publish(request) => Some(request.routing_key.to_string()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(published_buckets, [retry_bucket]);
+    assert!(!published_buckets.contains(&foreign_bucket));
+    assert!(!published_buckets.contains(&shared_bucket));
+
+    pool.close().await.expect("close pool");
+}
+
+#[tokio::test(start_paused = true)]
+async fn external_topology_rejects_delays_without_declaring_buckets() {
+    let transport = Arc::new(MockTransport::default());
+    transport.push_confirmation(Ok(PublishConfirmation::Ack(None)));
+    let config = helper::config_with_delay_mode(
+        helper::ttl_delay(Duration::from_secs(2)),
+        BTreeMap::new(),
+        TopologyMode::External,
+    );
+    let pool = ClientPool::new(config, transport.clone() as Arc<dyn Transport>);
+    let mut properties = MessageProperties::new("external-delay");
+    properties.delay_ms = Some(1);
+    let request = PublishRequest::new(
+        Destination::new("", "jobs"),
+        Bytes::from_static(b"job"),
+        properties,
+        Instant::now() + Duration::from_secs(30),
+    );
+
+    let result = pool
+        .publish_batch(vec![(Arc::from("primary"), request)])
+        .await;
+
+    assert!(
+        result.is_err(),
+        "external delayed publication must fail explicitly"
+    );
+    assert!(!transport.operations().iter().any(|operation| matches!(
+        operation,
+        TransportOperation::DeclareQueue(_) | TransportOperation::DeclareExchange(_)
+    )));
+    assert!(
+        !transport
+            .operations()
+            .iter()
+            .any(|operation| matches!(operation, TransportOperation::Publish(_)))
+    );
+    pool.close().await.expect("close pool");
+}
+
 /// The keep-alive redeclares the live bucket queue of every known
 /// destination on a `margin / 2` schedule, with the declaring arguments of
 /// the current plan.
@@ -2077,11 +2219,10 @@ async fn keep_alive_passively_redeclares_live_bucket_queues_on_schedule() {
     .await;
 
     let plan = TtlBucketPlan::compile(&delay).expect("bucket plan");
-    // The retry destination of the "jobs" subscription is (jobs, jobs): the
-    // same destination the coordinator hands to the subscription's delayed
-    // publisher.
+    // Retry buckets always dead-letter through the source queue's default
+    // exchange binding, independent of configured publish routes.
     let live_spec = plan
-        .queue_for(&Destination::new("jobs", "jobs"), Duration::from_secs(1))
+        .queue_for(&Destination::new("", "jobs"), Duration::from_secs(1))
         .expect("live bucket queue spec");
 
     wait_for_keep_alive_redeclares(&transport, &live_spec.name, 1).await;
@@ -2176,10 +2317,9 @@ async fn keep_alive_stays_idle_without_the_ttl_bucket_strategy() {
     }
 }
 
-/// An orphaned bucket queue — produced by an older fingerprint (a margin or
-/// bucket list since rotated away) — is not part of the current plan: the
-/// keep-alive must never redeclare it, so its own `x-expires` keeps cleaning
-/// it up.
+/// A bucket removed from the configured TTL set is not part of the current
+/// plan and must not be included in the keep-alive schedule. It requires
+/// explicit operator cleanup because occupied delay queues do not expire.
 #[tokio::test(start_paused = true)]
 async fn keep_alive_never_redeclares_orphaned_bucket_queues() {
     let transport = Arc::new(MockTransport::default());
@@ -2193,24 +2333,27 @@ async fn keep_alive_never_redeclares_orphaned_bucket_queues() {
     })
     .await;
 
-    let destination = Destination::new("jobs", "jobs");
+    let destination = Destination::new("", "jobs");
     let orphan_queue = TtlBucketPlan::compile(&DelayConfig {
-        queue_expiry_margin: Duration::from_secs(30),
+        buckets: vec![Duration::from_secs(2)],
         ..delay.clone()
     })
     .expect("orphan plan")
-    .expected_queue_names(&destination)
-    .pop()
+    .queue_for(&destination, Duration::from_secs(2))
     .expect("orphan bucket queue name");
+    let orphan_queue = orphan_queue.name;
     let live_queue = TtlBucketPlan::compile(&delay)
         .expect("current plan")
         .expected_queue_names(&destination)
         .pop()
         .expect("live bucket queue name");
-    assert_ne!(orphan_queue, live_queue, "the fingerprint must differ");
+    assert_ne!(
+        orphan_queue, live_queue,
+        "the retired TTL bucket must differ"
+    );
 
     wait_for_keep_alive_redeclares(&transport, &live_queue, 1).await;
-    // More keep-alive periods: the orphan must stay untouched throughout.
+    // More keep-alive periods: the retired bucket stays outside the current plan.
     tokio::time::advance(Duration::from_secs(3)).await;
     for _ in 0..100 {
         tokio::task::yield_now().await;
@@ -2246,7 +2389,7 @@ async fn keep_alive_resumes_on_the_recovered_connection() {
 
     let live_queue = TtlBucketPlan::compile(&delay)
         .expect("current plan")
-        .expected_queue_names(&Destination::new("jobs", "jobs"))
+        .expected_queue_names(&Destination::new("", "jobs"))
         .pop()
         .expect("live bucket queue name");
 

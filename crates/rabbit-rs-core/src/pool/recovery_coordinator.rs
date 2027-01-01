@@ -681,10 +681,9 @@ async fn keep_alive_due(timer: &mut Option<Interval>) {
     }
 }
 
-/// Destinations whose bucket queues can be live on this broker: the retry
-/// destinations of the requested worker subscriptions (the same
-/// `(queue, queue)` destination the coordinator hands to each subscription's
-/// delayed publisher) plus every configured publish route (issue #205).
+/// Destinations whose bucket queues can be live on this broker: the exclusive
+/// default-exchange retry destinations of requested worker subscriptions,
+/// plus every configured publish route (issue #205).
 /// Requested profiles are re-read per tick so a consumer acquired after the
 /// last recovery generation joins the schedule on the next tick.
 fn keep_alive_destinations(context: &CoordinatorContext) -> Vec<Destination> {
@@ -699,10 +698,10 @@ fn keep_alive_destinations(context: &CoordinatorContext) -> Vec<Destination> {
         };
         for subscription in &worker.subscriptions {
             if subscription.broker == context.broker.name {
-                destinations.push(Destination::new(
-                    subscription.queue.clone(),
-                    subscription.queue.clone(),
-                ));
+                let retry = crate::topology::delay::retry_destination(&subscription.queue);
+                if !destinations.contains(&retry) {
+                    destinations.push(retry);
+                }
             }
         }
     }
@@ -721,9 +720,10 @@ fn keep_alive_destinations(context: &CoordinatorContext) -> Vec<Destination> {
                 if subscription.broker != context.broker.name {
                     continue;
                 }
-                let destination = Destination::new(
-                    route.exchange.clone(),
-                    route.routing_key.replace("{queue}", &subscription.queue),
+                let destination = crate::topology::delay::route_destination(
+                    &route.exchange,
+                    &route.routing_key,
+                    &subscription.queue,
                 );
                 if !destinations.contains(&destination) {
                     destinations.push(destination);
@@ -783,12 +783,13 @@ async fn recover_generation(
             .await
             .map_err(CoordinatorError::Publisher)?;
     } else {
-        let delay_strategy = crate::topology::delay::DelayStrategy::compile(&context.config);
+        let delay_strategy = (context.config.topology_mode() == TopologyMode::Declare)
+            .then(|| crate::topology::delay::DelayStrategy::compile(&context.config));
         let handle = PublisherActor::spawn_with_delay_strategy_and_metrics(
             publisher_channel.clone(),
             context.publisher_config,
             context.metrics.clone(),
-            Some(delay_strategy),
+            delay_strategy,
         );
         *publisher.lock().await = Some(handle);
         // Wake publisher-acquisition waiters: the slot transition is invisible
@@ -879,7 +880,8 @@ async fn establish_requested_profile(
         },
     };
     let connection_key = crate::pool::ConnectionKey::from_config(&context.config);
-    let delay_strategy = crate::topology::delay::DelayStrategy::compile(&context.config);
+    let delay_strategy = (context.config.topology_mode() == TopologyMode::Declare)
+        .then(|| crate::topology::delay::DelayStrategy::compile(&context.config));
     let pub_handle = publisher.lock().await.clone();
 
     let mut subscriptions = Vec::with_capacity(worker.subscriptions.len());
@@ -914,17 +916,16 @@ async fn establish_requested_profile(
                 .max_attempts
                 .and_then(std::num::NonZeroU32::new),
         )
-        .dead_letter(context.config.dead_letter().is_some())
-        .delay_strategy(delay_strategy.clone());
+        .dead_letter(context.config.dead_letter().is_some());
+        if let Some(strategy) = delay_strategy.clone() {
+            sub = sub.delay_strategy(strategy);
+        }
 
         if let Some(publisher) = &pub_handle {
-            sub = sub.delayed_publisher(
-                publisher.clone(),
-                crate::publisher::Destination::new(
-                    sub_config.queue.clone(),
-                    sub_config.queue.clone(),
-                ),
-            );
+            // Retry is always routed through the source queue's default
+            // exchange binding, never through an ambiguous configured route.
+            let destination = crate::topology::delay::retry_destination(&sub_config.queue);
+            sub = sub.delayed_publisher(publisher.clone(), destination);
         }
 
         subscriptions.push(sub);

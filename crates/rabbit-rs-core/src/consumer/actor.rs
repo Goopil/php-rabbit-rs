@@ -16,7 +16,10 @@ use tokio::{
 use super::{
     AttemptsResolver, ConsumerError, ConsumerErrorKind, Delivery, DeliveryState, MessageId,
     SubscriptionId, WeightedFairScheduler,
-    delivery::{DeliveryIdentity, DeliveryToken, DeliveryTokenInner, Settlement, SettlementError},
+    delivery::{
+        DeliveryIdentity, DeliveryToken, DeliveryTokenInner, Settlement, SettlementCompletion,
+        SettlementError,
+    },
     prefetch::{AdaptivePrefetch, PREFETCH_TICK, PrefetchStat},
     set::Subscription,
 };
@@ -48,12 +51,15 @@ struct ChannelLedger {
 struct SettleParams {
     token: Arc<DeliveryTokenInner>,
     settlement: Settlement,
+    confirmed_release: bool,
+    completed: Option<SettlementCompletion>,
 }
 
 struct SettlementResult {
     channel_key: ChannelKey,
     token: Arc<DeliveryTokenInner>,
     result: Result<DeliveryState, ConsumerError>,
+    completed: Option<SettlementCompletion>,
 }
 
 type SettlementFuture = Pin<Box<dyn Future<Output = SettlementResult> + Send>>;
@@ -91,11 +97,13 @@ pub(crate) enum ControlCommand {
     Settle {
         token: Arc<DeliveryTokenInner>,
         settlement: Settlement,
+        confirmed_release: bool,
         /// Job latency measured embedder-side (pop stamp -> ack send): the
         /// adaptive controller's sample. Measured at send time because the
         /// actor-side record time is delayed by command queueing behind
         /// incoming floods, which grows with the prefetch window.
         job_latency: Duration,
+        completed: Option<SettlementCompletion>,
     },
     SettleThrough {
         token: Arc<DeliveryTokenInner>,
@@ -808,9 +816,18 @@ pub(crate) async fn run_actor(
                 Ok(ControlCommand::Settle {
                     token,
                     settlement,
+                    confirmed_release,
                     job_latency,
+                    completed,
                 }) => {
-                    handle_settle(&mut state, token, settlement, job_latency);
+                    handle_settle(
+                        &mut state,
+                        token,
+                        settlement,
+                        confirmed_release,
+                        job_latency,
+                        completed,
+                    );
                 }
                 Ok(ControlCommand::SettleThrough { token, job_latency }) => {
                     handle_settle_through(&mut state, token, job_latency);
@@ -845,8 +862,17 @@ pub(crate) async fn run_actor(
                 Some(ControlCommand::Settle {
                     token,
                     settlement,
+                    confirmed_release,
                     job_latency,
-                }) => handle_settle(&mut state, token, settlement, job_latency),
+                    completed,
+                }) => handle_settle(
+                    &mut state,
+                    token,
+                    settlement,
+                    confirmed_release,
+                    job_latency,
+                    completed,
+                ),
                 Some(ControlCommand::SettleThrough { token, job_latency }) => {
                     handle_settle_through(&mut state, token, job_latency);
                 }
@@ -895,15 +921,19 @@ pub(crate) async fn run_actor(
                 state.settlement_in_flight.remove(&channel_key);
 
                 let delivery_bytes = u64::try_from(settlement_result.token.payload.len()).unwrap_or(u64::MAX);
+                let waits_for_result = settlement_result.completed.is_some();
                 let is_terminal = match &settlement_result.result {
                     Ok(_) => true,
-                    Err(error) => matches!(
-                        error.kind(),
-                        ConsumerErrorKind::StaleGeneration
-                            | ConsumerErrorKind::Transport
-                            | ConsumerErrorKind::MaxAttempts
-                            | ConsumerErrorKind::InvalidDelay
-                    ),
+                    Err(error) => {
+                        waits_for_result
+                            || matches!(
+                                error.kind(),
+                                ConsumerErrorKind::StaleGeneration
+                                    | ConsumerErrorKind::Transport
+                                    | ConsumerErrorKind::MaxAttempts
+                                    | ConsumerErrorKind::InvalidDelay
+                            )
+                    }
                 };
 
                 if is_terminal {
@@ -1035,7 +1065,14 @@ pub(crate) async fn run_actor(
                         settlement_result
                             .token
                             .state
-                            .store(DeliveryState::Pending as u8, std::sync::atomic::Ordering::Release);
+                            .store(
+                                if waits_for_result {
+                                    DeliveryState::Lost as u8
+                                } else {
+                                    DeliveryState::Pending as u8
+                                },
+                                std::sync::atomic::Ordering::Release,
+                            );
                         state
                             .record_settlement_error(settlement_error(
                                 &settlement_result.token,
@@ -1046,6 +1083,7 @@ pub(crate) async fn run_actor(
                 }
 
                 drain_settlement_queue(&mut state, channel_key);
+                complete_settlement(settlement_result.completed, settlement_result.result);
             }
             Some(settle_through_result) = state.pending_settle_throughs.next(),
                 if !state.pending_settle_throughs.is_empty() => {
@@ -1137,12 +1175,17 @@ fn handle_settle(
     state: &mut ActorState,
     token: Arc<DeliveryTokenInner>,
     settlement: Settlement,
+    confirmed_release: bool,
     job_latency: Duration,
+    completed: Option<SettlementCompletion>,
 ) {
     let Some(channel_key) = claim_settlement(state, &token) else {
+        if let Some(completed) = completed {
+            let _ = completed.send(Err(ConsumerError::closed()));
+        }
         return;
     };
-    if matches!(settlement, Settlement::Ack) {
+    if matches!(settlement, Settlement::Ack) && completed.is_none() {
         // Plain acks coalesce: record only — `flush_acked` bursts the
         // contiguous prefix into one cumulative wire ack.
         //
@@ -1162,7 +1205,12 @@ fn handle_settle(
             .insert(token.delivery_tag, token);
         return;
     }
-    let params = SettleParams { token, settlement };
+    let params = SettleParams {
+        token,
+        settlement,
+        confirmed_release,
+        completed,
+    };
     if state.settlement_in_flight.contains(&channel_key) {
         state
             .settlement_queues
@@ -1451,6 +1499,15 @@ fn settlement_error(
     }
 }
 
+fn complete_settlement(
+    completed: Option<SettlementCompletion>,
+    result: Result<DeliveryState, ConsumerError>,
+) {
+    if let Some(completed) = completed {
+        let _ = completed.send(result);
+    }
+}
+
 /// Flushes recorded plain acks to the wire, called at the top of every actor
 /// pass after the command drain. The contiguous run of acked delivery tags
 /// above the settled watermark lands as one cumulative
@@ -1504,6 +1561,8 @@ fn flush_acked(state: &mut ActorState) {
                 stragglers.push(SettleParams {
                     token: token.clone(),
                     settlement: Settlement::Ack,
+                    confirmed_release: false,
+                    completed: None,
                 });
             }
         }
@@ -1550,6 +1609,10 @@ fn flush_acked(state: &mut ActorState) {
 /// delivery contract stays at-least-once.
 const CLOSE_SETTLEMENT_DRAIN_BUDGET: std::time::Duration = std::time::Duration::from_millis(500);
 
+const SETTLEMENT_OPERATION_BUDGET: Duration = Duration::from_secs(30);
+
+const SETTLEMENT_FAILURE_CLOSE_BUDGET: Duration = Duration::from_millis(500);
+
 /// Total budget for the close fan-out across every subscription channel:
 /// the closes run concurrently and the whole fan-out is bounded once, so N
 /// stalled channels cost ~2 s in total instead of the per-channel deadline
@@ -1566,21 +1629,7 @@ async fn close_set(state: &mut ActorState, control_rx: &mut mpsc::Receiver<Contr
     // close raced the actor's command loop and must not die with it.
     // Incoming deliveries are left for the broker to redeliver
     // (at-least-once); stats callers observe a closed error.
-    while let Ok(command) = control_rx.try_recv() {
-        match command {
-            ControlCommand::Settle {
-                token,
-                settlement,
-                job_latency,
-            } => {
-                handle_settle(state, token, settlement, job_latency);
-            }
-            ControlCommand::SettleThrough { token, job_latency } => {
-                handle_settle_through(state, token, job_latency);
-            }
-            ControlCommand::GetPrefetchStats { .. } => {}
-        }
-    }
+    drain_close_commands(state, control_rx);
     // Recorded acks join the bounded drain like any queued settlement.
     flush_acked(state);
 
@@ -1617,6 +1666,7 @@ async fn close_set(state: &mut ActorState, control_rx: &mut mpsc::Receiver<Contr
                             error.to_string(),
                         ));
                     }
+                    complete_settlement(result.completed, result.result);
                     drain_settlement_queue(state, result.channel_key);
                 }
             }
@@ -1652,19 +1702,12 @@ async fn close_set(state: &mut ActorState, control_rx: &mut mpsc::Receiver<Contr
         }
     }
 
-    // Close every subscription channel concurrently under one total bound:
-    // each close gets at most the fan-out budget, and N stalled channels
-    // cost that budget once instead of once per subscription.
-    let channels: Vec<_> = state
+    let channels = state
         .subscriptions
         .values()
         .map(|runtime| Arc::clone(&runtime.channel))
         .collect();
-    let _ = tokio::time::timeout(
-        CLOSE_CHANNEL_FANOUT_BUDGET,
-        futures_util::future::join_all(channels.iter().map(|channel| channel.close())),
-    )
-    .await;
+    close_subscription_channels(channels).await;
     if let Some(completed) = state
         .close_completion
         .lock()
@@ -1673,6 +1716,39 @@ async fn close_set(state: &mut ActorState, control_rx: &mut mpsc::Receiver<Contr
     {
         let _ = completed.send(());
     }
+}
+
+fn drain_close_commands(state: &mut ActorState, control_rx: &mut mpsc::Receiver<ControlCommand>) {
+    while let Ok(command) = control_rx.try_recv() {
+        match command {
+            ControlCommand::Settle {
+                token,
+                settlement,
+                confirmed_release,
+                job_latency,
+                completed,
+            } => handle_settle(
+                state,
+                token,
+                settlement,
+                confirmed_release,
+                job_latency,
+                completed,
+            ),
+            ControlCommand::SettleThrough { token, job_latency } => {
+                handle_settle_through(state, token, job_latency);
+            }
+            ControlCommand::GetPrefetchStats { .. } => {}
+        }
+    }
+}
+
+async fn close_subscription_channels(channels: Vec<Arc<dyn crate::transport::ConsumerChannel>>) {
+    let _ = tokio::time::timeout(
+        CLOSE_CHANNEL_FANOUT_BUDGET,
+        futures_util::future::join_all(channels.iter().map(|channel| channel.close())),
+    )
+    .await;
 }
 
 #[allow(clippy::needless_pass_by_value)]
@@ -1783,32 +1859,63 @@ fn ensure_live_generation(
 
 fn launch_settlement(state: &mut ActorState, channel_key: ChannelKey, params: SettleParams) {
     let Some(launch) = stage_settlement_launch(state, &channel_key, &params.token) else {
+        if let Some(completed) = params.completed {
+            let _ = completed.send(Err(ConsumerError::new(
+                ConsumerErrorKind::InvalidSubscription,
+                "delivery references an unknown subscription",
+            )));
+        }
         return;
     };
     let delivery_tag = params.token.delivery_tag;
     let settlement = params.settlement;
+    let confirmed_release = params.confirmed_release;
     let token = params.token.clone();
-    drop(params);
+    let completed = params.completed;
 
     state.pending_settlements.push(Box::pin(async move {
-        let result = execute_settlement(
-            &launch.channel,
-            launch.connection_key,
-            launch.generation,
-            launch.channel_id,
-            delivery_tag,
-            settlement,
-            &token,
-            launch.publisher.as_ref(),
-            launch.destination.as_ref(),
-            launch.delay_strategy.as_ref(),
-            launch.max_attempts,
+        let result = match tokio::time::timeout(
+            SETTLEMENT_OPERATION_BUDGET,
+            execute_settlement(
+                &launch.channel,
+                launch.connection_key,
+                launch.generation,
+                launch.channel_id,
+                delivery_tag,
+                settlement,
+                confirmed_release,
+                &token,
+                launch.publisher.as_ref(),
+                launch.destination.as_ref(),
+                launch.delay_strategy.as_ref(),
+                launch.max_attempts,
+            ),
         )
-        .await;
+        .await
+        {
+            Ok(result) => result,
+            Err(_) => Err(ConsumerError::new(
+                ConsumerErrorKind::Transport,
+                "settlement operation timed out",
+            )),
+        };
+        if completed.is_some()
+            && let Err(error) = &result
+            && !matches!(
+                error.kind(),
+                ConsumerErrorKind::StaleGeneration
+                    | ConsumerErrorKind::MaxAttempts
+                    | ConsumerErrorKind::InvalidDelay
+            )
+        {
+            let _ =
+                tokio::time::timeout(SETTLEMENT_FAILURE_CLOSE_BUDGET, launch.channel.close()).await;
+        }
         SettlementResult {
             channel_key,
             token,
             result,
+            completed,
         }
     }));
 }
@@ -1821,6 +1928,7 @@ async fn execute_settlement(
     channel_id: u16,
     delivery_tag: u64,
     settlement: Settlement,
+    confirmed_release: bool,
     token: &DeliveryTokenInner,
     publisher: Option<&crate::publisher::PublisherHandle>,
     destination: Option<&crate::publisher::Destination>,
@@ -1837,7 +1945,7 @@ async fn execute_settlement(
                 .map_err(|e| transport_error(&e))?;
             Ok(DeliveryState::Acked)
         }
-        Settlement::Release(delay) if delay.is_zero() => {
+        Settlement::Release(delay) if delay.is_zero() && !confirmed_release => {
             channel
                 .reject(delivery_tag, true)
                 .await
@@ -1845,17 +1953,29 @@ async fn execute_settlement(
             Ok(DeliveryState::Rejected)
         }
         Settlement::Release(delay) => {
-            delayed_release(
-                channel,
-                delivery_tag,
-                token,
-                delay,
-                publisher,
-                destination,
-                delay_strategy,
-                max_attempts,
-            )
-            .await?;
+            if confirmed_release && delay.is_zero() {
+                immediate_release(
+                    channel,
+                    delivery_tag,
+                    token,
+                    publisher,
+                    destination,
+                    max_attempts,
+                )
+                .await?;
+            } else {
+                delayed_release(
+                    channel,
+                    delivery_tag,
+                    token,
+                    delay,
+                    publisher,
+                    destination,
+                    delay_strategy,
+                    max_attempts,
+                )
+                .await?;
+            }
             Ok(DeliveryState::Acked)
         }
         Settlement::Reject(requeue) => {
@@ -1897,7 +2017,7 @@ async fn delayed_release(
             "delayed release requires a resolved delay strategy",
         )
     })?;
-    let delay_ms = i64::try_from(delay.as_millis()).map_err(|_| {
+    let delay_ms = i64::try_from(delay.as_nanos().div_ceil(1_000_000)).map_err(|_| {
         ConsumerError::new(ConsumerErrorKind::Publish, "delay exceeds supported range")
     })?;
     // Validation only: the publication carries the ORIGINAL destination and
@@ -1913,12 +2033,7 @@ async fn delayed_release(
         // loop.
         ConsumerError::new(ConsumerErrorKind::InvalidDelay, error.to_string())
     })?;
-    let mut properties = MessageProperties::new(token.message_id.as_str());
-    properties.correlation_id = token.correlation_id.as_ref().map(|s| Arc::from(s.as_str()));
-    properties.headers = AttemptsResolver::default()
-        .with_max_attempts(max_attempts)
-        .delayed_headers(&token.headers, token.attempts)
-        .map_err(|error| ConsumerError::new(ConsumerErrorKind::MaxAttempts, error.to_string()))?;
+    let mut properties = retry_properties(token, max_attempts)?;
     properties.delay_ms = Some(u64::try_from(delay_ms).unwrap_or(u64::MAX));
     let request = PublishRequest::new(
         destination.clone(),
@@ -1942,6 +2057,67 @@ async fn delayed_release(
         .ack(delivery_tag, false)
         .await
         .map_err(|e| transport_error(&e))
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn immediate_release(
+    channel: &Arc<dyn crate::transport::ConsumerChannel>,
+    delivery_tag: u64,
+    token: &DeliveryTokenInner,
+    publisher: Option<&crate::publisher::PublisherHandle>,
+    destination: Option<&crate::publisher::Destination>,
+    max_attempts: Option<NonZeroU32>,
+) -> Result<(), ConsumerError> {
+    let publisher = publisher.ok_or_else(|| {
+        ConsumerError::new(
+            ConsumerErrorKind::MissingPublisher,
+            "immediate release requires a publisher",
+        )
+    })?;
+    let destination = destination.ok_or_else(|| {
+        ConsumerError::new(
+            ConsumerErrorKind::MissingPublisher,
+            "immediate release requires a destination",
+        )
+    })?;
+    let request = PublishRequest::new(
+        destination.clone(),
+        token.payload.clone(),
+        retry_properties(token, max_attempts)?,
+        tokio::time::Instant::now() + publisher.confirm_timeout(),
+    );
+    let outcome = publisher
+        .try_publish(request)
+        .map_err(|error| publish_error(&error))?
+        .wait()
+        .await
+        .map_err(|error| publish_error(&error))?;
+    if !matches!(outcome, PublishOutcome::Confirmed { .. }) {
+        return Err(ConsumerError::new(
+            ConsumerErrorKind::Publish,
+            "immediate release was not confirmed",
+        ));
+    }
+    channel
+        .ack(delivery_tag, false)
+        .await
+        .map_err(|error| transport_error(&error))
+}
+
+fn retry_properties(
+    token: &DeliveryTokenInner,
+    max_attempts: Option<NonZeroU32>,
+) -> Result<MessageProperties, ConsumerError> {
+    let mut properties = MessageProperties::new(token.message_id.as_str());
+    properties.correlation_id = token
+        .correlation_id
+        .as_ref()
+        .map(|value| Arc::from(value.as_str()));
+    properties.headers = AttemptsResolver::default()
+        .with_max_attempts(max_attempts)
+        .delayed_headers(&token.headers, token.attempts)
+        .map_err(|error| ConsumerError::new(ConsumerErrorKind::MaxAttempts, error.to_string()))?;
+    Ok(properties)
 }
 
 fn transport_error(error: &crate::transport::TransportError) -> ConsumerError {

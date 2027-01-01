@@ -351,6 +351,12 @@ async fn deliveries_after_a_purge_carry_the_pre_existing_generation() {
 /// `default` publishes `jobs` through the `jobs` exchange, and delayed
 /// dispatches land in the destination's synthesized bucket queues.
 fn ttl_delay_config() -> rabbit_rs_core::config::ValidatedConfig {
+    ttl_delay_config_with_topology(TopologyMode::Declare)
+}
+
+fn ttl_delay_config_with_topology(
+    topology_mode: TopologyMode,
+) -> rabbit_rs_core::config::ValidatedConfig {
     Config {
         brokers: vec![BrokerConfig {
             name: "default".to_owned(),
@@ -374,7 +380,7 @@ fn ttl_delay_config() -> rabbit_rs_core::config::ValidatedConfig {
             }],
             scheduler: SchedulerConfig::weighted_fair(),
         }],
-        topology_mode: TopologyMode::Declare,
+        topology_mode,
         routes: BTreeMap::from([(
             "default".to_owned(),
             RouteConfig {
@@ -398,6 +404,57 @@ fn ttl_delay_config() -> rabbit_rs_core::config::ValidatedConfig {
     .expect("valid ttl delay config")
 }
 
+fn shared_ttl_delay_config() -> rabbit_rs_core::config::ValidatedConfig {
+    Config {
+        brokers: vec![BrokerConfig {
+            name: "default".to_owned(),
+            hosts: vec![Endpoint::new("rabbit.local", 5672)],
+            vhost: "/".to_owned(),
+            credentials: Credentials::new("guest", "secret"),
+            tls: TlsConfig::disabled(),
+            heartbeat: Duration::from_secs(30),
+        }],
+        workers: vec![WorkerProfile {
+            name: "main".to_owned(),
+            subscriptions: ["jobs", "billing"]
+                .into_iter()
+                .map(|queue| SubscriptionConfig {
+                    name: queue.to_owned(),
+                    broker: "default".to_owned(),
+                    queue: queue.to_owned(),
+                    weight: 1,
+                    prefetch: PrefetchConfig::Fixed(8),
+                    max_buffered_bytes: 64 * 1024 * 1024,
+                    early_ack: false,
+                    no_ack: false,
+                })
+                .collect(),
+            scheduler: SchedulerConfig::weighted_fair(),
+        }],
+        topology_mode: TopologyMode::Declare,
+        routes: BTreeMap::from([(
+            "default".to_owned(),
+            RouteConfig {
+                broker: "default".to_owned(),
+                exchange: "jobs".to_owned(),
+                routing_key: "shared".to_owned(),
+            },
+        )]),
+        delay: DelayConfig {
+            mode: DelayMode::Ttl,
+            ..DelayConfig::default()
+        },
+        dead_letter: None,
+        delivery_limit: None,
+        publisher: PublisherConfigSection::default(),
+        consumer: ConsumerConfigSection::default(),
+        queue_type: QueueKind::Classic,
+        queue_durable: true,
+    }
+    .validate()
+    .expect("valid shared ttl delay config")
+}
+
 /// The bucket queue names the compiled plan produces for the route
 /// destination the delayed publish used (`(jobs, jobs)` — the route exchange
 /// with the `{queue}` template resolved).
@@ -407,6 +464,14 @@ fn planned_bucket_names(config: &rabbit_rs_core::config::ValidatedConfig) -> Vec
     };
 
     plan.expected_queue_names(&Destination::new("jobs", "jobs"))
+}
+
+fn planned_retry_bucket_names(config: &rabbit_rs_core::config::ValidatedConfig) -> Vec<String> {
+    let DelayStrategy::TtlBuckets(plan) = DelayStrategy::compile(config) else {
+        panic!("the ttl delay config must compile to the bucket strategy");
+    };
+
+    plan.expected_queue_names(&Destination::new("", "jobs"))
 }
 
 /// The queue names every recorded purge targeted, in wire order.
@@ -424,6 +489,7 @@ fn purged_queues(transport: &MockTransport) -> Vec<String> {
 #[tokio::test(start_paused = true)]
 async fn clear_route_purges_the_delay_bucket_holding_the_deferred_job() {
     let transport = Arc::new(MockTransport::default());
+    transport.keep_delivery_stream_open();
     let pool = ClientPool::new(Arc::new(ttl_delay_config()), transport.clone());
 
     // A delayed dispatch through the route destination: the delay router
@@ -449,12 +515,23 @@ async fn clear_route_purges_the_delay_bucket_holding_the_deferred_job() {
         "the deferred publication must be confirmed: {outcomes:?}"
     );
 
+    // A confirmed consumer retry uses the queue's exclusive default-exchange
+    // destination and therefore a separate TTL bucket from the named route.
+    fill(&transport, 1..2);
+    let consumer = pool.consumer("main").await.expect("consumer");
+    let delivery = consumer.next().await.expect("delivery");
+    transport.push_confirmation(Ok(PublishConfirmation::Ack(None)));
+    delivery
+        .release_and_wait(Duration::from_secs(1))
+        .await
+        .expect("confirmed retry release");
+
     // The bucket the deferred job actually landed in: the wire publish
     // carries the synthesized queue name as its routing key.
-    let bucket = transport
+    let buckets: Vec<String> = transport
         .operations()
         .iter()
-        .find_map(|operation| match operation {
+        .filter_map(|operation| match operation {
             TransportOperation::Publish(request)
                 if request.routing_key.starts_with("rabbit-rs.delay.") =>
             {
@@ -462,7 +539,10 @@ async fn clear_route_purges_the_delay_bucket_holding_the_deferred_job() {
             }
             _ => None,
         })
-        .expect("the delayed publish must have been routed into a bucket queue");
+        .collect();
+    assert_eq!(buckets.len(), 2, "publish and retry use separate buckets");
+    let route_bucket = buckets[0].clone();
+    let retry_bucket = buckets[1].clone();
 
     pool.clear_route("default", "jobs")
         .await
@@ -474,8 +554,12 @@ async fn clear_route_purges_the_delay_bucket_holding_the_deferred_job() {
         "the main queue must still be purged, got {purged:?}"
     );
     assert!(
-        purged.contains(&bucket),
-        "clear must purge the delay bucket '{bucket}' holding the deferred job, got {purged:?}"
+        purged.contains(&route_bucket),
+        "clear must purge the publish-route bucket '{route_bucket}', got {purged:?}"
+    );
+    assert!(
+        purged.contains(&retry_bucket),
+        "clear must purge the retry bucket '{retry_bucket}', got {purged:?}"
     );
 
     pool.close().await.expect("close pool");
@@ -505,17 +589,61 @@ async fn clear_route_tolerates_buckets_already_swept_by_the_gc() {
 
     // The sweep continued past the missing bucket: every planned bucket was
     // purged, in the plan's deterministic (ascending) bucket order.
-    let expected_buckets = planned_bucket_names(&ttl_delay_config());
-    let purged_buckets: Vec<String> = purged_queues(&transport)
+    let config = ttl_delay_config();
+    let mut expected_buckets = planned_retry_bucket_names(&config);
+    expected_buckets.extend(planned_bucket_names(&config));
+    expected_buckets.sort();
+    expected_buckets.dedup();
+    let mut purged_buckets: Vec<String> = purged_queues(&transport)
         .into_iter()
         .filter(|queue| queue.starts_with("rabbit-rs.delay."))
         .collect();
+    purged_buckets.sort();
     assert_eq!(
         purged_buckets, expected_buckets,
         "every planned bucket must be purged despite the missing first bucket"
     );
 
     pool.close().await.expect("close pool");
+}
+
+#[tokio::test(start_paused = true)]
+async fn clear_route_refuses_to_purge_a_shared_destination() {
+    let transport = Arc::new(MockTransport::default());
+    let pool = ClientPool::new(Arc::new(shared_ttl_delay_config()), transport.clone());
+
+    let error = pool
+        .clear_route("default", "jobs")
+        .await
+        .expect_err("shared route buckets cannot be purged safely");
+
+    assert_eq!(error.kind(), ClientErrorKind::Configuration);
+    assert!(error.to_string().contains("shared"));
+    assert!(
+        purged_queues(&transport).is_empty(),
+        "clear must refuse before purging the main queue or shared buckets"
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn clear_route_refuses_unverifiable_external_destinations_before_purge() {
+    let transport = Arc::new(MockTransport::default());
+    let pool = ClientPool::new(
+        Arc::new(ttl_delay_config_with_topology(TopologyMode::External)),
+        transport.clone(),
+    );
+
+    let error = pool
+        .clear_route("default", "jobs")
+        .await
+        .expect_err("external named-exchange ownership is not verifiable");
+
+    assert_eq!(error.kind(), ClientErrorKind::Configuration);
+    assert!(error.to_string().contains("cannot prove"));
+    assert!(
+        purged_queues(&transport).is_empty(),
+        "external topology must be rejected before purging the main queue"
+    );
 }
 
 #[tokio::test(start_paused = true)]

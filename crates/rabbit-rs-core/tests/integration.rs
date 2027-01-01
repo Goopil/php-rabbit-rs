@@ -1169,6 +1169,51 @@ mod integration {
         config_with_mode(queue, TopologyMode::External)
     }
 
+    /// Declare mode with an explicit TTL delay plan — the shape the queue
+    /// drivers compile their settings into.
+    fn config_declare_ttl(queue: &str) -> Arc<rabbit_rs_core::config::ValidatedConfig> {
+        let delay = rabbit_rs_core::config::DelayConfig {
+            mode: rabbit_rs_core::config::DelayMode::Ttl,
+            ..rabbit_rs_core::config::DelayConfig::default()
+        };
+        let config = Config {
+            brokers: vec![broker("primary", "/orders-eu")],
+            workers: vec![WorkerProfile {
+                name: "main".to_owned(),
+                subscriptions: vec![SubscriptionConfig {
+                    name: "jobs".to_owned(),
+                    broker: "primary".to_owned(),
+                    queue: queue.to_owned(),
+                    weight: 1,
+                    prefetch: PrefetchConfig::Fixed(8),
+                    max_buffered_bytes: 64 * 1024 * 1024,
+                    early_ack: false,
+                    no_ack: false,
+                }],
+                scheduler: SchedulerConfig::weighted_fair(),
+            }],
+            topology_mode: TopologyMode::Declare,
+            routes: BTreeMap::from([(
+                queue.to_owned(),
+                rabbit_rs_core::config::RouteConfig {
+                    broker: "primary".to_owned(),
+                    exchange: String::new(),
+                    routing_key: "{queue}".to_owned(),
+                },
+            )]),
+            delay,
+            dead_letter: None,
+            delivery_limit: None,
+            publisher: PublisherConfigSection::default(),
+            consumer: rabbit_rs_core::config::ConsumerConfigSection::default(),
+            queue_type: QueueKind::Quorum,
+            queue_durable: true,
+        }
+        .validate()
+        .expect("valid config");
+        Arc::new(config)
+    }
+
     fn config_with_mode(
         queue: &str,
         topology_mode: TopologyMode,
@@ -1598,21 +1643,33 @@ mod integration {
         pool.close().await.expect("close");
     }
 
-    /// Finds the lab container backing `localhost:5672` (the compose project
-    /// names it `rabbitrs-rabbitmq-1`, with profile-dependent suffixes).
+    /// Finds the lab container backing `localhost:5672`: the one container
+    /// that binds host port 5672, the broker the tests actually reach. Panics
+    /// unless the match is unique, so no other Compose project's broker can
+    /// silently receive the restart or permission commands.
     fn lab_rabbitmq_container() -> String {
         let output = std::process::Command::new("docker")
-            .args(["ps", "--format", "{{.Names}}"])
+            .args(["ps", "--format", "{{.Names}}\t{{.Ports}}"])
             .output()
             .expect("docker must be available for the lab integration tests");
-        String::from_utf8_lossy(&output.stdout)
+        let listing = String::from_utf8_lossy(&output.stdout);
+        let candidates: Vec<&str> = listing
             .lines()
-            .filter(|name| name.starts_with("rabbitrs-rabbitmq-1"))
-            .max_by_key(|name| name.len())
-            .expect(
-                "lab RabbitMQ node 1 must be running; start the lab with scripts/lab-up.sh with-plugin",
-            )
-            .to_owned()
+            // A `host:5672->` binding, not a foreign mapping like
+            // `32774->5672` or a management port such as `15672`.
+            .filter(|line| line.contains(":5672->"))
+            .filter_map(|line| line.split('\t').next())
+            .collect();
+        match candidates.as_slice() {
+            [name] => name.to_string(),
+            [] => panic!(
+                "no container binds host port 5672; start the lab with scripts/lab-up.sh with-plugin"
+            ),
+            candidates => panic!(
+                "several containers bind host port 5672: {candidates:?}; \
+                 stop the unrelated ones before running the lab tests"
+            ),
+        }
     }
 
     /// Restores the `rabbit_rs` configure permission after a node restart.
@@ -1682,6 +1739,49 @@ mod integration {
 
         let redelivered = consumer.next().await.expect("redelivered");
         assert_eq!(redelivered.payload, Bytes::from_static(b"hello-release"));
+        redelivered.ack().await.expect("ack");
+
+        pool.close().await.expect("close");
+    }
+
+    #[tokio::test]
+    async fn release_with_delay_redelivers_through_the_route() {
+        // Regression: the consumer subscription's delayed-release destination
+        // was hardcoded to an exchange named like the queue, so every
+        // positive-delay release was unroutable for default-exchange
+        // topologies (empty routes) and the failed settlement acked-and-
+        // dropped the job. The destination must be the route the publishes
+        // use — here the empty-routes fallback to the default exchange.
+        let queue = "rabbit-rs-it-release-delayed";
+        declare_queue("/orders-eu", queue).await;
+
+        let config = config_declare_ttl(queue);
+        let pool = ClientPool::production(config);
+        purge_or_ignore(&pool, "primary", queue).await;
+
+        pool.publish_batch(vec![(
+            "primary".into(),
+            publish_request("msg-release-delay", queue, b"hello-delayed-release"),
+        )])
+        .await
+        .expect("publish");
+
+        let consumer = pool.consumer("main").await.expect("consumer");
+        let delivery = consumer.next().await.expect("delivery");
+
+        delivery
+            .release(Duration::from_millis(500))
+            .await
+            .expect("delayed release");
+
+        let redelivered = tokio::time::timeout(Duration::from_secs(30), consumer.next())
+            .await
+            .expect("redelivery within timeout")
+            .expect("redelivered");
+        assert_eq!(
+            redelivered.payload,
+            Bytes::from_static(b"hello-delayed-release")
+        );
         redelivered.ack().await.expect("ack");
 
         pool.close().await.expect("close");

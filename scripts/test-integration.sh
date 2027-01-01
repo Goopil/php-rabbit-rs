@@ -62,6 +62,26 @@ if ! ./scripts/lab-ready.sh >/dev/null 2>&1; then
 fi
 echo "Lab is ready."
 
+PHP_BIN="${PHP_BIN:-php}"
+PHP_AVAILABLE=false
+if command -v "${PHP_BIN}" >/dev/null 2>&1; then
+    echo "=== Building ext-rabbit_rs ==="
+    ext_ensure_built
+    EXTENSION_SO="$(ext_artifact_path)"
+    ext_verify_loads
+
+    echo "=== Installing Laravel package dependencies ==="
+    cd "${PROJECT_ROOT}/packages/laravel-queue"
+    composer update --quiet --ignore-platform-reqs
+    cd "${PROJECT_ROOT}"
+
+    export RABBIT_RS_PHP_BIN="${PHP_BIN}"
+    export RABBIT_RS_PHP_EXTENSION="${EXTENSION_SO}"
+    PHP_AVAILABLE=true
+else
+    echo "SKIP: php not found; Rust interop will run without the PHP-driver leg"
+fi
+
 echo ""
 echo "=== Running Rust integration tests ==="
 cargo test -p rabbit-rs-core --features integration --test integration -- --test-threads=1
@@ -73,25 +93,17 @@ if [[ "${WITH_TLS}" == true ]]; then
 fi
 
 echo ""
-echo "=== Building ext-rabbit_rs ==="
-ext_ensure_built
-EXTENSION_SO="$(ext_artifact_path)"
+echo "=== Running laravel-queue-rabbit-rs integration tests ==="
+cargo test -p laravel-queue-rabbit-rs --features integration --test integration -- --test-threads=1
+cargo test -p laravel-queue-rabbit-rs --features integration --test interop -- --test-threads=1
 
-PHP_BIN="${PHP_BIN:-php}"
-if ! command -v "${PHP_BIN}" >/dev/null 2>&1; then
-    echo "SKIP: php not found, cannot run Laravel integration tests"
-else
-    echo ""
-    ext_verify_loads
-
-    echo ""
-    echo "=== Installing Laravel package dependencies ==="
-    cd "${PROJECT_ROOT}/packages/laravel-queue"
-    composer update --quiet --ignore-platform-reqs
-
+if [[ "${PHP_AVAILABLE}" == true ]]; then
     echo ""
     echo "=== Running Laravel integration tests ==="
+    cd "${PROJECT_ROOT}/packages/laravel-queue"
     "${PHP_BIN}" -d "extension=${EXTENSION_SO}" vendor/bin/pest tests/Integration
+else
+    echo "SKIP: php not found, cannot run Laravel integration tests"
 fi
 
 echo ""

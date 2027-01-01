@@ -201,6 +201,10 @@ impl ConsumerSet {
         metrics: Metrics,
         generation: u64,
     ) -> Result<ConsumerSetHandle, ConsumerError> {
+        let delivery_origins = subscriptions
+            .iter()
+            .map(|subscription| (subscription.id.clone(), subscription.connection_key))
+            .collect();
         let total_prefetch: u64 = subscriptions
             .iter()
             .map(|subscription| u64::from(subscription.prefetch.ceiling()))
@@ -269,6 +273,7 @@ impl ConsumerSet {
             closed: Arc::new(AtomicBool::new(false)),
             dispatch_notify,
             generation,
+            delivery_origins,
             pending_error: Arc::new(Mutex::new(None)),
             close_tx: Arc::new(close_tx),
             close_completion,
@@ -487,6 +492,7 @@ pub struct ConsumerSetHandle {
     closed: Arc<AtomicBool>,
     dispatch_notify: Arc<Notify>,
     generation: u64,
+    delivery_origins: Vec<(SubscriptionId, ConnectionKey)>,
     pending_error: Arc<Mutex<Option<ConsumerError>>>,
     close_tx: Arc<watch::Sender<bool>>,
     close_completion: Arc<Mutex<Option<oneshot::Sender<()>>>>,
@@ -496,6 +502,17 @@ impl ConsumerSetHandle {
     #[must_use]
     pub fn generation(&self) -> u64 {
         self.generation
+    }
+
+    pub(crate) fn is_current_delivery(&self, token: &DeliveryTokenInner) -> bool {
+        !self.is_closed()
+            && token.generation == self.generation
+            && self
+                .delivery_origins
+                .iter()
+                .any(|(subscription, connection)| {
+                    subscription == &token.subscription && connection == &token.connection_key
+                })
     }
 
     /// Returns whether this set has been closed (explicitly or by dropping
@@ -852,6 +869,10 @@ mod tests {
             closed: Arc::new(AtomicBool::new(false)),
             dispatch_notify,
             generation: 1,
+            delivery_origins: vec![(
+                SubscriptionId::new("jobs"),
+                crate::pool::ConnectionKey::from_bytes([7; 32]),
+            )],
             pending_error: Arc::new(Mutex::new(None)),
             close_tx: Arc::new(close_tx),
             close_completion,

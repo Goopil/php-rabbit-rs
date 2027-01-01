@@ -1974,7 +1974,7 @@ fn ttl_rejects_more_than_the_configured_maximum_buckets() {
 }
 
 #[test]
-fn ttl_queue_name_is_stable_and_x_expires_exceeds_message_ttl() {
+fn ttl_queue_name_is_stable_and_occupied_queues_do_not_expire() {
     let plan = TtlBucketPlan::compile(&delay_config(DelayMode::Ttl)).expect("TTL plan");
     let destination = Destination::new("jobs", "high");
 
@@ -1987,7 +1987,7 @@ fn ttl_queue_name_is_stable_and_x_expires_exceeds_message_ttl() {
 
     assert_eq!(first.name, second.name);
     assert_eq!(first.message_ttl, Some(Duration::from_secs(5)));
-    assert!(first.expires > first.message_ttl);
+    assert_eq!(first.expires, None);
 }
 
 #[test]

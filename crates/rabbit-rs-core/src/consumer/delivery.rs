@@ -9,7 +9,7 @@ use std::{
 };
 
 use bytes::Bytes;
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, oneshot};
 
 use super::{SubscriptionId, actor::ControlCommand};
 use crate::pool::ConnectionKey;
@@ -196,6 +196,55 @@ impl Delivery {
             .map_err(map_settle_error)
     }
 
+    /// Acknowledges this delivery and waits for the core settlement result.
+    ///
+    /// A successful result means the transport operation completed; AMQP
+    /// acknowledgements do not have an individual broker confirmation.
+    /// Dropping this future after the command is submitted does not cancel the
+    /// core operation.
+    ///
+    /// # Errors
+    ///
+    /// Returns a typed error if the delivery is already settling, its
+    /// generation is stale, or the core settlement operation fails.
+    pub async fn ack_and_wait(&self) -> Result<DeliveryState, ConsumerError> {
+        self.token.settle_and_wait(Settlement::Ack, false).await
+    }
+
+    /// Releases this delivery and waits for the core settlement result.
+    ///
+    /// A successful result means the requested transport operation completed;
+    /// it is not an individual broker confirmation for an acknowledgement.
+    /// Dropping this future after the command is submitted does not cancel the
+    /// core operation.
+    ///
+    /// # Errors
+    ///
+    /// Returns a typed error if the delivery is already settling, its
+    /// generation is stale, or the core settlement operation fails.
+    pub async fn release_and_wait(&self, delay: Duration) -> Result<DeliveryState, ConsumerError> {
+        self.token
+            .settle_and_wait(Settlement::Release(delay), true)
+            .await
+    }
+
+    /// Rejects this delivery and waits for the core settlement result.
+    ///
+    /// A successful result means the transport operation completed; AMQP
+    /// acknowledgements do not have an individual broker confirmation.
+    /// Dropping this future after the command is submitted does not cancel the
+    /// core operation.
+    ///
+    /// # Errors
+    ///
+    /// Returns a typed error if the delivery is already settling, its
+    /// generation is stale, or the core settlement operation fails.
+    pub async fn reject_and_wait(&self, requeue: bool) -> Result<DeliveryState, ConsumerError> {
+        self.token
+            .settle_and_wait(Settlement::Reject(requeue), false)
+            .await
+    }
+
     /// Synchronous fire-and-forget acknowledgement.
     ///
     /// Same as [`Self::ack`] but without the async wrapper, suitable for
@@ -313,6 +362,8 @@ impl DeliveryToken {
         match self.inner.control.try_send(ControlCommand::Settle {
             token: self.inner.clone(),
             settlement,
+            confirmed_release: false,
+            completed: None,
             // Measured embedder-side (pop stamp -> now): the adaptive
             // controller's sample must not absorb actor-internal queueing.
             job_latency: self.inner.controller_latency(),
@@ -330,6 +381,68 @@ impl DeliveryToken {
                     .store(DeliveryState::Lost as u8, Ordering::Release);
                 Err(SettlementErrorKind::Closed)
             }
+        }
+    }
+
+    async fn settle_and_wait(
+        &self,
+        settlement: Settlement,
+        confirmed_release: bool,
+    ) -> Result<DeliveryState, ConsumerError> {
+        let terminal = match &settlement {
+            Settlement::Release(delay) if delay.is_zero() && !confirmed_release => {
+                DeliveryState::Rejected as u8
+            }
+            Settlement::Ack | Settlement::Release(_) => DeliveryState::Acked as u8,
+            Settlement::Reject(_) => DeliveryState::Rejected as u8,
+        };
+
+        self.inner
+            .state
+            .compare_exchange(
+                DeliveryState::Pending as u8,
+                terminal,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            )
+            .map_err(|_| ConsumerError::already_settled())?;
+
+        let token = self.inner.clone();
+        let control = token.control.clone();
+        let (completed, result) = oneshot::channel();
+        let command = ControlCommand::Settle {
+            token: token.clone(),
+            settlement,
+            confirmed_release,
+            job_latency: token.controller_latency(),
+            completed: Some(completed),
+        };
+
+        // The send task owns the accepted settlement command independently of
+        // the caller's future. Cancellation while awaiting the result cannot
+        // abandon the delivery between admission and transport settlement.
+        drop(tokio::spawn(async move {
+            if let Err(error) = control.send(command).await
+                && let ControlCommand::Settle {
+                    token,
+                    completed: Some(completed),
+                    ..
+                } = error.0
+            {
+                token
+                    .state
+                    .store(DeliveryState::Lost as u8, Ordering::Release);
+                let _ = completed.send(Err(ConsumerError::closed()));
+            }
+        }));
+
+        if let Ok(result) = result.await {
+            result
+        } else {
+            self.inner
+                .state
+                .store(DeliveryState::Lost as u8, Ordering::Release);
+            Err(ConsumerError::closed())
         }
     }
 }
@@ -486,6 +599,8 @@ pub enum Settlement {
     Release(Duration),
     Reject(bool),
 }
+
+pub(crate) type SettlementCompletion = oneshot::Sender<Result<DeliveryState, ConsumerError>>;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum ConsumerErrorKind {
