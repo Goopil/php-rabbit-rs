@@ -1,8 +1,10 @@
 # Release Please Implementation Status
 
-**Status:** implementation and review follow-up fixes are prepared in the
-migration branch. GitHub-side verification remains pending; do not use this
-automation for a real release until the external gates below are complete.
+**Status:** the Release Please migration is merged to `main`. Changelog
+follow-up fixes are in PR #463; GitHub checks are in progress. Do not merge
+release PR #462 or create a release tag until the follow-up is merged, its
+updated changelog is reviewed, and the remaining first-release gates below
+are complete.
 
 ## Implemented
 
@@ -11,8 +13,8 @@ automation for a real release until the external gates below are complete.
 - [x] Configure a `simple` release backed by `version.txt`, pre-1.0 SemVer
   behavior, labels, and a prevalidated synchronizer for Cargo, Laravel,
   Composer, docs, and README.
-- [x] Preserve edited release limitations through generated PR updates and
-  reject missing, empty, or placeholder notes in CI and at tag time.
+- [x] Preserve optional human-written release limitations through generated
+  PR updates; reject empty sections or unresolved placeholders when present.
 - [x] Keep the unpublished `zend-link-stubs` package and lock entry at
   `0.0.0`; validate all other workspace package and distribution versions.
 - [x] Keep the tag pipeline idempotent for a rerun on the same merge commit,
@@ -31,6 +33,9 @@ automation for a real release until the external gates below are complete.
   commit without weakening rejection of unassociated version changes.
 - [x] Keep release-reference and prevalidation tests version-derived, including
   a simulated subsequent release bump.
+- [x] Remove the generated limitations placeholder, clean empty `Unreleased`
+  headings without discarding nonempty notes, and allow releases without a
+  Known limitations section.
 
 ## Local verification performed
 
@@ -48,20 +53,28 @@ automation for a real release until the external gates below are complete.
   skipped. Dependency checks passed with the existing duplicate-version
   warnings documented below.
 - [x] `rtk actionlint .github/workflows/release-tag.yml` — passed.
+- [x] `PYTHONDONTWRITEBYTECODE=1 rtk python3 -m unittest discover -s scripts/tests -v`
+  — 54 tests passed, including optional limitations and empty/nonempty
+  `Unreleased` handling.
+- [x] Release reference coherence, strict release-note extraction,
+  `check-docs.sh`, `actionlint`, and `git diff --check` — passed.
+- [x] `rtk ./scripts/check.sh` — passed; 579 Rust tests passed and 2 were
+  skipped. Dependency checks passed with the existing duplicate-version
+  warnings documented below.
 
 ## Remaining before the first production release
 
-- [ ] Configure `RELEASE_PR_TOKEN` with repository Contents read/write,
-  Pull requests read/write, and Issues read/write permissions.
-- [ ] Confirm `MIRROR_TOKEN` can push tags and that its pushes start the
-  release-tag workflow.
-- [ ] Verify the repository has the `autorelease: pending` and
-  `autorelease: tagged` labels, or confirm Release Please creates them.
+- [x] Verify Release Please can use `RELEASE_PR_TOKEN`: it opened PR #462
+  successfully, and that PR has the `autorelease: pending` label.
+- [ ] Verify the `autorelease: tagged` label can be applied during the tag
+  workflow. The user confirmed `MIRROR_TOKEN` is configured, but no tag push
+  has been exercised in this task.
 - [ ] In a disposable GitHub repository, run two full release-PR/tag cycles;
   during one cycle, edit `Known limitations`, push another conventional
   commit to `main`, and verify the edit remains in the updated PR.
-- [ ] Require green CI on the migration PR, then merge the migration before
-  enabling the first real release.
+- [ ] Require green CI on PR #463 and merge it; then confirm Release Please
+  updates #462 without an empty `Unreleased` section or generated placeholder.
+  Review #462 before any merge or release tag.
 
 Do not claim the two-cycle GitHub test passed until it has actually run in
 the disposable repository. Dependency auditing reports duplicate-version

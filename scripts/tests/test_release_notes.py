@@ -47,6 +47,17 @@ class ReleaseNotesTest(unittest.TestCase):
             self.assertIn("Known limitations", result.stdout)
             self.assertNotIn("Old release.", result.stdout)
 
+    def test_strict_check_accepts_missing_limitations_section(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            changelog = Path(tmp) / "CHANGELOG.md"
+            changelog.write_text(
+                "## [0.6.0](https://example.test/compare/v0.5.0...v0.6.0) (2027-01-01)\n\n"
+                "### Added\n\n- A feature.\n"
+            )
+            result = self.run_notes("0.6.0", changelog, check_complete=True)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertIn("A feature.", result.stdout)
+
     def test_strict_check_accepts_explicit_none(self):
         with tempfile.TemporaryDirectory() as tmp:
             changelog = Path(tmp) / "CHANGELOG.md"
@@ -58,9 +69,8 @@ class ReleaseNotesTest(unittest.TestCase):
             result = self.run_notes("0.6.0", changelog, check_complete=True)
             self.assertEqual(result.returncode, 0, result.stderr)
 
-    def test_strict_check_rejects_missing_empty_and_placeholder_limitations(self):
+    def test_strict_check_rejects_empty_and_placeholder_limitations(self):
         cases = {
-            "missing": "### Added\n\n- A feature.\n",
             "empty": "### Known limitations\n\n### Fixed\n\n- A fix.\n",
             "placeholder": "### Known limitations\n\n- TODO: fill before merge\n",
         }

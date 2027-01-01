@@ -56,16 +56,21 @@ class ReleasePleaseNotesTest(unittest.TestCase):
             )
             return result, changelog.read_text()
 
-    def test_adds_editorial_placeholder_to_new_release_section(self):
+    def test_does_not_add_editorial_placeholder_to_new_release_section(self):
         result, changelog = self.run_sync(
             "",
             "## [0.6.0](https://example.test/compare/v0.5.0...v0.6.0) (2027-01-01)\n\n"
-            "### Added\n\n- A feature.\n\n## [0.5.0] - 2026-12-31\n\nOld.\n",
+            "### Added\n\n- A feature.\n\n"
+            "## [Unreleased]\n\n"
+            "## [0.5.0] - 2026-12-31\n\nOld.\n\n"
+            "[Unreleased]: https://example.test/compare/v0.5.0...HEAD\n",
         )
         self.assertEqual(result.returncode, 0, result.stderr)
         section = changelog.split("## [0.6.0]", 1)[1].split("## [0.5.0]", 1)[0]
-        self.assertIn("### Known limitations", section)
-        self.assertIn("TODO: fill before merge", section)
+        self.assertNotIn("### Known limitations", section)
+        self.assertNotIn("TODO: fill before merge", changelog)
+        self.assertNotIn("## [Unreleased]", changelog)
+        self.assertNotIn("[Unreleased]:", changelog)
 
     def test_preserves_human_limitations_when_release_please_rebuilds_changelog(self):
         previous = (
@@ -84,6 +89,55 @@ class ReleasePleaseNotesTest(unittest.TestCase):
         self.assertIn("- Manual compatibility note.", section)
         self.assertIn("- Manual deployment caveat.", section)
         self.assertNotIn("TODO: fill before merge", section)
+
+    def test_removes_only_the_stale_placeholder_and_preserves_human_notes(self):
+        previous = (
+            "## [0.6.0](https://example.test/compare/v0.5.0...v0.6.0) (2027-01-01)\n\n"
+            "### Known limitations\n\n- TODO: fill before merge\n"
+            "- Manual compatibility note.\n\n## [0.5.0] - 2026-12-31\n\nOld.\n"
+        )
+        generated = (
+            "## [0.7.0](https://example.test/compare/v0.6.0...v0.7.0) (2027-01-02)\n\n"
+            "### Fixed\n\n- Another fix.\n\n## [Unreleased]\n\n"
+            "## [0.6.0] - 2027-01-01\n\nOld.\n"
+        )
+        result, changelog = self.run_sync(previous, generated)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        section = changelog.split("## [0.7.0]", 1)[1].split("## [0.6.0]", 1)[0]
+        self.assertIn("- Manual compatibility note.", section)
+        self.assertNotIn("TODO: fill before merge", changelog)
+        self.assertNotIn("## [Unreleased]", changelog)
+
+    def test_removes_stale_placeholder_when_no_human_limitations_remain(self):
+        previous = (
+            "## [0.6.0](https://example.test/compare/v0.5.0...v0.6.0) (2027-01-01)\n\n"
+            "### Known limitations\n\n- TODO: fill before merge\n\n"
+            "## [0.5.0] - 2026-12-31\n\nOld.\n"
+        )
+        generated = (
+            "## [0.7.0](https://example.test/compare/v0.6.0...v0.7.0) (2027-01-02)\n\n"
+            "### Fixed\n\n- Another fix.\n\n"
+            "### Known limitations\n\n- TODO: fill before merge\n\n"
+            "## [0.6.0] - 2027-01-01\n\nOld.\n"
+        )
+        result, changelog = self.run_sync(previous, generated)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        section = changelog.split("## [0.7.0]", 1)[1].split("## [0.6.0]", 1)[0]
+        self.assertNotIn("### Known limitations", section)
+        self.assertNotIn("TODO: fill before merge", changelog)
+
+    def test_preserves_nonempty_unreleased_section(self):
+        generated = (
+            "## [0.6.0](https://example.test/compare/v0.5.0...v0.6.0) (2027-01-01)\n\n"
+            "### Added\n\n- A feature.\n\n## [Unreleased]\n\n"
+            "### Fixed\n\n- An unshipped fix.\n\n## [0.5.0] - 2026-12-31\n\nOld.\n\n"
+            "[Unreleased]: https://example.test/compare/v0.5.0...HEAD\n"
+        )
+        result, changelog = self.run_sync("", generated)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("## [Unreleased]", changelog)
+        self.assertIn("- An unshipped fix.", changelog)
+        self.assertIn("[Unreleased]:", changelog)
 
 
 class ReleaseReferenceSyncTest(unittest.TestCase):

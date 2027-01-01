@@ -27,15 +27,15 @@ notes=$(awk -v version="$1" '
 ' "$2") || { echo "Missing or empty changelog entry for $1" >&2; exit 1; }
 
 if [[ "${check_complete}" == true ]]; then
-    grep -q '^### Known limitations$' <<<"${notes}" \
-        || { echo "Release $1 is missing the Known limitations section" >&2; exit 1; }
-    limitations=$(awk '
-        /^### Known limitations$/ { in_limitations = 1; next }
-        /^### / && in_limitations { exit }
-        in_limitations { print }
-    ' <<<"${notes}")
-    grep -q '[^[:space:]]' <<<"${limitations}" \
-        || { echo "Release $1 has an empty Known limitations section" >&2; exit 1; }
+    if grep -q '^### Known limitations$' <<<"${notes}"; then
+        limitations=$(awk '
+            /^### Known limitations$/ { in_limitations = 1; next }
+            /^### / && in_limitations { exit }
+            in_limitations { print }
+        ' <<<"${notes}")
+        grep -q '[^[:space:]]' <<<"${limitations}" \
+            || { echo "Release $1 has an empty Known limitations section" >&2; exit 1; }
+    fi
     if grep -q 'TODO: fill before merge' <<<"${notes}"; then
         echo "Release $1 still contains the Known limitations placeholder" >&2
         exit 1
