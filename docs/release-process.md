@@ -19,6 +19,8 @@ gate is dead: delete the tag, fix, re-tag.
   rejects unknown keys at pool creation).
 - Pre-1.0 follows SemVer with minor releases allowed to break. Feature
   releases bump the minor (`0.4.0`); fixes bump the patch.
+- After 1.0, a breaking release bumps the major version; `feat` remains a
+  minor bump and `fix` remains a patch bump.
 - Prereleases use the RC pipeline (see below), not a `v*` tag.
 
 ## Phase 1 — Prepare the distribution
@@ -27,7 +29,8 @@ gate is dead: delete the tag, fix, re-tag.
 (`.github/workflows/release-pr.yml`). It runs
 `scripts/prepare-release.sh --ci`, which infers the version from
 conventional commits since the last tag (`feat` → minor, `fix` → patch,
-breaking → minor while 0.x), bumps the six spots below, updates
+breaking → minor while 0.x, major after 1.0), prevalidates the six release
+spots, updates
 `Cargo.lock`, generates the CHANGELOG section (folding `## [Unreleased]`
 and appending commit-derived bullets, deduplicated by PR number),
 refreshes the README docker tag, replicates the three gates and opens the
@@ -36,6 +39,12 @@ the placeholder gates the tag — then squash-merge. The manual
 `--version X.Y.Z` override covers dedicated releases (e.g. the PHP 8.6
 distribution, refs #395). Locally, `scripts/prepare-release.sh --dry-run`
 previews the plan and `--no-pr` leaves the edits uncommitted.
+
+The workflow requires the repository secret `RELEASE_PR_TOKEN`: a
+fine-grained token scoped to this repository with Contents read/write and
+Pull requests read/write permissions. It is used for branch pushes and PR
+creation so the normal pull-request workflows run; `GITHUB_TOKEN` cannot
+create this PR with the repository's current Actions settings.
 
 Do this on main (automated PR or direct commit; convention:
 `chore(release): Prepare X.Y.Z distribution`). Bump the version atomically
@@ -60,7 +69,8 @@ Then:
   extracts it verbatim and `create-release` fails on a missing or empty
   entry. Use `### Added / Fixed / Changed` and a `### Known limitations`
   subsection (house style since 0.3.15); the tag workflow refuses to tag
-  while the Known-limitations placeholder is still in place.
+  while the Known-limitations placeholder is still in place or the section
+  is empty. Use an explicit `- None.` when there are no known limitations.
 - **README**: refresh the version-pinned Docker tag example
   (`vX.Y.Z-phpA.B-alpine`) in the install-images paragraph.
 - If the asset matrix shape changed (new PHP version, new platform):
@@ -86,8 +96,9 @@ Then:
   bash ./scripts/release-notes.sh X.Y.Z CHANGELOG.md > /dev/null  # gate 3
   ```
 
-- Run the quality gate: `rtk ./scripts/check.sh`, plus the constraint tests
-  (`packages/laravel-queue` Unit suite runs without the extension).
+- Run the quality gate: `rtk ./scripts/check.sh` and
+  `rtk ./scripts/test-laravel.sh` (Unit + Feature, without the extension).
+  The local `--no-pr` mode runs both checks.
 
 ## Phase 2 — Tag
 
@@ -141,15 +152,22 @@ git tag vX.Y.Z && git push origin vX.Y.Z
 In parallel, `install-images.yml` (trigger: release published) builds and
 publishes the ghcr install images: `latest-phpA.B` (glibc),
 `latest-phpA.B-alpine` (musl) and version-pinned `vX.Y.Z-phpA.B[-alpine]`
-tags, multi-arch — one libc per unsuffixed tag.
+tags, multi-arch — one libc per unsuffixed tag. The workflow run name includes
+the version input so a manually dispatched recovery can be checked safely.
 
 Typical end-to-end duration: 40–60 minutes.
 
 ## Phase 4 — Human closeout
 
-- Watch `release.yml` and `install-images.yml` green with
-  `scripts/watch-release.sh X.Y.Z` (or
-  `gh run watch <id> --exit-status` manually).
+- Watch `release.yml` and `install-images.yml` with
+  `scripts/watch-release.sh X.Y.Z [--release-run ID] [--images-run ID]`.
+  Automatic runs are matched to the fetched tag commit and the watcher has
+  a 90-minute default bound per workflow (`WATCH_MAX_POLLS` and
+  `WATCH_POLL_SECONDS` can adjust it). For a manually dispatched
+  install-images recovery, use
+  input `vX.Y.Z` and pass its run ID with `--images-run`; the watcher checks
+  the workflow name and version-specific run name even if the run used a
+  different `main` SHA.
 - Spot-check: release page shows the full asset set; `php --ri rabbit_rs`
   on an install cell reports X.Y.Z; ghcr has the new tags.
 - Close or annotate tracking issues (#395 closes with the dedicated 8.6

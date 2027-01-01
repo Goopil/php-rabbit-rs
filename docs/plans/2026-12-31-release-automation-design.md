@@ -30,7 +30,8 @@ reviewed in a PR, where the existing CI already runs the full quality gate.
   `chore(release): Prepare X.Y.Z distribution` with the complete diff.
 - The version is inferred from conventional commits since the last tag;
   `feat` → minor, `fix` → patch, breaking (`!` or `BREAKING CHANGE:`) →
-  minor while the major is 0 (current policy).
+  minor while the major is 0 and major after 1.0; multiline breaking
+  footers and reference trailers are recognized.
 - The CHANGELOG section is generated: hand-written `## [Unreleased]`
   content is folded under the new version heading, then commit-derived
   bullets are appended as a safety net, deduplicated by PR number.
@@ -48,10 +49,12 @@ reviewed in a PR, where the existing CI already runs the full quality gate.
 - No changesets, release-please, or any JavaScript tooling.
 - No per-PR changeset discipline or bot nagging.
 - No automation of editorial content: `### Known limitations` is filled by
-  the maintainer in the PR (a TODO placeholder gates the merge).
+  the maintainer in the PR (a TODO placeholder gates tagging).
 - No automation of asset-matrix shape changes (the four-file change when a
   PHP version or platform is added) — flagged in the PR checklist instead.
-- No change to `release.yml`, `install-images.yml`, or the RC pipeline.
+- No change to the build, publish, and verification behavior in `release.yml`
+  or `install-images.yml`, or to the RC pipeline. `install-images.yml` adds
+  a version-specific run name solely so manual recovery runs can be verified.
   The workflow gates remain the sole release authority; local replication
   is an early-warning convenience.
 
@@ -106,19 +109,20 @@ reviewed in a PR, where the existing CI already runs the full quality gate.
 
 | Component | Role |
 |---|---|
-| `scripts/prepare-release.sh` | Inference, six-spot bump, CHANGELOG generation, README refresh, gate replication. Modes: `--dry-run`, `--no-pr`, `--ci` (default in the workflow), `--version X.Y.Z` to override inference. |
-| `.github/workflows/release-pr.yml` | `workflow_dispatch` on `main`; runs the script in `--ci` mode and opens the PR (`contents: write`, `pull-requests: write`). |
+| `scripts/prepare-release.sh` | Inference, prevalidated six-spot bump, CHANGELOG generation, README refresh, gate replication. Defaults to `--dry-run`; also supports `--no-pr`, `--ci` (workflow mode), and `--version X.Y.Z` to override inference. |
+| `.github/workflows/release-pr.yml` | `workflow_dispatch` on `main`; runs the script in `--ci` mode and opens the PR with `RELEASE_PR_TOKEN` (repository Contents and Pull requests read/write). The duplicate-PR search is quoted and fails closed. |
 | `.github/workflows/release-tag.yml` | `push` to `main`; detects a release merge and pushes the `vX.Y.Z` tag. |
-| `scripts/watch-release.sh` | Phase 4 helper: `gh run watch --exit-status` on `release.yml`, then `install-images.yml`. |
-| `scripts/tests/test_prepare_release.py` | Unit tests for inference, fold, dedupe, TODO gate, and the six-spot edits on fixture trees. |
+| `scripts/watch-release.sh` | Phase 4 helper: selects automatic runs by the fetched tag SHA, accepts explicit run IDs for manual recovery, validates the requested version, and bounds discovery/status polling. |
+| `scripts/tests/test_prepare_release.py`, `scripts/tests/test_watch_release.py` | Unit tests for inference, fold, dedupe, editorial gate, six-spot preflight, workflow contracts, and run selection/recovery. |
 
 ### Version inference
 
 - Base: last non-RC tag (`git describe --tags --abbrev=0`).
-- Commits: `git log <tag>..HEAD --no-merges --format=%s` (squash-merge
-  subjects are the history).
-- `BREAKING CHANGE:` footer or `!` in the type position → minor (major
-  stays 0 while 0.x); `feat` → minor; `fix` → patch.
+- Commits: subjects from `git log <tag>..HEAD --no-merges --format=%s` and
+  full commit messages for breaking-change footer detection.
+- `BREAKING CHANGE:` footer or `!` in the type position → minor while the
+  major is 0, major after 1.0; `feat` → minor; `fix` → patch. Footer
+  continuation lines and trailers such as `Refs #123` are supported.
 - No `feat` and no `fix` since the last tag → fail loudly and suggest
   `--version X.Y.Z`. Chores, dependency bumps, docs, CI, and build commits
   alone do not justify a release on their own.
@@ -164,8 +168,9 @@ Exactly the files from `docs/release-process.md` Phase 1:
 6. `docs/reference.md` — the five `^X.Y.Z` constraint mentions.
 
 Sed patterns for spots 1 and 3 already exist in `release.yml`'s gates; the
-others are new but analogous. Every spot asserts exactly one (or the
-expected number of) replacement(s); zero matches is a hard failure.
+others are new but analogous. Every spot is validated before any file is
+changed and its replacement count is checked; zero or unexpected matches
+are a hard failure.
 
 ### README refresh
 
@@ -181,14 +186,18 @@ touched). Zero matches is a hard failure.
   non-empty section. (The TODO-placeholder and Known-limitations checks
   run at tag time — see `release-tag.yml` — since the placeholder is
   present by design when the PR opens.)
-- In `--no-pr` local mode, additionally run `rtk ./scripts/check.sh`; in
-  `--ci` mode `ci.yml` covers this on the PR.
+- In `--no-pr` local mode, additionally run `rtk ./scripts/check.sh` and
+  `rtk ./scripts/test-laravel.sh` (Unit + Feature without the extension); in
+  `--ci` mode `ci.yml` covers the PR checks.
 
 ### Release PR (`release-pr.yml`)
 
 - Trigger: `workflow_dispatch` (optional cron can be added later; not in
   the initial scope). Concurrency group `release-pr` to serialize
   dispatches.
+- The workflow requires a repository secret `RELEASE_PR_TOKEN`, scoped to
+  this repository with Contents read/write and Pull requests read/write;
+  `GITHUB_TOKEN` cannot create PRs under the current repository settings.
 - Steps: checkout `main` → `scripts/prepare-release.sh --ci` →
   `gh pr create` with the conventional title and a body containing:
   the inferred version and the commits considered, and a review checklist —
@@ -197,6 +206,8 @@ touched). Zero matches is a hard failure.
 - Branch: `chore/release-prepare-X.Y.Z`. If an open PR already exists for
   the same version or branch, fail with a pointer to it instead of
   creating a second one.
+- Quote the release title phrase in the search and fail closed if the API
+  query fails; a failed check must never permit a duplicate PR.
 
 ### Auto-tag (`release-tag.yml`)
 
@@ -228,26 +239,32 @@ touched). Zero matches is a hard failure.
 ### Local modes
 
 - `--dry-run`: prints the planned version, the commit classification, the
-  generated CHANGELOG section, and the file diffs; writes nothing.
-- `--no-pr`: performs all edits and gate replication, leaves everything
-  uncommitted for manual review and commit (the direct-commit path).
+  generated CHANGELOG section, and the file diffs; writes nothing. It is
+  also the default when no mode is supplied.
+- `--no-pr`: performs all edits and gate replication, runs the Rust quality
+  gate and Laravel Unit + Feature suite, and leaves changes uncommitted for
+  manual review and commit (the direct-commit path).
 - `--ci`: edits + gates + commit + push branch (PR opened by the workflow).
 
 ### Tests
 
-`scripts/tests/test_prepare_release.py`, following the existing
+`scripts/tests/test_prepare_release.py` and
+`scripts/tests/test_watch_release.py`, following the existing
 `test_release_notes.py` pattern (subprocess against fixture trees):
 
-- inference: feat → minor, fix → patch, breaking → minor at 0.x, none →
-  failure, `--version` override and the strictly-greater rule;
+- inference: feat → minor, fix → patch, breaking → minor at 0.x and major
+  after 1.0, multiline footers/trailers, none → failure, default dry-run,
+  `--version` override and the strictly-greater rule;
 - fold: Unreleased content preserved verbatim, fresh `[Unreleased]` left
   behind, heading format matches the house style;
 - dedupe: PR number in Unreleased suppresses the commit bullet, unknown
   numbers append;
-- TODO gate: the tag-time gate fails while the placeholder is present or
-  the `### Known limitations` heading is missing;
-- six-spot edits: each pattern applies the expected number of times and is
-  idempotent; zero-match cases fail.
+- editorial gate: fails while the placeholder is present, the
+  `### Known limitations` heading is missing, or that section is empty;
+- six-spot edits: each pattern is prevalidated before any file is changed
+  and the resulting counts are checked;
+- watcher: old-tag runs are ignored, workflow failures/timeouts surface,
+  and a manually dispatched image run must identify the requested version.
 
 ## Left to the builder
 

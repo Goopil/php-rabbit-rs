@@ -17,13 +17,13 @@
 - Every file spot asserts its expected occurrence count before and after the edit; zero matches is a hard failure.
 - Bash helpers: reuse `fail`/`ok` from `scripts/lib-release.sh` (source it via `SCRIPT_DIR`).
 - Version format: `^[0-9]+\.[0-9]+\.[0-9]+$`; tags are `v` + version. RC tags (`v*-rc*`) never match.
-- Pre-1.0 policy: breaking → minor (major stays 0); `feat` → minor; `fix` → patch.
+- SemVer policy: breaking → minor while major is 0 and major after 1.0; `feat` → minor; `fix` → patch.
 - Test runner: `python3 -m unittest discover -s scripts/tests` (exact CI invocation, ci.yml:408).
 - Local cargo/quality commands use the `rtk` prefix (`rtk ./scripts/check.sh`).
 - CHANGELOG house style: heading `## [X.Y.Z] - YYYY-MM-DD`; sections `### Added`, `### Fixed`, `### Changed`, `### Known limitations`.
 - Known-limitations placeholder, exact string: `TODO: fill before merge`.
 - PR title, exact: `chore(release): Prepare X.Y.Z distribution`.
-- Never weaken `release.yml` gates or touch `install-images.yml` / the RC pipeline.
+- Never weaken `release.yml` gates or change release build/publish behavior or the RC pipeline. `install-images.yml` may add a version-specific run name for validating manual recovery runs.
 
 ## Review Focus
 
@@ -386,27 +386,29 @@ git commit -m "ci(release): Tag main automatically after a release PR merge"
 
 **Files:**
 - Create: `scripts/watch-release.sh`
+- Modify: `.github/workflows/install-images.yml` (version-specific run name for manual recovery)
+- Create: `scripts/tests/test_watch_release.py`
 - Modify: `docs/release-process.md` (Phase 1, Phase 2, Phase 4 sections)
 - Modify: `AGENTS.md` (Release Process section)
 
 **Interfaces:**
-- Produces: `scripts/watch-release.sh <version>` — `gh run watch --exit-status` on the `release.yml` run for tag `v<version>`, then on `install-images.yml` (trigger: release published). Trivial `gh` wrapper: no test (trivial change), verified manually in Phase 4 of the next release.
+- Produces: `scripts/watch-release.sh <version> [--release-run <id>] [--images-run <id>]`. Automatic runs are selected by the fetched tag commit SHA; explicit manual image runs are validated by workflow and version-specific run name. Run discovery and completion polling are bounded and covered by deterministic tests.
 
 - [ ] **Step 1: Implement `scripts/watch-release.sh`**
 
-Same skeleton as the other scripts (`set -euo pipefail`, `lib-release.sh`); `gh run list` filtered by the tag, `gh run watch --exit-status` for both workflows in sequence.
+Use the common script skeleton (`set -euo pipefail`, `lib-release.sh`); resolve the remote tag to a commit, query the matching workflow/event by `headSha`, validate run identity and conclusion, and bound polling. Allow explicit run IDs for manual recovery; add a version-bearing `run-name` to `install-images.yml` so a dispatch from a different branch SHA can still be checked against the requested tag.
 
 - [ ] **Step 2: Update `docs/release-process.md`**
 
-Phase 1 → replaced by: dispatch `release-pr.yml`, edit notes in the PR (fill Known limitations), matrix-shape changes remain manual. Phase 2 → automatic on merge via `release-tag.yml`; manual `git tag && git push` remains the documented fallback when the workflow is red. Phase 4 → `scripts/watch-release.sh X.Y.Z` replaces manual `gh run watch`. Keep the gate table and hard rules unchanged (they still apply at tag time).
+Phase 1 → dispatch `release-pr.yml` (requires `RELEASE_PR_TOKEN`), edit notes in the PR (fill Known limitations), matrix-shape changes remain manual. Phase 2 → automatic on merge via `release-tag.yml`; manual `git tag && git push` remains the documented fallback when the workflow is red. Phase 4 → `scripts/watch-release.sh X.Y.Z [--release-run ID] [--images-run ID]` matches automatic runs by SHA and supports an explicitly selected version-checked manual image run. Keep the gate table and hard rules unchanged (they still apply at tag time).
 
 - [ ] **Step 3: Update `AGENTS.md`**
 
-Release Process section: point the six-spot bump at `scripts/prepare-release.sh` (the pipeline enforces the same gates); keep the asset-count invariants and CHANGELOG requirements text as-is.
+Release Process section: point the six-spot bump at `scripts/prepare-release.sh` (the pipeline enforces the same gates); document `RELEASE_PR_TOKEN`, Laravel Unit + Feature checks, and the watcher options. Keep the asset-count invariants and CHANGELOG requirements text current.
 
 - [ ] **Step 4: Run the full quality gate**
 
-Run: `rtk ./scripts/check.sh && python3 -m unittest discover -s scripts/tests -v`
+Run: `rtk ./scripts/check.sh && python3 -m unittest discover -s scripts/tests -v && rtk ./scripts/test-laravel.sh`
 Expected: PASS
 
 - [ ] **Step 5: Commit**
@@ -415,3 +417,11 @@ Expected: PASS
 git add scripts/watch-release.sh docs/release-process.md AGENTS.md
 git commit -m "docs(release): Document the automated release-PR pipeline"
 ```
+
+## Follow-up review corrections (2027-01-01)
+
+- [x] Use `RELEASE_PR_TOKEN` for the Release PR workflow, quote its duplicate search, and fail closed when that query errors.
+- [x] Fix breaking-footer parsing, apply the full SemVer breaking bump, and validate all six release spots before writing.
+- [x] Default preparation to dry-run, run Laravel Unit + Feature tests in `--no-pr`, and reject empty Known limitations sections.
+- [x] Match automatic workflow runs to the fetched tag SHA, support explicit version-checked manual image runs, and bound polling.
+- [x] Add focused regression tests and update the release-process guidance and design constraints.

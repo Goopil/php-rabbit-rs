@@ -23,37 +23,32 @@ readonly CONV_RE='^([a-z]+)(\([^)]*\))?(!)?:'
 # line a commit body cannot practically contain.
 readonly COMMIT_SEP='@@@rabbit-rs-commit@@@'
 
-# A conventional-commits footer line is "<token>: <value>", the token
-# carrying no space (BREAKING CHANGE excepted).
-readonly FOOTER_RE='^([A-Za-z][A-Za-z0-9-]*|BREAKING[[:space:]]CHANGE):[[:space:]]'
+# Conventional-commits footer lines accept both "<token>: <value>" and
+# reference trailers such as "Refs #123".
+readonly FOOTER_RE='^([A-Za-z][A-Za-z0-9-]*|BREAKING[[:space:]]CHANGE)(:[[:space:]]|[[:space:]]+#)'
 
 msg_is_footer_line() {
-    [[ "$1" =~ ${FOOTER_RE} ]]
+    [[ ! "$1" =~ ${CONV_RE} && "$1" =~ ${FOOTER_RE} ]]
 }
 
-# Breaking change = a BREAKING CHANGE line inside the trailing footer
-# block: the run of trailing paragraphs whose every line is footer-shaped.
-# Walking that run keeps the marker alive across appended trailer blocks
-# (Co-authored-by) while ignoring examples followed by prose or code
-# fences. Reads the commit message from the MSG array (one entry per line).
+# Breaking change = a BREAKING CHANGE line inside a trailing footer block.
+# Continuation lines belong to their first trailer; later trailer paragraphs
+# (such as Co-authored-by or Refs) do not hide the marker. Prose and code
+# examples are ignored because the footer block must start with a trailer.
 commit_has_breaking_footer() {
     local i="${#MSG[@]}"
     ((i > 0)) || return 1
-    local j k para_ok
+    local j k
     while ((i > 0)); do
         while ((i > 0)) && [[ -z "${MSG[i-1]}" ]]; do
             i=$((i - 1))
         done
-        ((i > 0)) || return 1
+        ((i > 0)) || break
         j=$i
         while ((j > 0)) && [[ -n "${MSG[j-1]}" ]]; do
             j=$((j - 1))
         done
-        para_ok=1
-        for ((k = j; k < i; k++)); do
-            msg_is_footer_line "${MSG[k]}" || para_ok=0
-        done
-        ((para_ok)) || return 1
+        msg_is_footer_line "${MSG[j]}" || return 1
         for ((k = j; k < i; k++)); do
             if [[ "${MSG[k]}" == 'BREAKING CHANGE:'* || "${MSG[k]}" == 'BREAKING-CHANGE:'* ]]; then
                 return 0
@@ -98,6 +93,11 @@ cmd_infer() {
             MSG+=("${line}")
         done < "${bodies}"
         commit_has_breaking_footer && breaking=1
+    fi
+    local major="${current%%.*}"
+    if ((breaking && major > 0)); then
+        awk -v v="${current}" 'BEGIN {split(v, p, "."); printf "%d.0.0\n", p[1] + 1}'
+        return
     fi
     if ((breaking)); then
         minor=1
@@ -273,24 +273,33 @@ cmd_bump() {
     local old="$1" new="$2"
     local old_re="${old//./\\.}"
 
+    # Validate every release spot before changing any file.
+    assert_count "Cargo.toml" 1 "^version = \"${old_re}\"\$"
+    assert_count "packages/laravel-queue/src/RabbitMqServiceProvider.php" 1 "\^${old_re}"
+    assert_count "packages/laravel-queue/src/Support/ExtensionConstraint.php" 1 "\^${old_re}"
+    assert_count "packages/laravel-queue/composer.json" 1 "\^${old_re}"
+    assert_count "docs/reference.md" 5 "\^${old_re}"
+    assert_count "README.md" 1 "v${old_re}-php"
+
     # Spot 1: Cargo.toml workspace version — line-anchored so dependency
     # tables pinning the same version are untouched.
-    assert_count "Cargo.toml" 1 "^version = \"${old_re}\"\$"
     perl -pi -e "s/^version = \"\Q${old}\E\"/version = \"${new}\"/" "Cargo.toml"
 
     # Spots 2-5: the ext-rabbit_rs caret constraint.
-    assert_count "packages/laravel-queue/src/RabbitMqServiceProvider.php" 1 "\^${old_re}"
     replace_literal "packages/laravel-queue/src/RabbitMqServiceProvider.php" "^${old}" "^${new}"
-    assert_count "packages/laravel-queue/src/Support/ExtensionConstraint.php" 1 "\^${old_re}"
     replace_literal "packages/laravel-queue/src/Support/ExtensionConstraint.php" "^${old}" "^${new}"
-    assert_count "packages/laravel-queue/composer.json" 1 "\^${old_re}"
     replace_literal "packages/laravel-queue/composer.json" "^${old}" "^${new}"
-    assert_count "docs/reference.md" 5 "\^${old_re}"
     replace_literal "docs/reference.md" "^${old}" "^${new}"
 
     # Spot 6: README install-images version-pinned example.
-    assert_count "README.md" 1 "v${old_re}-php"
     replace_literal "README.md" "v${old}-php" "v${new}-php"
+
+    assert_count "Cargo.toml" 1 "^version = \"${new//./\.}\"\$"
+    assert_count "packages/laravel-queue/src/RabbitMqServiceProvider.php" 1 "\^${new//./\.}"
+    assert_count "packages/laravel-queue/src/Support/ExtensionConstraint.php" 1 "\^${new//./\.}"
+    assert_count "packages/laravel-queue/composer.json" 1 "\^${new//./\.}"
+    assert_count "docs/reference.md" 5 "\^${new//./\.}"
+    assert_count "README.md" 1 "v${new//./\.}-php"
 
     ok "six release spots bumped ${old} -> ${new} (run cargo update -w in the main mode)"
 }
@@ -320,13 +329,20 @@ cmd_gates() {
 }
 
 cmd_notes_complete() {
-    local version="$1" notes
+    local version="$1" notes limitations
     need_file "CHANGELOG.md"
     if ! notes=$(bash "${SCRIPT_DIR}/release-notes.sh" "${version}" CHANGELOG.md); then
         fail "no CHANGELOG entry for ${version}"
     fi
     grep -q '^### Known limitations' <<<"${notes}" \
         || fail "notes for ${version}: missing '### Known limitations' section"
+    limitations=$(awk '
+        /^### Known limitations$/ { in_section = 1; next }
+        /^### / && in_section { exit }
+        in_section { print }
+    ' <<<"${notes}")
+    grep -q '[^[:space:]]' <<<"${limitations}" \
+        || fail "notes for ${version}: '### Known limitations' section is empty"
     if grep -q 'TODO: fill before merge' <<<"${notes}"; then
         fail "notes for ${version}: Known limitations still contains the placeholder"
     fi
@@ -415,6 +431,7 @@ cmd_prepare() {
             cargo update -w
             cmd_gates "${version}"
             rtk ./scripts/check.sh
+            rtk ./scripts/test-laravel.sh
             echo "quality gate passed; changes left uncommitted for review"
             ;;
         --ci)
@@ -477,13 +494,18 @@ main() {
             [[ $# -eq 2 ]] || usage
             cmd_notes_complete "$2"
             ;;
-        --dry-run|--no-pr|--ci)
-            local mode="$1" override=""
-            shift
+        *)
+            local mode="--dry-run" override="" mode_explicit=0
             while [[ $# -gt 0 ]]; do
                 case "$1" in
+                    --dry-run|--no-pr|--ci)
+                        ((mode_explicit == 0)) || usage
+                        mode="$1"
+                        mode_explicit=1
+                        shift
+                        ;;
                     --version)
-                        [[ $# -ge 2 ]] || usage
+                        [[ $# -ge 2 && -z "${override}" ]] || usage
                         override="$2"
                         shift 2
                         ;;
@@ -491,9 +513,6 @@ main() {
                 esac
             done
             cmd_prepare "${mode}" "${override}"
-            ;;
-        *)
-            usage
             ;;
     esac
 }

@@ -13,15 +13,17 @@ SCRIPT = ROOT / "scripts/prepare-release.sh"
 
 
 class InferVersionTest(unittest.TestCase):
-    def run_infer(self, current, subjects_text):
+    def run_infer(self, current, subjects_text, bodies_text=None):
         self.assertTrue(SCRIPT.is_file(), "prepare-release.sh is missing")
-        with tempfile.NamedTemporaryFile("w", suffix=".txt", delete=False) as subjects:
-            subjects.write(subjects_text)
-            path = subjects.name
-        return subprocess.run(
-            ["bash", str(SCRIPT), "_infer", current, path],
-            text=True, capture_output=True, check=False,
-        )
+        with tempfile.TemporaryDirectory() as tmp:
+            subjects = Path(tmp) / "subjects.txt"
+            subjects.write_text(subjects_text)
+            args = ["bash", str(SCRIPT), "_infer", current, str(subjects)]
+            if bodies_text is not None:
+                bodies = Path(tmp) / "bodies.txt"
+                bodies.write_text(bodies_text)
+                args.append(str(bodies))
+            return subprocess.run(args, text=True, capture_output=True, check=False)
 
     def test_feat_bumps_minor(self):
         self.assertEqual(self.run_infer("0.4.0", "feat: Support PHP 8.6\n").stdout.strip(), "0.5.0")
@@ -34,6 +36,21 @@ class InferVersionTest(unittest.TestCase):
         self.assertEqual(self.run_infer("0.4.0", "feat!: Rename pool API\n").stdout.strip(), "0.5.0")
         self.assertEqual(self.run_infer("0.4.0", "fix(core)!: Reject invalid names\n").stdout.strip(), "0.5.0")
         self.assertEqual(self.run_infer("0.4.0", "feat: X\n\nBREAKING CHANGE: pool API moved\n").stdout.strip(), "0.5.0")
+
+    def test_multiline_breaking_footer_with_hash_trailer_bumps_minor(self):
+        bodies = (
+            "@@@rabbit-rs-commit@@@\nfix: Remove old API\n\n"
+            "BREAKING CHANGE: remove the old pool method\n"
+            "Callers must use the new builder instead.\n\nRefs #123\n"
+        )
+        result = self.run_infer("0.5.0", "fix: Remove old API\n", bodies)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(result.stdout.strip(), "0.6.0")
+
+    def test_breaking_change_bumps_major_after_one(self):
+        result = self.run_infer("1.2.3", "fix!: Remove old API\n")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(result.stdout.strip(), "2.0.0")
 
     def test_only_chores_fails(self):
         result = self.run_infer("0.4.0", "chore(deps): bump\n\ndocs: update\n")
@@ -80,7 +97,7 @@ class ChangelogTest(unittest.TestCase):
         self.assertIn("- Folded hand-written fix (#443).", out)   # fold preserved verbatim
         self.assertIn("## [Unreleased]", out)                     # fresh heading left behind
         self.assertIn("- New pool API (#450)", out)               # inferred bullet, prefix stripped
-        self.assertNotIn("fix(core): Reject", out)                # deduped by PR number 443
+        self.assertNotIn("- Reject invalid AMQP short strings (#443)", out)  # deduped by PR number 443
         self.assertIn("### Known limitations", out)
         self.assertIn("TODO: fill before merge", out)
         self.assertIn("[0.5.0]: https://github.com/Goopil/php-rabbit-rs/compare/v0.4.0...v0.5.0", out)
@@ -203,6 +220,21 @@ class BumpTest(PrepareFixtureMixin):
         result = self.run_script(root, "_bump", "0.4.0", "0.5.0")
         self.assertNotEqual(result.returncode, 0)
 
+    def test_bump_validates_every_spot_before_writing(self):
+        root = self.make_fixture(reference_mentions=6)
+        files = (
+            "Cargo.toml",
+            "packages/laravel-queue/src/RabbitMqServiceProvider.php",
+            "packages/laravel-queue/src/Support/ExtensionConstraint.php",
+            "packages/laravel-queue/composer.json",
+            "docs/reference.md",
+            "README.md",
+        )
+        before = {rel: (root / rel).read_text() for rel in files}
+        result = self.run_script(root, "_bump", "0.4.0", "0.5.0")
+        self.assertNotEqual(result.returncode, 0)
+        self.assertEqual({rel: (root / rel).read_text() for rel in files}, before)
+
     def test_gates_pass_on_consistent_fixture(self):
         root = self.make_fixture()
         self.assertEqual(self.run_script(root, "_bump", "0.4.0", "0.5.0").returncode, 0)
@@ -233,6 +265,10 @@ class NotesCompleteTest(PrepareFixtureMixin):
 
     def test_fails_without_known_limitations(self):
         root = self.make_changelog("### Fixed\n\n- Something.")
+        self.assertNotEqual(self.run_script(root, "_notes_complete", "0.5.0").returncode, 0)
+
+    def test_fails_when_known_limitations_is_empty(self):
+        root = self.make_changelog("### Fixed\n\n- Something.\n\n### Known limitations")
         self.assertNotEqual(self.run_script(root, "_notes_complete", "0.5.0").returncode, 0)
 
     def test_passes_when_filled(self):
@@ -282,9 +318,25 @@ class PrepareModeTest(PrepareFixtureMixin):
         self.assertIn("- New pool API (#450)", result.stdout)
         self.assertTrue(self.is_clean(repo))
 
+    def test_no_arguments_defaults_to_dry_run(self):
+        repo = self.make_git_repo()
+        result = self.run_prepare(repo)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("dry run: nothing written", result.stdout)
+        self.assertTrue(self.is_clean(repo))
+
+    def test_version_override_works_without_explicit_mode(self):
+        repo = self.make_git_repo()
+        result = self.run_prepare(repo, "--version", "0.6.0")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("0.6.0", result.stdout)
+        self.assertTrue(self.is_clean(repo))
+
     def test_version_override_rejects_malformed(self):
         repo = self.make_git_repo()
-        self.assertNotEqual(self.run_prepare(repo, "--version", "v0.5.0").returncode, 0)
+        result = self.run_prepare(repo, "--version", "v0.5.0")
+        self.assertEqual(result.returncode, 2)
+        self.assertIn("malformed --version", result.stderr)
 
     def test_no_feat_fix_refuses_without_override(self):
         repo = self.make_git_repo(post_tag_subjects=("chore(deps): bump\n",))
@@ -297,7 +349,9 @@ class PrepareModeTest(PrepareFixtureMixin):
         bin_dir = Path(tempfile.mkdtemp())
         self.addCleanup(shutil.rmtree, bin_dir, ignore_errors=True)
         (bin_dir / "rtk").write_text(
-            '#!/bin/sh\nprintf \'rtk %s\\n\' "$*" >> "$STUB_LOG"\nexit ${RTK_EXIT:-0}\n')
+            '#!/bin/sh\nprintf \'rtk %s\\n\' "$*" >> "$STUB_LOG"\n'
+            'case "$*" in "./scripts/test-laravel.sh") exit ${LARAVEL_TEST_EXIT:-0};; esac\n'
+            'exit ${RTK_EXIT:-0}\n')
         (bin_dir / "cargo").write_text(
             '#!/bin/sh\nprintf \'cargo %s\\n\' "$*" >> "$STUB_LOG"\nexit 0\n')
         for name in ("rtk", "cargo"):
@@ -329,6 +383,7 @@ class PrepareModeTest(PrepareFixtureMixin):
         self.assertEqual(result.returncode, 0, result.stderr)
         stub_calls = log.read_text()
         self.assertIn("rtk ./scripts/check.sh", stub_calls)
+        self.assertIn("rtk ./scripts/test-laravel.sh", stub_calls)
         self.assertIn("cargo update -w", stub_calls)
         self.assertIn('version = "0.5.0"', (repo / "Cargo.toml").read_text())
         self.assertFalse(self.is_clean(repo))  # edits left uncommitted for review
@@ -344,6 +399,19 @@ class PrepareModeTest(PrepareFixtureMixin):
             "--no-pr",
         )
         self.assertNotEqual(result.returncode, 0)
+
+    def test_no_pr_fails_when_laravel_constraint_tests_fail(self):
+        repo = self.make_git_repo()
+        log = self.make_stub_log()
+        bin_dir = self.make_stub_bin()
+        result = self.run_prepare_env(
+            repo,
+            {"PATH": f"{bin_dir}:{os.environ['PATH']}", "STUB_LOG": str(log),
+             "LARAVEL_TEST_EXIT": "1"},
+            "--no-pr",
+        )
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("rtk ./scripts/test-laravel.sh", log.read_text())
 
     def test_commit_body_conventional_lines_are_not_commit_subjects(self):
         # A `feat:` line inside a commit BODY must not trigger a minor bump or
@@ -398,12 +466,15 @@ class ReleasePrWorkflowTest(unittest.TestCase):
     def test_dispatch_workflow_runs_prepare_and_opens_pr(self):
         workflow = (ROOT / ".github/workflows/release-pr.yml").read_text()
         self.assertIn("workflow_dispatch", workflow)
-        self.assertIn("contents: write", workflow)
-        self.assertIn("pull-requests: write", workflow)
+        self.assertIn("contents: read", workflow)
+        self.assertIn("token: ${{ secrets.RELEASE_PR_TOKEN }}", workflow)
         self.assertIn("fetch-depth: 0", workflow)
         self.assertIn("scripts/prepare-release.sh --ci", workflow)
         self.assertIn("chore(release): Prepare", workflow)
         self.assertIn("gh pr create", workflow)
+        self.assertIn("secrets.RELEASE_PR_TOKEN", workflow)
+        self.assertIn('"chore(release): Prepare" in:title', workflow)
+        self.assertIn("if ! open_release_prs=$(gh pr list", workflow)
         self.assertIn("release-pr", workflow)
         self.assertIn("concurrency", workflow)
 
@@ -455,10 +526,15 @@ class ReleaseTagWorkflowTest(unittest.TestCase):
 
 
 class WatchReleaseScriptTest(unittest.TestCase):
-    def test_install_images_run_is_watched_by_tag_not_main(self):
+    def test_runs_are_correlated_to_tag_sha_and_manual_images_runs_are_supported(self):
         script = (ROOT / "scripts/watch-release.sh").read_text()
-        self.assertIn('wait_for_run "install-images.yml" "${TAG}"', script)
-        self.assertNotIn('"install-images.yml" "main"', script)
+        self.assertIn("headSha", script)
+        self.assertIn("workflow_dispatch", script)
+        self.assertIn("--images-run", script)
+        self.assertIn("WATCH_MAX_POLLS", script)
+        workflow = (ROOT / ".github/workflows/install-images.yml").read_text()
+        self.assertIn("run-name:", workflow)
+        self.assertIn("inputs.version", workflow)
 
 
 if __name__ == "__main__":

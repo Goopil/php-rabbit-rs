@@ -10,8 +10,7 @@ on:
   workflow_dispatch:
 
 permissions:
-  contents: write
-  pull-requests: write
+  contents: read
 
 concurrency:
   group: release-pr
@@ -25,12 +24,17 @@ jobs:
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
           fetch-depth: 0
+          token: ${{ secrets.RELEASE_PR_TOKEN }}
 
       - name: Refuse if a release PR is already open
         env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_TOKEN: ${{ secrets.RELEASE_PR_TOKEN }}
         run: |
-          if [[ -n "$(gh pr list --state open --search 'chore(release): Prepare in:title' --json number --jq '.[].number')" ]]; then
+          if ! open_release_prs=$(gh pr list --state open --search '"chore(release): Prepare" in:title' --json number --jq '.[].number'); then
+            echo "::error::Unable to check for an existing release PR; refusing to prepare another release."
+            exit 1
+          fi
+          if [[ -n "${open_release_prs}" ]]; then
             echo "::error::A release PR is already open — finish or close it before preparing another release."
             exit 1
           fi
@@ -54,7 +58,7 @@ jobs:
 
       - name: Open the release PR
         env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_TOKEN: ${{ secrets.RELEASE_PR_TOKEN }}
           VERSION: ${{ steps.prepare.outputs.version }}
         run: |
           grep -v '^PR_VERSION=' "${RUNNER_TEMP}/pr-stdout.txt" > "${RUNNER_TEMP}/pr-body.md"
