@@ -6,6 +6,14 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 Releases `v0.0.1` and `v0.0.2` predate this changelog; their tags remain available in the repository.
 
+## [Unreleased]
+
+### Added
+
+- Opt-in `ttl_reliable` delayed delivery with bounded quorum buckets and a
+  local subscription pause for failed delayed releases. This mode requires
+  compatible broker policies and an operator-managed recovery procedure.
+
 ## [0.5.0] - 2026-12-31
 
 ### Added
@@ -21,12 +29,6 @@ Releases `v0.0.1` and `v0.0.2` predate this changelog; their tags remain availab
   version-pinned tags), built over the NTS 8.6 bases.
 - PHP 8.6 full-integration leg in the functional matrix: the Rust and
   Laravel integration suites run on glibc x86_64 PHP 8.6 on every commit.
-
-### Added
-
-- Opt-in `ttl_reliable` delayed delivery with bounded quorum buckets and a
-  local subscription pause for failed delayed releases. This mode requires
-  compatible broker policies and an operator-managed recovery procedure.
 
 ### Fixed
 
