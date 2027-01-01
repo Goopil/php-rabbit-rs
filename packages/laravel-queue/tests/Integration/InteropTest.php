@@ -7,7 +7,7 @@ beforeEach(function () {
     $queueName = getenv('RABBIT_RS_INTEROP_QUEUE');
     $payload = getenv('RABBIT_RS_INTEROP_PAYLOAD');
 
-    if (! extension_loaded('rabbit_rs') || ! is_string($direction) || ! is_string($queueName) || ! is_string($payload)) {
+    if (extension_loaded('rabbit_rs') === false || is_string($direction) === false || is_string($queueName) === false || is_string($payload) === false) {
         skip('the Rust/PHP transport bridge is only enabled by the integration gate');
     }
 
@@ -23,7 +23,7 @@ beforeEach(function () {
 });
 
 afterEach(function () {
-    if (isset($this->pool) && ! $this->pool->stats()['closed']) {
+    if (isset($this->pool) && (bool) $this->pool->stats()['closed'] === false) {
         $this->pool->close();
     }
 });
@@ -41,7 +41,7 @@ it('publishes with the real PHP driver for Rust to consume', function () {
         'http://localhost:15672/api/queues/'.rawurlencode(ORDERS_VHOST).'/'.urlencode($this->queueName).'/get',
         json_encode([
             'count' => 1,
-            'ackmode' => 'ack_requeue_true',
+            'ackmode' => 'ack_requeue_false',
             'encoding' => 'auto',
             'truncate' => 50000,
         ], JSON_THROW_ON_ERROR),
