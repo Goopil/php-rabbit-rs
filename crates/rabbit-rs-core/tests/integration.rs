@@ -1643,19 +1643,18 @@ mod integration {
         pool.close().await.expect("close");
     }
 
-    /// Finds the lab container backing `localhost:5672` (the compose project
-    /// `rabbitrs` names its node `rabbitrs-rabbitmq-1`, with profile-dependent
-    /// variants). The project prefix keeps the restart and
-    /// permission-restoration steps away from any other Compose project's
-    /// broker that happens to run on this machine.
+    /// Finds the lab container backing `localhost:5672`. Selecting on the
+    /// published port keeps restarts and permission restoration on the broker
+    /// the tests actually reach, whatever other Rabbit RS clones or Compose
+    /// projects run on the machine.
     fn lab_rabbitmq_container() -> String {
         let output = std::process::Command::new("docker")
-            .args(["ps", "--format", "{{.Names}}"])
+            .args(["ps", "--filter", "publish=5672", "--format", "{{.Names}}"])
             .output()
             .expect("docker must be available for the lab integration tests");
         String::from_utf8_lossy(&output.stdout)
             .lines()
-            .filter(|name| name.starts_with("rabbitrs") && name.contains("rabbitmq-1"))
+            .filter(|name| name.contains("rabbitmq-1"))
             .max_by_key(|name| name.len())
             .expect(
                 "lab RabbitMQ node 1 must be running; start the lab with scripts/lab-up.sh with-plugin",

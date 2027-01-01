@@ -5,7 +5,7 @@ use std::time::Duration;
 
 use bytes::Bytes;
 use rabbit_rs_core::client::ClientPool;
-use rabbit_rs_core::config::ValidatedConfig;
+use rabbit_rs_core::config::{TopologyMode, ValidatedConfig};
 use rabbit_rs_core::consumer::APPLICATION_ATTEMPTS_HEADER;
 #[cfg(feature = "test-support")]
 use rabbit_rs_core::publisher::PublisherConfig;
@@ -112,6 +112,17 @@ impl RabbitRsDriver {
             .await
     }
 
+    /// Whether a delayed release of a delivery from `queue` can route at
+    /// expiry: on the default exchange a queue is only implicitly bound
+    /// under its own name, so a foreign routing key dead-letters into
+    /// nothing regardless of topology mode. Named-exchange routes bind
+    /// through the subscription's compiled route.
+    fn delay_route_reachable(&self, queue: &str) -> bool {
+        self.config.routes().get(queue).is_none_or(|route| {
+            !(route.exchange.is_empty() && route.routing_key.replace("{queue}", queue) != queue)
+        })
+    }
+
     /// Resolves the publish destination and broker for a queue.
     ///
     /// Queues beyond the configured default publish through the AMQP default
@@ -172,20 +183,30 @@ impl laravel::queue::Driver for RabbitRsDriver {
     async fn push(&self, queue: &str, payload: String, delay: Duration) -> laravel::Result<()> {
         // A delayed push is confirmed into a TTL delay bucket before it
         // reaches its destination, so nothing checks it on the wire and an
-        // unreachable destination drops the job at expiry. Two destinations
-        // are unreachable: a queue with no route at all, and a
-        // default-exchange route whose routing key is not the queue's own
-        // name (a queue is only implicitly bound to the default exchange
-        // under its name, and core declares no default-exchange bindings).
-        // Immediate pushes stay permissive — core's mandatory returns make
-        // them fail loudly.
+        // unreachable destination drops the job at expiry. Immediate pushes
+        // stay permissive — core's mandatory returns make them fail loudly.
         if delay > Duration::ZERO {
+            let route = self.config.routes().get(queue);
             // A route on the default exchange is only reachable when the
-            // effective routing key is the queue's own name.
-            let unroutable = self.config.routes().get(queue).is_none_or(|route| {
+            // effective routing key is the queue's own name (a queue is only
+            // implicitly bound to the default exchange under its name).
+            let unroutable = route.is_none_or(|route| {
                 route.exchange.is_empty() && route.routing_key.replace("{queue}", queue) != queue
             });
-            if unroutable {
+            // In declare mode core builds queue declarations exclusively
+            // from subscriptions, so a route without a matching subscription
+            // on the route's broker has no destination queue to dead-letter
+            // into at expiry. Observe mode leaves the topology to the
+            // operator.
+            let undeclared = route.is_some_and(|route| {
+                self.config.topology_mode() == TopologyMode::Declare
+                    && !self.config.worker_profiles().iter().any(|worker| {
+                        worker.subscriptions.iter().any(|subscription| {
+                            subscription.queue == queue && subscription.broker == route.broker
+                        })
+                    })
+            });
+            if unroutable || undeclared {
                 return Err(DriverError::settings(
                     "queue",
                     format!(
@@ -260,11 +281,13 @@ impl laravel::queue::Driver for RabbitRsDriver {
         if std::str::from_utf8(&delivery.payload).is_err() {
             return Err(crate::reserve::poison_payload(&delivery).into());
         }
+        let delay_route_reachable = self.delay_route_reachable(delivery.subscription.as_str());
         Ok(Some(crate::job::RabbitRsJob::new(
             delivery,
             handle,
             self.max_release_delay,
             self.max_attempts,
+            delay_route_reachable,
         )))
     }
 

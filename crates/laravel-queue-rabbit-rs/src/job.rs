@@ -24,6 +24,10 @@ pub struct RabbitRsJob {
     max_release_delay: Option<Duration>,
     /// Attempt cap the consumer config hands to core; `None` when unlimited.
     max_attempts: Option<u32>,
+    /// Whether a delayed release of this delivery can route at expiry: the
+    /// subscription's route on the default exchange with a foreign routing
+    /// key dead-letters into nothing.
+    delay_route_reachable: bool,
 }
 
 impl std::fmt::Debug for RabbitRsJob {
@@ -44,6 +48,7 @@ impl RabbitRsJob {
         consumer: ConsumerHandle,
         max_release_delay: Option<Duration>,
         max_attempts: Option<u32>,
+        delay_route_reachable: bool,
     ) -> Self {
         let payload = String::from_utf8_lossy(&delivery.payload).into_owned();
         Self {
@@ -54,6 +59,7 @@ impl RabbitRsJob {
             consumer,
             max_release_delay,
             max_attempts,
+            delay_route_reachable,
         }
     }
 }
@@ -140,6 +146,24 @@ impl laravel::queue::ReservedJob for RabbitRsJob {
             )
             .into());
         }
+        // A delayed release routes through the subscription's compiled route:
+        // on the default exchange a foreign routing key dead-letters into
+        // nothing, and core acks the original once the bucket publication
+        // confirms — the job would drop at expiry under a `Held` report.
+        // Refuse up front, in any topology mode (no binding to a foreign key
+        // can exist on the default exchange).
+        if delay > Duration::ZERO && !self.delay_route_reachable {
+            return Err(DriverError::new(
+                "release",
+                format!(
+                    "delayed release of queue {queue:?} has no reachable destination: the \
+                     subscription routes the default exchange under a foreign routing key — \
+                     delete the job or use the queue's own name as the routing key",
+                    queue = self.queue,
+                ),
+            )
+            .into());
+        }
         // A delayed release at the attempt cap makes core republish attempt
         // cap+1 and settle THIS delivery terminally (ack-and-drop without a
         // dead-letter queue) after the command was already accepted — the
@@ -155,8 +179,7 @@ impl laravel::queue::ReservedJob for RabbitRsJob {
                 format!(
                     "delayed release at attempt {attempts} would exceed the configured max \
                      attempts ({maximum}); core would settle the delivery terminally — delete \
-                     the job, release without a delay, or raise consumer.max_attempts in the \
-                     settings",
+                     the job or raise consumer.max_attempts in the settings",
                     attempts = self.attempts,
                     maximum = self.max_attempts.expect("checked above"),
                 ),

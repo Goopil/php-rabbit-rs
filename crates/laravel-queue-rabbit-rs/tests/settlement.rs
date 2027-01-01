@@ -172,6 +172,57 @@ async fn delayed_release_at_the_attempt_limit_fails_explicitly() {
 }
 
 #[tokio::test(start_paused = true)]
+async fn delayed_release_to_an_unreachable_default_exchange_key_is_refused() {
+    let config = laravel_queue_rabbit_rs::RabbitMqSettings {
+        routing_key: Some("jobs.key".to_owned()),
+        ..common::settings()
+    }
+    .compile()
+    .expect("valid settings");
+    let transport = Arc::new(MockTransport::default());
+    let driver =
+        laravel_queue_rabbit_rs::RabbitRsDriver::connect_with_transport(config, transport.clone());
+    transport.keep_delivery_stream_open();
+    transport.push_delivery(Ok(scripted_delivery(1, 1)));
+    let job = driver
+        .reserve(&["jobs".to_owned()])
+        .await
+        .expect("reserve succeeds")
+        .expect("a job is available");
+
+    // A queue is implicitly bound to the default exchange under its own name
+    // only: the delayed release dead-letters to `jobs.key`, which nothing
+    // declares, and core acks THIS delivery once the bucket publication
+    // confirms — the retry would drop at expiry under a `Held` report. The
+    // driver must refuse up front.
+    let error = job
+        .release(Duration::from_secs(5))
+        .await
+        .expect_err("a delayed release to an unreachable key must fail explicitly");
+
+    assert!(
+        error.to_string().contains("no reachable destination"),
+        "error must name the unreachable destination: {error}"
+    );
+    assert!(
+        !transport.operations().iter().any(|operation| matches!(
+            operation,
+            TransportOperation::Reject { .. } | TransportOperation::Publish(_)
+        )),
+        "a refused release must not settle or republish anything: {:?}",
+        transport.operations()
+    );
+
+    // An immediate release is a requeue on the delivery's own channel; it
+    // stays allowed.
+    let reservation = job
+        .release(Duration::ZERO)
+        .await
+        .expect("an immediate release still settles");
+    assert_eq!(reservation, Reservation::Held);
+}
+
+#[tokio::test(start_paused = true)]
 async fn release_within_buckets_uses_delayed_release() {
     let (driver, job, transport) = reserved_job().await;
     drop(driver);

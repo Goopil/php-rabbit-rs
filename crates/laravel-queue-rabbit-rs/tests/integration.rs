@@ -93,18 +93,17 @@ mod lab {
         }
     }
 
-    /// Finds the lab container backing `localhost:5672`. The compose project
-    /// prefix (`rabbitrs`, pinned in `lab/rabbitmq/compose.yaml`) keeps the
-    /// restart step away from any other Compose project's broker that happens
-    /// to run on this machine.
+    /// Finds the lab container backing `localhost:5672`. Selecting on the
+    /// published port keeps the restart step on the broker the tests actually
+    /// reach, whatever other Rabbit RS clones run on the machine.
     fn rabbitmq_container() -> String {
         let output = std::process::Command::new("docker")
-            .args(["ps", "--format", "{{.Names}}"])
+            .args(["ps", "--filter", "publish=5672", "--format", "{{.Names}}"])
             .output()
             .expect("docker must be available for the lab integration tests");
         String::from_utf8_lossy(&output.stdout)
             .lines()
-            .filter(|name| name.starts_with("rabbitrs") && name.contains("rabbitmq-1"))
+            .filter(|name| name.contains("rabbitmq-1"))
             .max_by_key(|name| name.len())
             .expect("a lab `RabbitMQ` node 1 must be running; start the lab with scripts/lab-up.sh")
             .to_owned()
@@ -121,7 +120,7 @@ async fn push_reserve_delete_happy_path() {
     driver
         .push(
             &queue,
-            r#"{"job":"App\Jobs\Ship","data":{"id":7}}"#.to_owned(),
+            r#"{"job":"App\\Jobs\\Ship","data":{"id":7}}"#.to_owned(),
             Duration::ZERO,
         )
         .await
