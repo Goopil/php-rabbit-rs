@@ -8,7 +8,7 @@ beforeEach(function () {
     $payload = getenv('RABBIT_RS_INTEROP_PAYLOAD');
 
     if (extension_loaded('rabbit_rs') === false || is_string($direction) === false || is_string($queueName) === false || is_string($payload) === false) {
-        skip('the Rust/PHP transport bridge is only enabled by the integration gate');
+        $this->markTestSkipped('the Rust/PHP transport bridge is only enabled by the integration gate');
     }
 
     grantRabbitRsConfigure();
@@ -30,7 +30,7 @@ afterEach(function () {
 
 it('publishes with the real PHP driver for Rust to consume', function () {
     if (getenv('RABBIT_RS_INTEROP_DIRECTION') !== 'publish') {
-        skip('not the PHP publish leg');
+        $this->markTestSkipped('not the PHP publish leg');
     }
 
     $this->queue->pushRaw($this->payload, $this->queueName);
@@ -58,7 +58,7 @@ it('publishes with the real PHP driver for Rust to consume', function () {
 
 it('consumes a Rust publication with the real PHP driver', function () {
     if (getenv('RABBIT_RS_INTEROP_DIRECTION') !== 'consume') {
-        skip('not the PHP consume leg');
+        $this->markTestSkipped('not the PHP consume leg');
     }
 
     $job = $this->queue->pop();

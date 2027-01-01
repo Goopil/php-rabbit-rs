@@ -4,7 +4,7 @@
 
 The original review was a static inspection of PR #458 at commit `e84849b7f3be026fd629d9014f28779ca0702d97`. Its failure scenarios were hypotheses derived from code and configuration, not broker incidents reproduced at that time. The changes and tests below were applied to the PR worktree after reconciling its design with the current core behavior.
 
-Mock-transport tests now reproduce the settlement, retry, routing, source-generation, and invalid-payload contracts. No real RabbitMQ failure, PHP/Rust interop leg, integration-lab restart, or CodSpeed benchmark has been run as part of this hardening pass.
+Mock-transport tests now reproduce the settlement, retry, routing, source-generation, and invalid-payload contracts. Real-broker fault scenarios and comparable CodSpeed benchmarks remain outstanding; the CI interop run described below was partial.
 
 ## Findings and disposition
 
@@ -54,7 +54,7 @@ For non-UTF-8 payloads, the driver does not issue a reject. It records a suspend
 
 **Disposition:** The interop test now invokes the real PHP queue driver in both directions when `scripts/test-integration.sh` provides PHP and the extension. It covers raw JSON transport and explicitly checks that a PHP raw publish can omit the Rust attempts header; it does not claim that a PHP-serialized object is executable by Rust or vice versa. The integration restart helper requires the expected `rabbitrs` Compose project, RabbitMQ service label, and host port before restart or permission changes.
 
-The PHP interop process and Docker restart path have compiled but have not been executed against an identified isolated lab in this pass.
+The isolated CI lab exercised the integration suite and both PHP interop directions, but the interop suite failed because the inactive direction called an undefined `skip()` function. The intended PHP-side checks passed, although the PHP-to-Rust test could not complete its Rust reservation after that failure. The skip mechanism was corrected and the complete suite must be rerun.
 
 After rebasing onto `main`, the integration runner was corrected to execute Pest from the Laravel package directory. A focused runner test reproduces and checks this working-directory requirement without starting Docker.
 
@@ -64,5 +64,5 @@ After rebasing onto `main`, the integration runner was corrected to execute Pest
 - The isolated integration-runner working-directory test passed after reproducing the failure before the fix.
 - Focused Rust core tests: 527 passed, 2 ignored. Laravel Rust driver tests: 47 passed.
 - Rust integration and interop targets: compiled with the `integration` feature using `--no-run`. `php -l` passed for `packages/laravel-queue/tests/Integration/InteropTest.php`; `bash -n` passed for `scripts/test-integration.sh`; `git diff --check` passed.
-- The RabbitMQ lab and PHP bridge were not executed. The local Docker inspection found host port `5672` owned by a different Compose project, so the integration script was not launched and no container was restarted or reconfigured.
+- The local RabbitMQ lab and PHP bridge were not executed: host port `5672` belonged to a different Compose project. The isolated CI lab passed the Rust integration and Laravel Rust driver suites, then found the interop skip error described above; the complete integration gate must be rerun.
 - CodSpeed comparisons and broker fault scenarios remain unexecuted locally. The machine had approximately 2 GB free and no optimized benchmark build, so compiling two comparable benchmark runs was not attempted. Re-run the bridge and integration suite on an isolated, identified `rabbitrs` lab before claiming real-broker compatibility; compare benchmarks only on comparable hardware.
