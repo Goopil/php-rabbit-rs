@@ -1,0 +1,77 @@
+name: Release tag
+
+# Tags main automatically when a release-preparation commit lands:
+# either the squash-merge of the release PR (title kept as the commit
+# subject, with GitHub's " (#NNN)" suffix) or a direct commit with the
+# same message. Tagging triggers the unchanged release.yml pipeline.
+# See docs/plans/2026-12-31-release-automation-design.md.
+
+on:
+  push:
+    branches: [main]
+
+permissions:
+  contents: write
+
+jobs:
+  tag:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout (full history, tags needed by the safety checks)
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          fetch-depth: 0
+          # The tag push must authenticate with MIRROR_TOKEN only: a persisted
+          # GITHUB_TOKEN header would re-trigger the workflows recursion guard.
+          persist-credentials: false
+
+      - name: Tag the release if this push is a release merge
+        env:
+          HEAD_MESSAGE: ${{ github.event.head_commit.message }}
+          MIRROR_TOKEN: ${{ secrets.MIRROR_TOKEN }}
+        run: |
+          readonly RELEASE_RE='^chore\(release\): Prepare ([0-9]+\.[0-9]+\.[0-9]+) distribution( \([#][0-9]+\))?$'
+          FIRST_LINE=$(head -n1 <<<"${HEAD_MESSAGE}")
+          if ! [[ "${FIRST_LINE}" =~ ${RELEASE_RE} ]]; then
+            echo "OK: not a release commit — nothing to tag."
+            exit 0
+          fi
+          VERSION="${BASH_REMATCH[1]}"
+
+          CARGO_VERSION=$(grep '^version' Cargo.toml | head -1 | cut -d'"' -f2)
+          if [[ "${CARGO_VERSION}" != "${VERSION}" ]]; then
+            echo "::error::Release commit announces ${VERSION} but Cargo.toml is ${CARGO_VERSION}."
+            exit 1
+          fi
+
+          if git rev-parse -q --verify "refs/tags/v${VERSION}" > /dev/null; then
+            echo "::error::Tag v${VERSION} already exists."
+            exit 1
+          fi
+
+          LAST_TAG=$(git describe --tags --abbrev=0 --exclude='*rc*' 2>/dev/null || true)
+          if [[ -z "${LAST_TAG}" ]]; then
+            echo "::error::No previous release tag found."
+            exit 1
+          fi
+          if ! awk -v a="${VERSION}" -v b="${LAST_TAG#v}" 'BEGIN {
+              split(a, x, "."); split(b, y, ".")
+              for (i = 1; i <= 3; i++) {
+                  if (x[i] + 0 > y[i] + 0) exit 0
+                  if (x[i] + 0 < y[i] + 0) exit 1
+              }
+              exit 1
+          }'; then
+            echo "::error::${VERSION} is not strictly greater than ${LAST_TAG}."
+            exit 1
+          fi
+
+          if [[ -z "${MIRROR_TOKEN}" ]]; then
+            echo "::error::MIRROR_TOKEN is not configured: a tag pushed with GITHUB_TOKEN does not trigger other workflows (recursion guard), so release.yml would never start. Push the tag manually: git tag v${VERSION} && git push origin v${VERSION}."
+            exit 1
+          fi
+          bash scripts/prepare-release.sh _notes_complete "${VERSION}"
+
+          git tag "v${VERSION}"
+          git push "https://x-access-token:${MIRROR_TOKEN}@github.com/${GITHUB_REPOSITORY}.git" "v${VERSION}"
+          echo "OK: tagged v${VERSION} — release.yml takes over."

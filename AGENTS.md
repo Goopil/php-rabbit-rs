@@ -27,6 +27,8 @@ The delivery contract is at-least-once: silent loss is unacceptable, while dupli
 - `benchmarks/`: PHP benchmark suite with AbstractBenchmark pattern, 4 drivers, 3 scenarios.
 - `composer.json`: PIE package metadata for `rabbit-rs/native`.
 - `scripts/check.sh`: Rust quality gate (fmt + clippy + nextest + composer validate).
+- `scripts/prepare-release.sh`: release preparation (version inference, prevalidated six-spot bump, CHANGELOG generation, gates); defaults to `--dry-run`, with `--no-pr|--ci` modes.
+- `scripts/watch-release.sh`: watch `release.yml` and `install-images.yml` by tag SHA; supports explicit run IDs for version-checked manual recovery.
 - `scripts/coverage.sh`: local coverage orchestrator (Rust + PHP ext + Laravel).
 - `scripts/lib-extension.sh`: shared helpers for building and loading ext-rabbit_rs in test scripts.
 - `scripts/test-laravel.sh`: run Laravel Pest tests (Unit + Feature without extension, Integration with extension).
@@ -115,12 +117,13 @@ The delivery contract is at-least-once: silent loss is unacceptable, while dupli
 - Codecov receives LCOV + JUnit from the rust job, LCOV from the php-ext job, and Clover + JUnit from the laravel job. SonarCloud analysis comes from the SonarCloud GitHub App (automatic analysis on project `Goopil_php-rabbit-rs`, key aligned with the repo `Goopil/php-rabbit-rs`) — CI-based Sonar analysis was removed because automatic analysis and CI-based analysis are mutually exclusive; SonarCloud therefore does not receive coverage reports (Codecov still does).
 - `cargo-deny` runs in CI (`deny` job) with config in `deny.toml`. Checks advisories (RUSTSEC), licenses, bans, and sources.
 - Clippy SARIF is generated in CI (`clippy-sarif` job) via the `clippy-sarif` crate and uploaded to GitHub Code Scanning.
-- Required GitHub secrets: `CODECOV_TOKEN`. (`SONAR_TOKEN` is no longer used by CI.)
+- Required GitHub secrets: `CODECOV_TOKEN`, `RELEASE_PR_TOKEN` (repository-scoped Contents read/write + Pull requests read/write for the Release PR workflow). (`SONAR_TOKEN` is no longer used by CI.)
 
 ## Release Process
 
 Full walkthrough: `docs/release-process.md` (walked and validated on v0.4.0, 2026-12-20). The rules below are hard gates enforced by `.github/workflows/release.yml`'s `create-release` job — a tag that fails one is dead: delete the tag, fix, re-tag.
 
+- **Default path:** dispatch the Release PR workflow (`release-pr.yml`) — `scripts/prepare-release.sh` infers the version from conventional commits, bumps the six places, generates the CHANGELOG section and opens the PR; squash-merge it and `release-tag.yml` tags `main` automatically. `RELEASE_PR_TOKEN` is required for branch push and PR creation; local `--no-pr` runs both the quality gate and Laravel Unit + Feature suite. `scripts/watch-release.sh X.Y.Z [--release-run ID] [--images-run ID]` matches automatic runs to the tag SHA and validates manual image runs by version. The manual path (six-spot bump + `git tag && git push`) remains the documented fallback.
 - Bump the version atomically in all six places or the tag is rejected: `Cargo.toml` `[workspace.package] version`, `Cargo.lock` (via `cargo update -w`), `EXTENSION_CONSTRAINT` in `packages/laravel-queue/src/RabbitMqServiceProvider.php` (`^X.Y.Z`, gate: constraint↔Cargo), its docblock in `Support/ExtensionConstraint.php`, `packages/laravel-queue/composer.json` suggest text, and the `^X.Y.Z`-style constraint mentions in `docs/reference.md`.
 - `Cargo.toml` version MUST equal the git tag (gate "Verify Cargo.toml version matches tag"). There is no partial release: extension and Laravel bridge ship in lockstep.
 - The release notes come from the CHANGELOG: add `## [X.Y.Z] - YYYY-MM-DD` (exact format — `scripts/release-notes.sh` fails on missing/empty) with `### Added/Fixed/Changed` and a `### Known limitations` subsection. Never write notes in the GitHub UI and never pre-create the release: the workflow creates the draft itself (`gh release create --draft`) and publishes it.
