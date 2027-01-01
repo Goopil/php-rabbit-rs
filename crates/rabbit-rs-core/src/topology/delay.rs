@@ -57,22 +57,15 @@ pub enum DelayStrategy {
 impl DelayStrategy {
     /// Compiles the delay strategy a pool resolves from its configuration.
     ///
-    /// Plugin and auto modes always resolve to [`DelayStrategy::Plugin`]; a TTL
-    /// configuration whose bucket compilation fails falls back to the plugin
-    /// strategy, matching the recovery coordinator's publisher fallback.
-    ///
-    /// # Panics
-    ///
-    /// Panics if a validated reliable TTL configuration violates its invariants.
+    /// Plugin and auto modes always resolve to [`DelayStrategy::Plugin`].
     #[must_use]
     pub fn compile(config: &ValidatedConfig) -> Self {
         let delay = config.delay();
         match delay.mode {
             DelayMode::Plugin | DelayMode::Auto => Self::Plugin,
-            DelayMode::Ttl => TtlBucketPlan::compile(delay).map_or(Self::Plugin, Self::TtlBuckets),
-            DelayMode::TtlReliable => Self::TtlBuckets(
-                TtlBucketPlan::compile(delay).expect("validated reliable delay config"),
-            ),
+            DelayMode::Ttl | DelayMode::TtlReliable => {
+                Self::TtlBuckets(TtlBucketPlan::from_valid_delay(delay))
+            }
         }
     }
 }
@@ -92,14 +85,19 @@ impl TtlBucketPlan {
     /// Returns a permanent error for an empty, zero or oversized bucket set.
     pub fn compile(config: &DelayConfig) -> Result<Self, DelayError> {
         Config::validate_delay(config).map_err(|error| DelayError::new(error.to_string()))?;
+        Ok(Self::from_valid_delay(config))
+    }
+
+    // Called only after Config::validate_delay, including through ValidatedConfig.
+    fn from_valid_delay(config: &DelayConfig) -> Self {
         let mut buckets = config.buckets.clone();
         buckets.sort_unstable();
         buckets.dedup();
-        Ok(Self {
+        Self {
             buckets,
             expiry_margin: config.queue_expiry_margin.max(Duration::from_millis(1)),
             reliable: config.reliable.clone(),
-        })
+        }
     }
 
     /// Selects the first bucket that cannot deliver before the requested delay.
