@@ -6,6 +6,21 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 Releases `v0.0.1` and `v0.0.2` predate this changelog; their tags remain available in the repository.
 
+## [0.6.0](https://github.com/Goopil/php-rabbit-rs/compare/v0.5.0...v0.6.0) (2027-01-01)
+
+
+### Features
+
+* **release:** automate release PRs with Release Please ([#461](https://github.com/Goopil/php-rabbit-rs/issues/461)) ([d0504d6](https://github.com/Goopil/php-rabbit-rs/commit/d0504d6e2ac99ff196278dd234cffc24f9a06405))
+* **release:** Automate the release-PR pipeline ([#454](https://github.com/Goopil/php-rabbit-rs/issues/454)) ([a585a4b](https://github.com/Goopil/php-rabbit-rs/commit/a585a4baa33ae42e3a83b28284e0ce6a25b60bcb))
+
+
+### Bug Fixes
+
+* **release:** address automation review findings ([#460](https://github.com/Goopil/php-rabbit-rs/issues/460)) ([32d0c56](https://github.com/Goopil/php-rabbit-rs/commit/32d0c567609f5d7ea620ef9aaa6392635121fdad))
+* **release:** make Known limitations optional ([#463](https://github.com/Goopil/php-rabbit-rs/issues/463)) ([78a23a9](https://github.com/Goopil/php-rabbit-rs/commit/78a23a98b83e2f183fb3b584672c4ae5ebfd9b1d))
+* **release:** Point split-laravel at the canonical mirror name ([#459](https://github.com/Goopil/php-rabbit-rs/issues/459)) ([47fdef8](https://github.com/Goopil/php-rabbit-rs/commit/47fdef891c8a71d7e0f38b93854c070fc0073ed0)), refs [#395](https://github.com/Goopil/php-rabbit-rs/issues/395)
+
 ## [0.5.0] - 2026-12-31
 
 ### Added
