@@ -404,6 +404,14 @@ jobs:
       - name: Check docs coherence
         run: ./scripts/check-docs.sh
 
+      - name: Check release version references
+        run: python3 scripts/check-release-references.py
+
+      - name: Check release note completeness
+        run: |
+          VERSION=$(python3 -c 'import json; print(json.load(open(".release-please-manifest.json"))["."])')
+          bash scripts/release-notes.sh --check-complete "${VERSION}" CHANGELOG.md > /dev/null
+
       - name: Check release distribution metadata
         run: python3 -m unittest discover -s scripts/tests
 

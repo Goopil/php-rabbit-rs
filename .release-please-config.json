@@ -1,0 +1,14 @@
+{
+  "$schema": "https://raw.githubusercontent.com/googleapis/release-please/main/schemas/config.json",
+  "bump-minor-pre-major": true,
+  "include-component-in-tag": false,
+  "label": "autorelease: pending",
+  "release-label": "autorelease: tagged",
+  "pull-request-title-pattern": "chore(release): Prepare ${version} distribution",
+  "packages": {
+    ".": {
+      "release-type": "simple",
+      "version-file": "version.txt"
+    }
+  }
+}
