@@ -47,6 +47,18 @@ class InferVersionTest(unittest.TestCase):
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual(result.stdout.strip(), "0.6.0")
 
+    def test_lowercase_reference_trailer_preserves_breaking_footer_across_commits(self):
+        bodies = (
+            "@@@rabbit-rs-commit@@@\nfix: Remove old API\n\n"
+            "BREAKING CHANGE: remove the old pool method\n"
+            "Callers must use the new builder instead.\n\nrefs: #123\n"
+            "@@@rabbit-rs-commit@@@\nfix: Correct another issue\n"
+        )
+        result = self.run_infer(
+            "0.5.0", "fix: Remove old API\nfix: Correct another issue\n", bodies)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(result.stdout.strip(), "0.6.0")
+
     def test_breaking_change_bumps_major_after_one(self):
         result = self.run_infer("1.2.3", "fix!: Remove old API\n")
         self.assertEqual(result.returncode, 0, result.stderr)
@@ -279,11 +291,12 @@ class NotesCompleteTest(PrepareFixtureMixin):
 
 
 class PrepareModeTest(PrepareFixtureMixin):
-    def make_git_repo(self, post_tag_subjects=("feat: New pool API (#450)\n", "docs: x\n")):
+    def make_git_repo(self, post_tag_subjects=("feat: New pool API (#450)\n", "docs: x\n"),
+                      reference_mentions=5):
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
         repo = Path(tmp.name)
-        root = self.make_fixture()
+        root = self.make_fixture(reference_mentions=reference_mentions)
         shutil.copytree(root, repo, dirs_exist_ok=True)
         (repo / "CHANGELOG.md").write_text(FIXTURE_CHANGELOG)
         def git(*args):
@@ -413,6 +426,17 @@ class PrepareModeTest(PrepareFixtureMixin):
         self.assertNotEqual(result.returncode, 0)
         self.assertIn("rtk ./scripts/test-laravel.sh", log.read_text())
 
+    def test_release_spot_validation_precedes_changelog_writes_in_write_modes(self):
+        for mode in ("--no-pr", "--ci"):
+            with self.subTest(mode=mode):
+                repo = self.make_git_repo(reference_mentions=6)
+                changelog = repo / "CHANGELOG.md"
+                before = changelog.read_text()
+                result = self.run_prepare(repo, mode)
+                self.assertNotEqual(result.returncode, 0)
+                self.assertEqual(changelog.read_text(), before)
+                self.assertTrue(self.is_clean(repo))
+
     def test_commit_body_conventional_lines_are_not_commit_subjects(self):
         # A `feat:` line inside a commit BODY must not trigger a minor bump or
         # a phantom bullet: only subjects classify (HeyDeer finding).
@@ -458,6 +482,16 @@ class PrepareModeTest(PrepareFixtureMixin):
         result = self.run_prepare(repo, "--dry-run")
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertIn("0.5.0", result.stdout)
+
+    def test_lowercase_trailer_after_breaking_footer_in_earlier_commit(self):
+        repo = self.make_git_repo(post_tag_subjects=(
+            "fix: update pool\n\nBREAKING CHANGE: remove the old API\n"
+            "Use the new API.\n\nrefs: #123\n",
+            "fix: another correction\n",
+        ))
+        result = self.run_prepare(repo, "--dry-run")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("release plan: 0.5.0", result.stdout)
 
 
 class ReleasePrWorkflowTest(unittest.TestCase):

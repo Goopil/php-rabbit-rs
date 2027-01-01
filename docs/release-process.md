@@ -161,9 +161,13 @@ Typical end-to-end duration: 40–60 minutes.
 
 - Watch `release.yml` and `install-images.yml` with
   `scripts/watch-release.sh X.Y.Z [--release-run ID] [--images-run ID]`.
-  Automatic runs are matched to the fetched tag commit and the watcher has
-  a 90-minute default bound per workflow (`WATCH_MAX_POLLS` and
-  `WATCH_POLL_SECONDS` can adjust it). For a manually dispatched
+  Automatic runs are matched to the fetched tag commit; image runs must
+  also have the version-specific run name. Run discovery and completion
+  polling each default to 1,080 attempts with five seconds between attempts
+  (up to 89 minutes 55 seconds of sleeps each). Each workflow can therefore
+  take almost three hours of polling plus GitHub call time; the calls have
+  no deadline imposed by the watcher. `WATCH_MAX_POLLS` and
+  `WATCH_POLL_SECONDS` adjust both limits. For a manually dispatched
   install-images recovery, use
   input `vX.Y.Z` and pass its run ID with `--images-run`; the watcher checks
   the workflow name and version-specific run name even if the run used a

@@ -84,14 +84,14 @@ find_run() {
     local workflow_file="$1" workflow_name="$2" allowed_events="$3" event_filter run_id poll
     case "${allowed_events}" in
         "push") event_filter='.event == "push"' ;;
-        "release workflow_dispatch") event_filter='.event == "release" or .event == "workflow_dispatch"' ;;
+        "release workflow_dispatch") event_filter='(.event == "release" or .event == "workflow_dispatch") and .displayTitle == "Install images '"${TAG}"'"' ;;
         *) fail "unsupported event filter for ${workflow_file}" ;;
     esac
 
     FOUND_RUN_ID=""
     for ((poll = 1; poll <= WATCH_MAX_POLLS; poll++)); do
         if ! run_id=$(gh run list --workflow="${workflow_file}" --limit 100 \
-            --json databaseId,headSha,event,createdAt \
+            --json databaseId,headSha,event,createdAt,displayTitle \
             --jq "[.[] | select(.headSha == \"${EXPECTED_SHA}\" and (${event_filter}))] | sort_by(.createdAt) | last | .databaseId // empty"); then
             fail "could not list ${workflow_name} runs"
         fi

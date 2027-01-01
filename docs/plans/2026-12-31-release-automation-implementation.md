@@ -425,3 +425,10 @@ git commit -m "docs(release): Document the automated release-PR pipeline"
 - [x] Default preparation to dry-run, run Laravel Unit + Feature tests in `--no-pr`, and reject empty Known limitations sections.
 - [x] Match automatic workflow runs to the fetched tag SHA, support explicit version-checked manual image runs, and bound polling.
 - [x] Add focused regression tests and update the release-process guidance and design constraints.
+
+## Additional review corrections (2027-01-01)
+
+- [x] Recognize lowercase trailers without treating commit subjects as footers.
+- [x] Validate release spots before modifying the CHANGELOG in either write mode.
+- [x] Filter image runs by version before selecting the newest matching run.
+- [x] Document the separate discovery and completion polling limits.
