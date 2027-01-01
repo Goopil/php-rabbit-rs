@@ -1,4 +1,9 @@
-# Release Automation Implementation Plan
+# Superseded: Self-Hosted Release Automation Implementation Plan
+
+> This historical implementation plan was superseded on January 1, 2027.
+> The current architecture and implementation status are in
+> [`2027-01-01-release-please-design.md`](2027-01-01-release-please-design.md)
+> and [`2027-01-01-release-please-implementation.md`](2027-01-01-release-please-implementation.md).
 
 > **For agentic workers:** REQUIRED SUB-SKILL: Use superpowers:subagent-driven-development (recommended) or superpowers:executing-plans to implement this plan task-by-task. Steps use checkbox (`- [ ]`) syntax for tracking.
 

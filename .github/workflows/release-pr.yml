@@ -1,69 +1,107 @@
 name: Release PR
 
-# Prepares a release: infers the version from conventional commits, bumps
-# the six release spots, generates the CHANGELOG section and opens the
-# release PR. Merging it triggers release-tag.yml, which tags main and
-# starts the distribution pipeline. See
-# docs/plans/2026-12-31-release-automation-design.md.
-
+# Release Please owns the release PR and version updates. The tag and
+# distribution remain under release-tag.yml and release.yml.
 on:
-  workflow_dispatch:
+  push:
+    branches: [main]
 
 permissions:
   contents: read
 
 concurrency:
-  group: release-pr
+  group: release-automation
   cancel-in-progress: false
 
 jobs:
-  prepare:
+  release-pr:
+    # The release merge is tagged by release-tag.yml. Do not let Release
+    # Please inspect the same commit before that workflow records its tag.
+    if: "${{ github.event.deleted == false && !startsWith(github.event.head_commit.message, 'chore(release): Prepare ') }}"
     runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      pull-requests: read
     steps:
-      - name: Checkout (full history, tags needed by git describe)
+      - name: Check out main
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
           fetch-depth: 0
           token: ${{ secrets.RELEASE_PR_TOKEN }}
 
-      - name: Refuse if a release PR is already open
+      - name: Require the Release PR token
         env:
-          GH_TOKEN: ${{ secrets.RELEASE_PR_TOKEN }}
+          RELEASE_PR_TOKEN: ${{ secrets.RELEASE_PR_TOKEN }}
         run: |
-          if ! open_release_prs=$(gh pr list --state open --search '"chore(release): Prepare" in:title' --json number --jq '.[].number'); then
-            echo "::error::Unable to check for an existing release PR; refusing to prepare another release."
-            exit 1
-          fi
-          if [[ -n "${open_release_prs}" ]]; then
-            echo "::error::A release PR is already open — finish or close it before preparing another release."
+          if [[ -z "${RELEASE_PR_TOKEN}" ]]; then
+            echo "::error::Configure RELEASE_PR_TOKEN with repository Contents and Pull requests read/write permissions."
             exit 1
           fi
 
-      - name: Configure git identity
+      - name: Save editorial notes from the current Release Please PR
+        env:
+          GH_TOKEN: ${{ secrets.RELEASE_PR_TOKEN }}
+          PREVIOUS_CHANGELOG: ${{ runner.temp }}/previous-release-changelog.md
         run: |
+          open_prs=$(gh pr list --base main --state open --limit 100 --json number,title,headRefName,labels)
+          release_prs=$(jq -c '[.[] | select(.title | startswith("chore(release): Prepare "))]' <<<"${open_prs}")
+          count=$(jq 'length' <<<"${release_prs}")
+          if ((count > 1)); then
+            echo "::error::Multiple release PRs are open; resolve the duplicates before continuing."
+            exit 1
+          fi
+          : > "${PREVIOUS_CHANGELOG}"
+          if ((count == 1)); then
+            is_pending=$(jq -r '.[0].labels | map(.name) | index("autorelease: pending") != null' <<<"${release_prs}")
+            if [[ "${is_pending}" != true ]]; then
+              echo "::error::An open legacy release PR exists. Close it or migrate it before Release Please can continue."
+              exit 1
+            fi
+            branch=$(jq -r '.[0].headRefName' <<<"${release_prs}")
+            git fetch origin "refs/heads/${branch}:refs/remotes/origin/release-please-previous"
+            git show refs/remotes/origin/release-please-previous:CHANGELOG.md > "${PREVIOUS_CHANGELOG}"
+          fi
+
+      - name: Create or update the Release Please PR
+        uses: googleapis/release-please-action@a02a34c4d625f9be7cb89156071d8567266a2445 # v4.2.0
+        with:
+          token: ${{ secrets.RELEASE_PR_TOKEN }}
+          config-file: .release-please-config.json
+          manifest-file: .release-please-manifest.json
+          skip-github-release: true
+
+      - name: Preserve editorial notes and private workspace versions
+        env:
+          GH_TOKEN: ${{ secrets.RELEASE_PR_TOKEN }}
+          PREVIOUS_CHANGELOG: ${{ runner.temp }}/previous-release-changelog.md
+        run: |
+          open_prs=$(gh pr list --base main --state open --limit 100 --json number,title,headRefName,labels)
+          release_prs=$(jq -c '[.[] | select([.labels[].name] | index("autorelease: pending"))]' <<<"${open_prs}")
+          count=$(jq 'length' <<<"${release_prs}")
+          if ((count == 0)); then
+            echo "No pending Release Please PR; no branch reconciliation is needed."
+            exit 0
+          fi
+          if ((count != 1)); then
+            echo "::error::Expected one pending Release Please PR, found ${count}."
+            exit 1
+          fi
+
+          branch=$(jq -r '.[0].headRefName' <<<"${release_prs}")
+          git fetch origin "refs/heads/${branch}:refs/remotes/origin/release-please-current"
+          git checkout --force -B "${branch}" refs/remotes/origin/release-please-current
+          python3 scripts/normalize-release-please-workspace.py
+          python3 scripts/release-please-notes.py \
+            --previous "${PREVIOUS_CHANGELOG}" \
+            --changelog CHANGELOG.md
+          python3 scripts/check-release-references.py
+
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-          git config commit.gpgsign false
-
-      - name: Prepare the release
-        run: |
-          bash scripts/prepare-release.sh --ci > "${RUNNER_TEMP}/pr-stdout.txt"
-          VERSION=$(sed -n 's/^PR_VERSION=//p' "${RUNNER_TEMP}/pr-stdout.txt" | tail -1)
-          if [[ -z "${VERSION}" ]]; then
-            echo "::error::prepare-release.sh did not emit PR_VERSION."
-            exit 1
+          git add -- CHANGELOG.md Cargo.lock crates/rabbit-rs-php/zend-link-stubs/Cargo.toml
+          if git diff --cached --quiet; then
+            echo "Release Please branch is already reconciled."
+            exit 0
           fi
-          echo "version=${VERSION}" >> "$GITHUB_OUTPUT"
-        id: prepare
-
-      - name: Open the release PR
-        env:
-          GH_TOKEN: ${{ secrets.RELEASE_PR_TOKEN }}
-          VERSION: ${{ steps.prepare.outputs.version }}
-        run: |
-          grep -v '^PR_VERSION=' "${RUNNER_TEMP}/pr-stdout.txt" > "${RUNNER_TEMP}/pr-body.md"
-          gh pr create \
-            --base main \
-            --head "chore/release-prepare-${VERSION}" \
-            --title "chore(release): Prepare ${VERSION} distribution" \
-            --body-file "${RUNNER_TEMP}/pr-body.md"
+          git commit -m "docs(release): preserve editorial limitations"
+          git push origin "${branch}"

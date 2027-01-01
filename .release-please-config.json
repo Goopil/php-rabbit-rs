@@ -1,0 +1,36 @@
+{
+  "$schema": "https://raw.githubusercontent.com/googleapis/release-please/main/schemas/config.json",
+  "bump-minor-pre-major": true,
+  "include-component-in-tag": false,
+  "label": "autorelease: pending",
+  "release-label": "autorelease: tagged",
+  "pull-request-title-pattern": "chore(release): Prepare ${version} distribution",
+  "packages": {
+    ".": {
+      "release-type": "rust",
+      "extra-files": [
+        {
+          "type": "generic",
+          "path": "packages/laravel-queue/src/RabbitMqServiceProvider.php"
+        },
+        {
+          "type": "generic",
+          "path": "packages/laravel-queue/src/Support/ExtensionConstraint.php"
+        },
+        {
+          "type": "json",
+          "path": "packages/laravel-queue/composer.json",
+          "jsonpath": "$.suggest.ext-rabbit_rs"
+        },
+        {
+          "type": "generic",
+          "path": "docs/reference.md"
+        },
+        {
+          "type": "generic",
+          "path": "README.md"
+        }
+      ]
+    }
+  }
+}

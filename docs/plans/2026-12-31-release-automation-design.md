@@ -1,6 +1,11 @@
-# Release Automation — Self-Hosted Release-PR Pipeline
+# Superseded: Release Automation — Self-Hosted Release-PR Pipeline
 
-**Status:** approved on December 31, 2026
+**Status:** historical design; superseded on January 1, 2027 by
+[`2027-01-01-release-please-design.md`](2027-01-01-release-please-design.md).
+
+The decision below was implemented, then replaced by the Release Please
+design. Use the linked design and current
+[`docs/release-process.md`](../release-process.md) as the source of truth.
 
 ## Goal
 
