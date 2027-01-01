@@ -171,19 +171,31 @@ impl laravel::queue::Driver for RabbitRsDriver {
 
     async fn push(&self, queue: &str, payload: String, delay: Duration) -> laravel::Result<()> {
         // A delayed push is confirmed into a TTL delay bucket before it
-        // reaches its destination: an undeclared destination queue cannot be
-        // checked by the mandatory flag at that point, so the job would be
-        // confirmed and then dropped at expiry. Immediate pushes stay
-        // permissive — core's mandatory returns make them fail loudly.
-        if delay > Duration::ZERO && !self.config.routes().contains_key(queue) {
-            return Err(DriverError::settings(
-                "queue",
-                format!(
-                    "delayed push to queue {queue:?} requires a configured route; declare the \
-                     queue in the connection topology or push without a delay"
-                ),
-            )
-            .into());
+        // reaches its destination, so nothing checks it on the wire and an
+        // unreachable destination drops the job at expiry. Two destinations
+        // are unreachable: a queue with no route at all, and a
+        // default-exchange route whose routing key is not the queue's own
+        // name (a queue is only implicitly bound to the default exchange
+        // under its name, and core declares no default-exchange bindings).
+        // Immediate pushes stay permissive — core's mandatory returns make
+        // them fail loudly.
+        if delay > Duration::ZERO {
+            // A route on the default exchange is only reachable when the
+            // effective routing key is the queue's own name.
+            let unroutable = self.config.routes().get(queue).is_none_or(|route| {
+                route.exchange.is_empty() && route.routing_key.replace("{queue}", queue) != queue
+            });
+            if unroutable {
+                return Err(DriverError::settings(
+                    "queue",
+                    format!(
+                        "delayed push to queue {queue:?} has no reachable destination: declare \
+                         the queue on a named exchange with a binding, use the queue's own \
+                         name as the default-exchange routing key, or push without a delay"
+                    ),
+                )
+                .into());
+            }
         }
         let (broker, destination) = self.route(queue)?;
         let mut properties = MessageProperties::new(Uuid::new_v4().to_string());
@@ -216,29 +228,30 @@ impl laravel::queue::Driver for RabbitRsDriver {
             .ok_or_else(|| DriverError::settings("queue", "no consumer profile configured"))?;
         // The framework's queue list is the worker's request, not advisory:
         // silently serving another queue's jobs would process the wrong work.
-        // v0 opens the single configured profile, so every requested queue
-        // must be one this connection consumes; an empty list means
-        // "whatever this connection consumes".
-        if let Some(unhandled) = queues.iter().find(|queue| {
-            !profile
+        // v0 opens the single configured profile and core composes the whole
+        // profile into the consumer handle, so the requested set must equal
+        // the profile's subscription set — a subset would still receive the
+        // unrequested deliveries. An empty list means "whatever this
+        // connection consumes".
+        if !queues.is_empty() {
+            let served: std::collections::HashSet<&str> = profile
                 .subscriptions
                 .iter()
-                .any(|subscription| &subscription.queue == *queue)
-        }) {
-            return Err(DriverError::settings(
-                "queue",
-                format!(
-                    "worker requested queue {unhandled:?} but this connection consumes {:?}; \
-                     add the queue to the connection settings or point the worker at a \
-                     consumed queue",
-                    profile
-                        .subscriptions
-                        .iter()
-                        .map(|subscription| subscription.queue.as_str())
-                        .collect::<Vec<_>>()
-                ),
-            )
-            .into());
+                .map(|subscription| subscription.queue.as_str())
+                .collect();
+            let requested: std::collections::HashSet<&str> =
+                queues.iter().map(String::as_str).collect();
+            if served != requested {
+                return Err(DriverError::settings(
+                    "queue",
+                    format!(
+                        "worker requested queues {requested:?} but this connection's consumer \
+                         profile serves {served:?}; point the worker at exactly the queues the \
+                         connection consumes or configure a dedicated profile"
+                    ),
+                )
+                .into());
+            }
         }
         let (delivery, handle) = self
             .reserve

@@ -2,13 +2,15 @@
 
 mod common;
 
+use std::sync::Arc;
 use std::time::Duration;
 
 use bytes::Bytes;
 use common::{driver, find_publish};
 use laravel::queue::Driver as _;
+use laravel_queue_rabbit_rs::{RabbitMqSettings, RabbitRsDriver};
 use rabbit_rs_core::consumer::APPLICATION_ATTEMPTS_HEADER;
-use rabbit_rs_core::transport::mock::TransportOperation;
+use rabbit_rs_core::transport::mock::{MockTransport, TransportOperation};
 use rabbit_rs_core::transport::{HeaderValue, PublishConfirmation, QueueSpec};
 
 #[tokio::test(start_paused = true)]
@@ -76,6 +78,38 @@ async fn immediate_push_to_an_unconfigured_queue_still_publishes() {
     let publish = find_publish(&transport);
     assert_eq!(publish.exchange.as_ref(), "");
     assert_eq!(publish.routing_key.as_ref(), "undeclared");
+}
+
+#[tokio::test(start_paused = true)]
+async fn delayed_push_to_an_unreachable_default_exchange_key_is_refused() {
+    let config = RabbitMqSettings {
+        routing_key: Some("jobs.key".to_owned()),
+        ..common::settings()
+    }
+    .compile()
+    .expect("valid settings");
+    let transport = Arc::new(MockTransport::default());
+    let driver = RabbitRsDriver::connect_with_transport(config, transport.clone());
+
+    // A queue is implicitly bound to the default exchange under its own name
+    // only: the TTL bucket dead-letters to `jobs.key`, which nothing
+    // declares, so the confirmed job would drop at expiry.
+    let error = driver
+        .push("jobs", "{}".to_owned(), Duration::from_secs(5))
+        .await
+        .expect_err("a delayed push to an unreachable default-exchange key must be refused");
+    assert!(
+        error.to_string().contains("jobs"),
+        "error must name the queue: {error}"
+    );
+
+    // Immediate pushes ride the wire; a wrong key fails loudly there through
+    // core's mandatory returns.
+    transport.push_confirmation(Ok(PublishConfirmation::Ack(None)));
+    driver
+        .push("jobs", "{}".to_owned(), Duration::ZERO)
+        .await
+        .expect("an immediate push is the broker's loud-failure path");
 }
 
 #[tokio::test(start_paused = true)]
