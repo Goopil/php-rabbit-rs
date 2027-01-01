@@ -15,19 +15,16 @@ Releases `v0.0.1` and `v0.0.2` predate this changelog; their tags remain availab
   pushes go through confirmed publishes, delays ride the TTL bucket plan
   (a delay beyond the largest bucket fails explicitly), reservations are
   recovery-aware with stale settlements reporting `Lost` so the broker
-  redelivers — at-least-once holds. Real-broker integration coverage and
-  cross-stack wire-convention interop tests are gated behind the
-  `integration` feature.
+  can redeliver. Reliable delayed transfer depends on compatible quorum
+  dead-lettering and broker policies. Real-broker integration coverage and
+  cross-stack wire-convention interop tests are gated behind the `integration`
+  feature.
 
 ### Fixed
 
-- Route a consumer subscription's delayed release through the queue's
-  compiled route (exchange + `{queue}` routing key) instead of an exchange
-  named like the queue: on default-exchange topologies every positive-delay
-  release was unroutable and the failed settlement acked-and-dropped the
-  job — silent loss with a reported success. Covered by an integration
-  regression test on the Declare + TTL shape both queue drivers compile
-  into (#455).
+- Route a consumer subscription's delayed release to its source queue through
+  the default exchange on the source broker, avoiding unroutable retries and
+  accidental delivery to queues sharing a route (#455).
 
 ## [0.5.0] - 2026-12-31
 

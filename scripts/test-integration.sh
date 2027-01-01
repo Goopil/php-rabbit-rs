@@ -100,6 +100,7 @@ cargo test -p laravel-queue-rabbit-rs --features integration --test interop -- -
 if [[ "${PHP_AVAILABLE}" == true ]]; then
     echo ""
     echo "=== Running Laravel integration tests ==="
+    cd "${PROJECT_ROOT}/packages/laravel-queue"
     "${PHP_BIN}" -d "extension=${EXTENSION_SO}" vendor/bin/pest tests/Integration
 else
     echo "SKIP: php not found, cannot run Laravel integration tests"

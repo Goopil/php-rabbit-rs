@@ -56,10 +56,13 @@ For non-UTF-8 payloads, the driver does not issue a reject. It records a suspend
 
 The PHP interop process and Docker restart path have compiled but have not been executed against an identified isolated lab in this pass.
 
+After rebasing onto `main`, the integration runner was corrected to execute Pest from the Laravel package directory. A focused runner test reproduces and checks this working-directory requirement without starting Docker.
+
 ## Validation status
 
-- `rtk ./scripts/check.sh`: passed; 637 tests started across 32 binaries, 2 skipped. The dependency audit passed; it emitted a non-blocking duplicate `windows-sys` lockfile-version warning.
+- `rtk ./scripts/check.sh`: passed after the rebase; 637 tests started across 32 binaries, 2 skipped. The dependency audit passed; it emitted a non-blocking duplicate `windows-sys` lockfile-version warning.
+- The isolated integration-runner working-directory test passed after reproducing the failure before the fix.
 - Focused Rust core tests: 527 passed, 2 ignored. Laravel Rust driver tests: 47 passed.
 - Rust integration and interop targets: compiled with the `integration` feature using `--no-run`. `php -l` passed for `packages/laravel-queue/tests/Integration/InteropTest.php`; `bash -n` passed for `scripts/test-integration.sh`; `git diff --check` passed.
 - The RabbitMQ lab and PHP bridge were not executed. The local Docker inspection found host port `5672` owned by a different Compose project, so the integration script was not launched and no container was restarted or reconfigured.
-- CodSpeed comparisons and broker fault scenarios remain unexecuted. Re-run the bridge and integration suite on an isolated, identified `rabbitrs` lab before claiming real-broker compatibility; compare benchmarks only on comparable hardware.
+- CodSpeed comparisons and broker fault scenarios remain unexecuted locally. The machine had approximately 2 GB free and no optimized benchmark build, so compiling two comparable benchmark runs was not attempted. Re-run the bridge and integration suite on an isolated, identified `rabbitrs` lab before claiming real-broker compatibility; compare benchmarks only on comparable hardware.
