@@ -25,11 +25,45 @@ def git(root, *arguments, check=True):
     return result
 
 
-def release_commits(root):
+def latest_release_tag(root):
     last_tag = git(root, "describe", "--tags", "--abbrev=0", "--exclude=*rc*", check=False)
     if last_tag.returncode != 0:
         raise ValueError("no previous release tag found")
-    commits = git(root, "rev-list", "--first-parent", f"{last_tag.stdout.strip()}..HEAD")
+    return last_tag.stdout.strip()
+
+
+def is_initial_version_file(root, commit, last_tag):
+    tag_version = re.fullmatch(r"v(\d+\.\d+\.\d+)", last_tag)
+    if tag_version is None:
+        return False
+
+    parent = git(root, "rev-parse", "--verify", f"{commit}^", check=False)
+    if parent.returncode != 0:
+        return False
+    parent_sha = parent.stdout.strip()
+    parent_version = git(root, "ls-tree", "--name-only", parent_sha, "--", "version.txt")
+    if parent_version.stdout.strip():
+        return False
+
+    version = git(root, "show", f"{commit}:version.txt", check=False)
+    if version.returncode != 0:
+        return False
+    version = version.stdout.strip()
+    if not VERSION_RE.fullmatch(version) or version != tag_version.group(1):
+        return False
+
+    tag_sha = git(root, "rev-parse", "--verify", f"refs/tags/{last_tag}^{{commit}}")
+    is_ancestor = git(root, "merge-base", "--is-ancestor", tag_sha.stdout.strip(), parent_sha, check=False)
+    if is_ancestor.returncode == 0:
+        return True
+    if is_ancestor.returncode == 1:
+        return False
+    raise ValueError(f"could not verify whether {last_tag} is an ancestor of {commit}")
+
+
+def release_commits(root):
+    last_tag = latest_release_tag(root)
+    commits = git(root, "rev-list", "--first-parent", f"{last_tag}..HEAD")
     pending = []
     for sha in commits.stdout.splitlines():
         changed = git(root, "diff", "--quiet", f"{sha}^", sha, "--", "version.txt", check=False)
@@ -40,6 +74,8 @@ def release_commits(root):
         version = git(root, "show", f"{sha}:version.txt").stdout.strip()
         if not VERSION_RE.fullmatch(version):
             raise ValueError(f"version.txt at {sha} is not X.Y.Z: {version}")
+        if is_initial_version_file(root, sha, last_tag):
+            continue
         tag_sha = git(root, "rev-parse", "--verify", f"refs/tags/v{version}^{{commit}}", check=False)
         if tag_sha.returncode == 0:
             if tag_sha.stdout.strip() != sha:
@@ -85,18 +121,22 @@ def main():
     args = parser.parse_args()
     try:
         pending = check(args.root, args.expect_current)
+        initial_version = is_initial_version_file(args.root, "HEAD", latest_release_tag(args.root))
         ready = not pending if args.expect_current is None else True
         output = args.output or (Path(os.environ["GITHUB_OUTPUT"]) if "GITHUB_OUTPUT" in os.environ else None)
         if output is not None:
             with output.open("a") as stream:
                 stream.write(f"ready={'true' if ready else 'false'}\n")
+                stream.write(f"initial_version={'true' if initial_version else 'false'}\n")
                 if pending:
                     stream.write(f"pending_version={pending[0][0]}\n")
                     stream.write(f"pending_sha={pending[0][1]}\n")
     except (OSError, ValueError) as error:
         print(f"release tag state: {error}", file=sys.stderr)
         return 1
-    if pending and args.expect_current is None:
+    if initial_version:
+        print("Initial version.txt adopts the already-tagged release; no new release tag is needed.")
+    elif pending and args.expect_current is None:
         print(f"Release v{pending[0][0]} is not tagged yet; the tag workflow will dispatch Release Please afterward.")
     else:
         print("No pending release tag blocks Release Please.")

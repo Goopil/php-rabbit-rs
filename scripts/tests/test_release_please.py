@@ -36,6 +36,11 @@ def copy_release_fixture(root):
         shutil.copy2(ROOT / path, destination)
 
 
+def next_patch_version(version):
+    major, minor, patch = (int(part) for part in version.split("."))
+    return f"{major}.{minor}.{patch + 1}"
+
+
 class ReleasePleaseNotesTest(unittest.TestCase):
     def run_sync(self, old_text, new_text):
         with tempfile.TemporaryDirectory() as tmp:
@@ -98,14 +103,15 @@ class ReleaseReferenceSyncTest(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             copy_release_fixture(root)
-            self.prepare_version(root, "0.6.0")
+            target_version = next_patch_version((root / "version.txt").read_text().strip())
+            self.prepare_version(root, target_version)
             result = self.run_sync(root)
             self.assertEqual(result.returncode, 0, result.stderr)
-            self.assertIn('version = "0.6.0"', (root / "Cargo.toml").read_text())
-            self.assertIn("v0.6.0-php8.6-alpine", (root / "README.md").read_text())
+            self.assertIn(f'version = "{target_version}"', (root / "Cargo.toml").read_text())
+            self.assertIn(f"v{target_version}-php8.6-alpine", (root / "README.md").read_text())
             reference = (root / "docs/reference.md").read_text()
             self.assertIn("1.2.0", reference)
-            self.assertEqual(len(re.findall(r"\^0\.6\.0", reference)), 5)
+            self.assertEqual(len(re.findall(rf"\^{re.escape(target_version)}", reference)), 5)
             lock = tomllib.loads((root / "Cargo.lock").read_text())
             self.assertTrue((root / "Cargo.lock").read_text().startswith("# This file is automatically @generated"))
             packages = {
@@ -114,7 +120,7 @@ class ReleaseReferenceSyncTest(unittest.TestCase):
                 if "source" not in package
             }
             self.assertEqual(packages["zend-link-stubs"], "0.0.0")
-            self.assertEqual(packages["rabbit-rs-core"], "0.6.0")
+            self.assertEqual(packages["rabbit-rs-core"], target_version)
             checked = subprocess.run(
                 ["python3", str(ROOT / "scripts/check-release-references.py"), "--root", tmp],
                 text=True,
@@ -127,40 +133,72 @@ class ReleaseReferenceSyncTest(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             copy_release_fixture(root)
-            self.prepare_version(root, "0.6.0")
-            reference = root / "docs/reference.md"
-            reference.write_text(reference.read_text().replace("^0.5.0", "0.5.0", 1))
-            original_cargo = (root / "Cargo.toml").read_text()
-            original_composer = (root / "packages/laravel-queue/composer.json").read_text()
-            result = self.run_sync(root)
-            self.assertNotEqual(result.returncode, 0)
-            self.assertEqual((root / "Cargo.toml").read_text(), original_cargo)
-            self.assertEqual(
-                (root / "packages/laravel-queue/composer.json").read_text(),
-                original_composer,
-            )
+            source_version = (root / "version.txt").read_text().strip()
+            self.assert_prevalidation_failure(root, source_version)
+
+    def test_prevalidation_remains_effective_after_a_simulated_release_bump(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            copy_release_fixture(root)
+            first_version = next_patch_version((root / "version.txt").read_text().strip())
+            self.prepare_version(root, first_version)
+            synchronized = self.run_sync(root)
+            self.assertEqual(synchronized.returncode, 0, synchronized.stderr)
+            self.assert_prevalidation_failure(root, first_version)
+
+    def assert_prevalidation_failure(self, root, source_version):
+        target_version = next_patch_version(source_version)
+        self.prepare_version(root, target_version)
+        reference = root / "docs/reference.md"
+        original_reference = reference.read_text()
+        corrupted_reference = original_reference.replace(f"^{source_version}", source_version, 1)
+        self.assertNotEqual(corrupted_reference, original_reference)
+        reference.write_text(corrupted_reference)
+        original_cargo = (root / "Cargo.toml").read_text()
+        original_composer = (root / "packages/laravel-queue/composer.json").read_text()
+        result = self.run_sync(root)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("expected five extension constraints", result.stderr)
+        self.assertEqual((root / "Cargo.toml").read_text(), original_cargo)
+        self.assertEqual(
+            (root / "packages/laravel-queue/composer.json").read_text(),
+            original_composer,
+        )
 
 
 class ReleaseTagStateTest(unittest.TestCase):
-    def create_repo(self, root, release_subject, release_version="0.6.0"):
-        def git(*args):
-            return subprocess.run(
-                ["git", *args], cwd=root, text=True, capture_output=True, check=True
-            )
+    def git(self, root, *arguments):
+        return subprocess.run(
+            ["git", *arguments], cwd=root, text=True, capture_output=True, check=True
+        )
 
-        git("init", "-q")
-        git("config", "user.name", "Release Test")
-        git("config", "user.email", "release-test@example.test")
-        git("config", "core.hooksPath", os.devnull)
-        git("config", "commit.gpgsign", "false")
+    def create_repo(self, root, release_subject, release_version="0.6.0"):
+        self.initialize_repo(root)
         (root / "CHANGELOG.md").write_text("Initial release history.\n")
         (root / "version.txt").write_text("0.5.0\n")
-        git("add", "CHANGELOG.md", "version.txt")
-        git("commit", "-q", "-m", "docs: add release history")
-        git("tag", "v0.5.0")
+        self.git(root, "add", "CHANGELOG.md", "version.txt")
+        self.git(root, "commit", "-q", "-m", "docs: add release history")
+        self.git(root, "tag", "v0.5.0")
         (root / "version.txt").write_text(f"{release_version}\n")
-        git("add", "version.txt")
-        git("commit", "--allow-empty", "-q", "-m", release_subject)
+        self.git(root, "add", "version.txt")
+        self.git(root, "commit", "--allow-empty", "-q", "-m", release_subject)
+
+    def initialize_repo(self, root):
+        self.git(root, "init", "-q")
+        self.git(root, "config", "user.name", "Release Test")
+        self.git(root, "config", "user.email", "release-test@example.test")
+        self.git(root, "config", "core.hooksPath", os.devnull)
+        self.git(root, "config", "commit.gpgsign", "false")
+
+    def create_bootstrap_repo(self, root, initial_version="0.5.0"):
+        self.initialize_repo(root)
+        (root / "CHANGELOG.md").write_text("Initial release history.\n")
+        self.git(root, "add", "CHANGELOG.md")
+        self.git(root, "commit", "-q", "-m", "docs: add release history")
+        self.git(root, "tag", "v0.5.0")
+        (root / "version.txt").write_text(f"{initial_version}\n")
+        self.git(root, "add", "version.txt")
+        self.git(root, "commit", "-q", "-m", "chore(release): initialize version file")
 
     def run_state(self, root, output, *arguments):
         return subprocess.run(
@@ -187,6 +225,52 @@ class ReleaseTagStateTest(unittest.TestCase):
             self.assertEqual(result.returncode, 0, result.stderr)
             self.assertIn("ready=false", output.read_text())
             self.assertIn("pending_version=0.6.0", output.read_text())
+
+    def test_initial_version_file_matching_existing_tag_is_not_a_release(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            self.create_bootstrap_repo(root)
+            output = root / "github-output"
+            result = self.run_state(root, output)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertIn("ready=true", output.read_text())
+            self.assertIn("initial_version=true", output.read_text())
+
+    def test_initial_version_file_must_match_existing_tag_to_be_ignored(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            self.create_bootstrap_repo(root, "0.6.0")
+            output = root / "github-output"
+            result = self.run_state(root, output)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertIn("ready=false", output.read_text())
+            self.assertIn("pending_version=0.6.0", output.read_text())
+            self.assertIn("initial_version=false", output.read_text())
+
+    def test_release_after_initial_version_adoption_remains_pending(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            self.create_bootstrap_repo(root)
+            (root / "version.txt").write_text("0.6.0\n")
+            self.git(root, "add", "version.txt")
+            self.git(root, "commit", "-q", "-m", "chore(release): prepare 0.6.0")
+            output = root / "github-output"
+            result = self.run_state(root, output)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertIn("ready=false", output.read_text())
+            self.assertIn("pending_version=0.6.0", output.read_text())
+            self.assertIn("initial_version=false", output.read_text())
+
+    def test_tag_workflow_skips_only_a_verified_initial_version_adoption(self):
+        workflow = (ROOT / ".github/workflows/release-tag.yml").read_text()
+        initial_check = workflow.index("scripts/check-release-tag-state.py --output")
+        associated_prs = workflow.index('gh api "repos/${GITHUB_REPOSITORY}/commits/${CURRENT_SHA}/pulls"')
+        self.assertLess(initial_check, associated_prs)
+        self.assertIn('if [[ "${INITIAL_VERSION}" == "true" ]]; then', workflow)
+        self.assertIn('INITIAL_VERSION=$(awk -F= \'$1 == "initial_version" { print $2 }\'', workflow)
+        no_pr_guard = workflow[workflow.index("if ((PR_COUNT == 0)); then"):]
+        self.assertIn("version.txt changed at ${CURRENT_SHA}, but no merged Release Please PR is associated", no_pr_guard)
+        self.assertIn("exit 1", no_pr_guard)
 
     def test_tagging_accepts_squash_suffix_and_same_commit_retry(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -367,7 +451,14 @@ class ReleaseReferenceCheckTest(unittest.TestCase):
             root = Path(tmp)
             self.copy_fixture(root)
             readme = root / "README.md"
-            readme.write_text(readme.read_text().replace("v0.5.0-php", "v0.4.0-php"))
+            current_version = (root / "version.txt").read_text().strip()
+            stale_version = next_patch_version(current_version)
+            original_readme = readme.read_text()
+            stale_readme = original_readme.replace(
+                f"v{current_version}-php", f"v{stale_version}-php", 1
+            )
+            self.assertNotEqual(stale_readme, original_readme)
+            readme.write_text(stale_readme)
             result = self.run_check(root)
             self.assertNotEqual(result.returncode, 0)
             self.assertIn("README.md Docker tag", result.stderr)

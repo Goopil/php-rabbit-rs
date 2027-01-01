@@ -1,8 +1,8 @@
 # Release Please Implementation Status
 
-**Status:** implementation is prepared in the migration branch. GitHub-side
-verification remains pending; do not use this automation for a real release
-until the external gates below are complete.
+**Status:** implementation and review follow-up fixes are prepared in the
+migration branch. GitHub-side verification remains pending; do not use this
+automation for a real release until the external gates below are complete.
 
 ## Implemented
 
@@ -26,6 +26,11 @@ until the external gates below are complete.
 - [x] Add focused tests for generated release headings, note preservation,
   private workspace normalization, version drift, and Release Please
   configuration.
+- [x] Treat the first `version.txt` addition as initialization only when it
+  matches the latest reachable release tag; let the tag workflow skip that
+  commit without weakening rejection of unassociated version changes.
+- [x] Keep release-reference and prevalidation tests version-derived, including
+  a simulated subsequent release bump.
 
 ## Local verification performed
 
@@ -36,6 +41,13 @@ until the external gates below are complete.
 - [x] Release references and strict notes check — passed at the current
   `0.5.0` version.
 - [x] `git diff --check` — passed.
+- [x] `PYTHONDONTWRITEBYTECODE=1 rtk python3 -m unittest discover -s scripts/tests -v`
+  — 50 tests passed, including bootstrap, mismatch, later-bump, and reference
+  prevalidation regressions.
+- [x] `rtk ./scripts/check.sh` — passed; 579 Rust tests passed and 2 were
+  skipped. Dependency checks passed with the existing duplicate-version
+  warnings documented below.
+- [x] `rtk actionlint .github/workflows/release-tag.yml` — passed.
 
 ## Remaining before the first production release
 

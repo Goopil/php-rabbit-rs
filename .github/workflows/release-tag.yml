@@ -28,6 +28,14 @@ jobs:
           MIRROR_TOKEN: ${{ secrets.MIRROR_TOKEN }}
         run: |
           CURRENT_SHA=$(git rev-parse HEAD)
+          RELEASE_STATE="${RUNNER_TEMP}/release-tag-state"
+          python3 scripts/check-release-tag-state.py --output "${RELEASE_STATE}"
+          INITIAL_VERSION=$(awk -F= '$1 == "initial_version" { print $2 }' "${RELEASE_STATE}")
+          if [[ "${INITIAL_VERSION}" == "true" ]]; then
+            echo "OK: version.txt initializes the already-tagged release; no tag is needed."
+            exit 0
+          fi
+
           ASSOCIATED_PRS=$(gh api "repos/${GITHUB_REPOSITORY}/commits/${CURRENT_SHA}/pulls")
           RELEASE_PRS=$(jq -c '[.[] | select(.merged_at != null and .base.ref == "main" and any(.labels[]?; .name == "autorelease: pending" or .name == "autorelease: tagged"))]' <<<"${ASSOCIATED_PRS}")
           PR_COUNT=$(jq 'length' <<<"${RELEASE_PRS}")
