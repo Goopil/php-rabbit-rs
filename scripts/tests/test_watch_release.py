@@ -42,7 +42,13 @@ class WatchReleaseTest(unittest.TestCase):
             "  else\n"
             "    exit 2\n"
             "  fi\n"
-            "  if [[ \"$*\" == *\"$RELEASE_SHA\"* ]]; then\n"
+            "  if [[ \"$*\" == *install-images.yml* && -n \"${MOCK_IMAGES_WRONG_VERSION_RUN_ID:-}\" ]]; then\n"
+            "    if [[ \"$*\" == *'and .displayTitle == \"Install images v0.5.0\"'* && \"$*\" == *'displayTitle'* ]]; then\n"
+            "      printf '%s\\n' \"$current\"\n"
+            "    else\n"
+            "      printf '%s\\n' \"$MOCK_IMAGES_WRONG_VERSION_RUN_ID\"\n"
+            "    fi\n"
+            "  elif [[ \"$*\" == *\"$RELEASE_SHA\"* ]]; then\n"
             "    printf '%s\\n' \"$current\"\n"
             "  else\n"
             "    printf '%s\\n' \"$stale\"\n"
@@ -54,6 +60,7 @@ class WatchReleaseTest(unittest.TestCase):
             "  case \"$id\" in\n"
             "    101) printf '101\\tRelease Pipeline\\tRelease Pipeline\\t%s\\tpush\\t%s\\t%s\\n' \"$RELEASE_SHA\" \"${RELEASE_STATUS:-completed}\" \"${RELEASE_CONCLUSION:-success}\" ;;\n"
             "    202) printf '202\\tInstall images\\t%s\\t%s\\t%s\\t%s\\t%s\\n' \"${IMAGES_TITLE:-Install images v0.5.0}\" \"${IMAGES_SHA:-$RELEASE_SHA}\" \"${IMAGES_EVENT:-release}\" \"${IMAGES_STATUS:-completed}\" \"${IMAGES_CONCLUSION:-success}\" ;;\n"
+            "    204) printf '204\\tInstall images\\tInstall images v0.4.0\\t%s\\tworkflow_dispatch\\tcompleted\\tsuccess\\n' \"$RELEASE_SHA\" ;;\n"
             "    303|909) printf '%s\\t%s\\tInstall images v0.5.0\\t%s\\t%s\\tcompleted\\tsuccess\\n' \"$id\" \"${STALE_WORKFLOW:-Install images}\" \"$STALE_SHA\" \"${STALE_EVENT:-release}\" ;;\n"
             "    *) exit 2 ;;\n"
             "  esac\n"
@@ -110,6 +117,35 @@ class WatchReleaseTest(unittest.TestCase):
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         self.assertIn("202", result.stdout)
         self.assertNotIn("run list --workflow=install-images.yml", self.log.read_text())
+
+    def test_automatic_selection_ignores_newer_images_run_for_another_version(self):
+        result = self.run_watch(
+            MOCK_RELEASE_RUN_ID="101",
+            MOCK_IMAGES_RUN_ID="202",
+            MOCK_IMAGES_WRONG_VERSION_RUN_ID="204",
+        )
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertIn("202", result.stdout)
+        self.assertNotIn("204", result.stdout)
+
+    def test_automatic_selection_waits_when_only_another_version_exists(self):
+        result = self.run_watch(
+            MOCK_RELEASE_RUN_ID="101",
+            MOCK_IMAGES_WRONG_VERSION_RUN_ID="204",
+        )
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("timed out", result.stderr)
+        self.assertNotIn("204", result.stdout)
+
+    def test_automatic_selection_accepts_same_sha_manual_run_for_version(self):
+        result = self.run_watch(
+            MOCK_RELEASE_RUN_ID="101",
+            MOCK_IMAGES_RUN_ID="202",
+            MOCK_IMAGES_WRONG_VERSION_RUN_ID="204",
+            IMAGES_EVENT="workflow_dispatch",
+        )
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertIn("202", result.stdout)
 
     def test_rejects_manual_images_run_for_a_different_version(self):
         result = self.run_watch(

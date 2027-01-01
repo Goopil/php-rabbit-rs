@@ -28,7 +28,7 @@ readonly COMMIT_SEP='@@@rabbit-rs-commit@@@'
 readonly FOOTER_RE='^([A-Za-z][A-Za-z0-9-]*|BREAKING[[:space:]]CHANGE)(:[[:space:]]|[[:space:]]+#)'
 
 msg_is_footer_line() {
-    [[ ! "$1" =~ ${CONV_RE} && "$1" =~ ${FOOTER_RE} ]]
+    [[ "$1" =~ ${FOOTER_RE} ]]
 }
 
 # Breaking change = a BREAKING CHANGE line inside a trailing footer block.
@@ -48,7 +48,9 @@ commit_has_breaking_footer() {
         while ((j > 0)) && [[ -n "${MSG[j-1]}" ]]; do
             j=$((j - 1))
         done
-        msg_is_footer_line "${MSG[j]}" || return 1
+        # The first line is the commit subject, not a footer. Later lines may
+        # legitimately use lowercase tokens such as "refs: #123".
+        ((j > 0)) && msg_is_footer_line "${MSG[j]}" || return 1
         for ((k = j; k < i; k++)); do
             if [[ "${MSG[k]}" == 'BREAKING CHANGE:'* || "${MSG[k]}" == 'BREAKING-CHANGE:'* ]]; then
                 return 0
@@ -269,17 +271,23 @@ replace_literal() {
     perl -pi -e 'BEGIN { $o = shift @ARGV; $n = shift @ARGV } s/\Q$o\E/$n/g' "$2" "$3" "$1"
 }
 
-cmd_bump() {
-    local old="$1" new="$2"
+validate_release_spots() {
+    local old="$1"
     local old_re="${old//./\\.}"
 
-    # Validate every release spot before changing any file.
     assert_count "Cargo.toml" 1 "^version = \"${old_re}\"\$"
     assert_count "packages/laravel-queue/src/RabbitMqServiceProvider.php" 1 "\^${old_re}"
     assert_count "packages/laravel-queue/src/Support/ExtensionConstraint.php" 1 "\^${old_re}"
     assert_count "packages/laravel-queue/composer.json" 1 "\^${old_re}"
     assert_count "docs/reference.md" 5 "\^${old_re}"
     assert_count "README.md" 1 "v${old_re}-php"
+}
+
+cmd_bump() {
+    local old="$1" new="$2"
+
+    # Validate every release spot before changing any file.
+    validate_release_spots "${old}"
 
     # Spot 1: Cargo.toml workspace version — line-anchored so dependency
     # tables pinning the same version are untouched.
@@ -420,6 +428,9 @@ cmd_prepare() {
     echo "release plan: ${version} (from ${tag}, base version ${current:-inferred})"
     echo "commits considered:"
     sed 's/^/  /' "${subjects}"
+    if [[ "${mode}" != "--dry-run" ]]; then
+        validate_release_spots "${current}"
+    fi
     case "${mode}" in
         --dry-run)
             print_plan "${version}" "${date}" "${subjects}" "${tag}"
