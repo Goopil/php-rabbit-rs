@@ -1,8 +1,10 @@
 # Release Please Implementation Status
 
-**Status:** implementation and review follow-up fixes are prepared in the
-migration branch. GitHub-side verification remains pending; do not use this
-automation for a real release until the external gates below are complete.
+**Status:** the Release Please migration is merged to `main`. Changelog
+follow-up fixes are in PR #463; GitHub checks are in progress. Do not merge
+release PR #462 or create a release tag until the follow-up is merged, its
+updated changelog is reviewed, and the remaining first-release gates below
+are complete.
 
 ## Implemented
 
@@ -62,17 +64,17 @@ automation for a real release until the external gates below are complete.
 
 ## Remaining before the first production release
 
-- [ ] Configure `RELEASE_PR_TOKEN` with repository Contents read/write,
-  Pull requests read/write, and Issues read/write permissions.
-- [ ] Confirm `MIRROR_TOKEN` can push tags and that its pushes start the
-  release-tag workflow.
-- [ ] Verify the repository has the `autorelease: pending` and
-  `autorelease: tagged` labels, or confirm Release Please creates them.
+- [x] Verify Release Please can use `RELEASE_PR_TOKEN`: it opened PR #462
+  successfully, and that PR has the `autorelease: pending` label.
+- [ ] Verify the `autorelease: tagged` label can be applied during the tag
+  workflow. The user confirmed `MIRROR_TOKEN` is configured, but no tag push
+  has been exercised in this task.
 - [ ] In a disposable GitHub repository, run two full release-PR/tag cycles;
   during one cycle, edit `Known limitations`, push another conventional
   commit to `main`, and verify the edit remains in the updated PR.
-- [ ] Require green CI on the migration PR, then merge the migration before
-  enabling the first real release.
+- [ ] Require green CI on PR #463 and merge it; then confirm Release Please
+  updates #462 without an empty `Unreleased` section or generated placeholder.
+  Review #462 before any merge or release tag.
 
 Do not claim the two-cycle GitHub test passed until it has actually run in
 the disposable repository. Dependency auditing reports duplicate-version
