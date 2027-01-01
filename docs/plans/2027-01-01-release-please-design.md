@@ -28,9 +28,10 @@ existing distribution pipeline.
   post-action reconciliation restores its manifest and lockfile entry;
   version-coherence checks cover every workspace package and distribution
   reference.
-- Preserve the human-authored `### Known limitations` section when
-  Release Please regenerates the PR. A missing, empty, or placeholder
-  section blocks both CI and tagging.
+- Preserve optional human-authored `### Known limitations` notes when
+  Release Please regenerates the PR. CI and tagging reject an empty section
+  or unresolved placeholder when present; omit the section when there are no
+  known limitations.
 - Configure Release Please to skip GitHub release creation. On merge,
   `release-tag.yml` validates the PR, notes, version references, and ordering;
   it pushes the tag using `MIRROR_TOKEN` and marks the PR tagged. The existing
@@ -51,9 +52,10 @@ existing distribution pipeline.
   a separate bounded queue, and `release-tag.yml` dispatches it after a tag.
 - GitHub release creation, artifact generation, publication, and the RC
   pipeline remain unchanged.
-- Human release notes stay in `CHANGELOG.md`; edits belong in the
-  `Known limitations` subsection, which automation preserves across
-  generated updates. Release Please owns the generated commit-type groups.
+- Human release notes stay in `CHANGELOG.md`; optional notes belong in the
+  `Known limitations` subsection, which automation preserves across generated
+  updates and removes when it contains only the old placeholder. Release Please
+  owns the generated commit-type groups.
 
 ## Validation gates
 

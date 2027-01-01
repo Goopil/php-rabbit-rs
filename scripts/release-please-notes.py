@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Preserve editorial release limitations across Release Please updates."""
+"""Preserve optional human-written limitations across Release Please updates."""
 
 import argparse
 from pathlib import Path
@@ -12,6 +12,10 @@ SECTION_HEADING = re.compile(r"^## [^\n]*$", re.MULTILINE)
 SUBSECTION_HEADING = re.compile(r"^### [^\n]*$", re.MULTILINE)
 LIMITATIONS_HEADING = "### Known limitations"
 PLACEHOLDER = "- TODO: fill before merge"
+UNRELEASED_SECTION = re.compile(
+    r"^## \[Unreleased\][ \t]*\r?\n(?P<body>.*?)(?=^## [^\r\n]*$|\Z)",
+    re.MULTILINE | re.DOTALL,
+)
 
 
 def section_bounds(changelog):
@@ -38,12 +42,13 @@ def limitations_body(section):
     next_heading = SUBSECTION_HEADING.search(section, start)
     if next_heading is not None:
         end = next_heading.start()
-    body = section[start:end].strip()
-    return body or PLACEHOLDER
+    body = section[start:end]
+    body = "\n".join(line for line in body.splitlines() if line.strip() != PLACEHOLDER)
+    body = body.strip()
+    return body or None
 
 
 def replace_limitations(section, body):
-    block = f"{LIMITATIONS_HEADING}\n\n{body.strip()}"
     headings = list(re.finditer(r"^### Known limitations[ \t]*$", section, re.MULTILINE))
     if len(headings) > 1:
         raise ValueError("release section contains duplicate Known limitations headings")
@@ -56,10 +61,31 @@ def replace_limitations(section, body):
             end = next_heading.start()
         prefix = section[:start].rstrip()
         suffix = section[end:].lstrip()
-        parts = [part for part in (prefix, block, suffix) if part]
-        return "\n\n".join(parts).rstrip() + "\n"
+        parts = [prefix]
+        if body is not None:
+            parts.append(f"{LIMITATIONS_HEADING}\n\n{body.strip()}")
+        parts.append(suffix)
+        parts = [part for part in parts if part]
+        return "\n\n".join(parts).rstrip() + "\n" if parts else ""
 
+    if body is None:
+        return section.rstrip() + "\n"
+    block = f"{LIMITATIONS_HEADING}\n\n{body.strip()}"
     return section.rstrip() + "\n\n" + block + "\n"
+
+
+def remove_empty_unreleased_sections(changelog):
+    matches = list(UNRELEASED_SECTION.finditer(changelog))
+    removed = False
+    for match in reversed(matches):
+        if match.group("body").strip():
+            continue
+        changelog = changelog[:match.start()] + changelog[match.end():]
+        removed = True
+
+    if removed:
+        changelog = re.sub(r"(?m)^\[Unreleased\]:[^\r\n]*(?:\r?\n|$)", "", changelog)
+    return changelog
 
 
 def synchronize(previous_path, changelog_path):
@@ -74,11 +100,10 @@ def synchronize(previous_path, changelog_path):
         preserved = limitations_body(previous[previous_start:previous_end])
     if preserved is None:
         preserved = limitations_body(current_section)
-    if preserved is None:
-        preserved = PLACEHOLDER
 
     updated_section = replace_limitations(current_section, preserved)
     updated = changelog[:current_start] + updated_section + changelog[current_end:]
+    updated = remove_empty_unreleased_sections(updated)
     if updated != changelog:
         changelog_path.write_text(updated)
 

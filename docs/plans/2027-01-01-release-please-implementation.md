@@ -11,8 +11,8 @@ automation for a real release until the external gates below are complete.
 - [x] Configure a `simple` release backed by `version.txt`, pre-1.0 SemVer
   behavior, labels, and a prevalidated synchronizer for Cargo, Laravel,
   Composer, docs, and README.
-- [x] Preserve edited release limitations through generated PR updates and
-  reject missing, empty, or placeholder notes in CI and at tag time.
+- [x] Preserve optional human-written release limitations through generated
+  PR updates; reject empty sections or unresolved placeholders when present.
 - [x] Keep the unpublished `zend-link-stubs` package and lock entry at
   `0.0.0`; validate all other workspace package and distribution versions.
 - [x] Keep the tag pipeline idempotent for a rerun on the same merge commit,
@@ -31,6 +31,9 @@ automation for a real release until the external gates below are complete.
   commit without weakening rejection of unassociated version changes.
 - [x] Keep release-reference and prevalidation tests version-derived, including
   a simulated subsequent release bump.
+- [x] Remove the generated limitations placeholder, clean empty `Unreleased`
+  headings without discarding nonempty notes, and allow releases without a
+  Known limitations section.
 
 ## Local verification performed
 
@@ -48,6 +51,14 @@ automation for a real release until the external gates below are complete.
   skipped. Dependency checks passed with the existing duplicate-version
   warnings documented below.
 - [x] `rtk actionlint .github/workflows/release-tag.yml` — passed.
+- [x] `PYTHONDONTWRITEBYTECODE=1 rtk python3 -m unittest discover -s scripts/tests -v`
+  — 54 tests passed, including optional limitations and empty/nonempty
+  `Unreleased` handling.
+- [x] Release reference coherence, strict release-note extraction,
+  `check-docs.sh`, `actionlint`, and `git diff --check` — passed.
+- [x] `rtk ./scripts/check.sh` — passed; 579 Rust tests passed and 2 were
+  skipped. Dependency checks passed with the existing duplicate-version
+  warnings documented below.
 
 ## Remaining before the first production release
 

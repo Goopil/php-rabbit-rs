@@ -45,12 +45,13 @@ before a tag.
 
 The generated top section of `CHANGELOG.md` is the release note. Review the
 automatically grouped commit sections in the PR; Release Please owns those
-sections and their links. Put human-authored changes in `### Known limitations`,
-and replace the `TODO: fill before merge` placeholder (use `- None.` when
-there are no known limitations). The workflow preserves this editorial
-section when Release Please regenerates the PR after another push to `main`.
-CI and the tag gate reject the section if it is missing, empty, or still
-contains the placeholder.
+sections and their links. Add human-authored notes to the optional
+`### Known limitations` section when needed; omit the section when there are
+no known limitations. The workflow preserves human-written notes when Release
+Please regenerates the PR after another push to `main`, and removes the old
+placeholder if one remains. CI and the tag gate reject an empty limitations
+section or an unresolved placeholder, but do not require the section to exist.
+Empty `## [Unreleased]` headings are removed; nonempty sections are preserved.
 `scripts/release-notes.sh` accepts Release Please's linked version heading
 and extracts that section for the existing draft-release pipeline.
 
