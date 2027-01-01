@@ -49,10 +49,11 @@ impl RabbitRsJob {
         max_release_delay: Option<Duration>,
         max_attempts: Option<u32>,
         delay_route_reachable: bool,
+        queue: String,
     ) -> Self {
         let payload = String::from_utf8_lossy(&delivery.payload).into_owned();
         Self {
-            queue: delivery.subscription.as_str().to_owned(),
+            queue,
             payload,
             attempts: delivery.attempts,
             delivery,

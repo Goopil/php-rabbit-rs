@@ -223,6 +223,67 @@ async fn delayed_release_to_an_unreachable_default_exchange_key_is_refused() {
 }
 
 #[tokio::test(start_paused = true)]
+async fn delayed_release_refuses_when_the_subscription_name_differs_from_the_queue() {
+    // `Delivery.subscription` carries the subscription's config name, not the
+    // queue. The settings path names them alike; a direct `ValidatedConfig`
+    // may not, and the route table is keyed by queue. Pin the reachability
+    // guard against that split before it silently stops firing.
+    let config: rabbit_rs_core::config::Config = serde_json::from_value(serde_json::json!({
+        "brokers": [{
+            "name": "default",
+            "hosts": [{"host": "localhost", "port": 5672}],
+            "vhost": "test-vhost",
+            "credentials": {"username": "guest", "password": "s3cret"},
+            "tls": {},
+            "heartbeat": 60,
+        }],
+        "workers": [{
+            "name": "jobs",
+            "subscriptions": [{
+                "name": "worker-jobs",
+                "broker": "default",
+                "queue": "jobs",
+                "weight": 1,
+                "prefetch": 10,
+            }],
+            "scheduler": {"strategy": "weighted_fair"},
+        }],
+        "topology_mode": "declare",
+        "routes": {"jobs": {"broker": "default", "exchange": "", "routing_key": "jobs.key"}},
+        "delay": {"mode": "ttl"},
+        "publisher": {"safety": "safe", "confirm_timeout": 5000},
+        "queue_type": "quorum",
+        "queue_durable": true,
+    }))
+    .expect("the wire config is valid");
+    let transport = Arc::new(MockTransport::default());
+    let driver = laravel_queue_rabbit_rs::RabbitRsDriver::connect_with_transport(
+        Arc::new(config.validate().expect("the config validates")),
+        transport.clone(),
+    );
+    transport.keep_delivery_stream_open();
+    transport.push_delivery(Ok(scripted_delivery(1, 1)));
+    let job = driver
+        .reserve(&["jobs".to_owned()])
+        .await
+        .expect("reserve succeeds")
+        .expect("a job is available");
+
+    // The subscription's queue routes the default exchange under the foreign
+    // key `jobs.key`; the guard must resolve the subscription to its queue —
+    // not its name — to see it.
+    let error = job
+        .release(Duration::from_secs(5))
+        .await
+        .expect_err("a delayed release to an unreachable key must fail explicitly");
+
+    assert!(
+        error.to_string().contains("no reachable destination"),
+        "error must name the unreachable destination: {error}"
+    );
+}
+
+#[tokio::test(start_paused = true)]
 async fn release_within_buckets_uses_delayed_release() {
     let (driver, job, transport) = reserved_job().await;
     drop(driver);

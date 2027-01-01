@@ -93,20 +93,31 @@ mod lab {
         }
     }
 
-    /// Finds the lab container backing `localhost:5672`. Selecting on the
-    /// published port keeps the restart step on the broker the tests actually
-    /// reach, whatever other Rabbit RS clones run on the machine.
+    /// Finds the lab container backing `localhost:5672`: the one container
+    /// that binds host port 5672, the broker the tests actually reach. Panics
+    /// unless the match is unique, so no other Compose project's broker can
+    /// silently receive the restart command.
     fn rabbitmq_container() -> String {
         let output = std::process::Command::new("docker")
-            .args(["ps", "--filter", "publish=5672", "--format", "{{.Names}}"])
+            .args(["ps", "--format", "{{.Names}}\t{{.Ports}}"])
             .output()
             .expect("docker must be available for the lab integration tests");
-        String::from_utf8_lossy(&output.stdout)
+        let listing = String::from_utf8_lossy(&output.stdout);
+        let candidates: Vec<&str> = listing
             .lines()
-            .filter(|name| name.contains("rabbitmq-1"))
-            .max_by_key(|name| name.len())
-            .expect("a lab `RabbitMQ` node 1 must be running; start the lab with scripts/lab-up.sh")
-            .to_owned()
+            // A `host:5672->` binding, not a foreign mapping like
+            // `32774->5672` or a management port such as `15672`.
+            .filter(|line| line.contains(":5672->"))
+            .filter_map(|line| line.split('\t').next())
+            .collect();
+        match candidates.as_slice() {
+            [name] => name.to_string(),
+            [] => panic!("no container binds host port 5672; start the lab with scripts/lab-up.sh"),
+            candidates => panic!(
+                "several containers bind host port 5672: {candidates:?}; \
+                 stop the unrelated ones before running the lab tests"
+            ),
+        }
     }
 }
 
@@ -135,7 +146,10 @@ async fn push_reserve_delete_happy_path() {
     .expect("reserve succeeds")
     .expect("a job is available");
     assert_eq!(job.queue(), queue);
-    assert_eq!(job.payload(), r#"{"job":"App\Jobs\Ship","data":{"id":7}}"#);
+    assert_eq!(
+        job.payload(),
+        r#"{"job":"App\\Jobs\\Ship","data":{"id":7}}"#
+    );
     assert_eq!(job.attempts(), 1);
 
     assert_eq!(job.delete().await.expect("delete"), Reservation::Held);

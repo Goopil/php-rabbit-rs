@@ -112,6 +112,22 @@ impl RabbitRsDriver {
             .await
     }
 
+    /// Resolves the queue a delivery came from: `Delivery.subscription`
+    /// carries the subscription's config name, which the settings path equals
+    /// to the queue but a direct `ValidatedConfig` may name differently. An
+    /// unknown name falls back to the id itself.
+    fn queue_of(&self, subscription_id: &str) -> String {
+        self.config
+            .worker_profiles()
+            .iter()
+            .flat_map(|worker| worker.subscriptions.iter())
+            .find(|subscription| subscription.name == subscription_id)
+            .map_or_else(
+                || subscription_id.to_owned(),
+                |subscription| subscription.queue.clone(),
+            )
+    }
+
     /// Whether a delayed release of a delivery from `queue` can route at
     /// expiry: on the default exchange a queue is only implicitly bound
     /// under its own name, so a foreign routing key dead-letters into
@@ -281,13 +297,15 @@ impl laravel::queue::Driver for RabbitRsDriver {
         if std::str::from_utf8(&delivery.payload).is_err() {
             return Err(crate::reserve::poison_payload(&delivery).into());
         }
-        let delay_route_reachable = self.delay_route_reachable(delivery.subscription.as_str());
+        let queue = self.queue_of(delivery.subscription.as_str());
+        let delay_route_reachable = self.delay_route_reachable(&queue);
         Ok(Some(crate::job::RabbitRsJob::new(
             delivery,
             handle,
             self.max_release_delay,
             self.max_attempts,
             delay_route_reachable,
+            queue,
         )))
     }
 
