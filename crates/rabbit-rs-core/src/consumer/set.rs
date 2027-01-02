@@ -194,6 +194,11 @@ impl Subscription {
         self
     }
 
+    /// Assigns the publisher and destination for delayed releases.
+    ///
+    /// For reliable TTL, the publisher must use confirms and mandatory
+    /// routing with the same delay plan. The caller must also ensure it uses
+    /// the subscription's broker and vhost; this is not checked here.
     #[must_use]
     pub fn delayed_publisher(
         mut self,
@@ -213,6 +218,32 @@ impl Subscription {
 }
 
 pub struct ConsumerSet;
+
+fn validate_reliable_publishers(subscriptions: &[Subscription]) -> Result<(), ConsumerError> {
+    for subscription in subscriptions {
+        let (Some(DelayStrategy::TtlBuckets(plan)), Some(publisher)) =
+            (&subscription.delay_strategy, &subscription.publisher)
+        else {
+            continue;
+        };
+        if plan.expires() {
+            continue;
+        }
+        if !publisher.confirms_and_mandatory() {
+            return Err(ConsumerError::new(
+                ConsumerErrorKind::InvalidSubscription,
+                "reliable TTL requires a publisher with confirms and mandatory routing",
+            ));
+        }
+        if !publisher.has_reliable_delay_plan(plan) {
+            return Err(ConsumerError::new(
+                ConsumerErrorKind::InvalidSubscription,
+                "reliable TTL requires a publisher with the same delay plan",
+            ));
+        }
+    }
+    Ok(())
+}
 
 impl ConsumerSet {
     /// Configures the consumer set with a metrics registry shared by its caller.
@@ -262,6 +293,7 @@ impl ConsumerSet {
                 "reliable TTL requires manual acknowledgement and valid nonzero prefetch",
             ));
         }
+        validate_reliable_publishers(&subscriptions)?;
         let total_prefetch: u64 = subscriptions
             .iter()
             .map(|subscription| u64::from(subscription.prefetch.ceiling()))

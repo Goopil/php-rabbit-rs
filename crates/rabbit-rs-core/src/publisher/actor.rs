@@ -14,7 +14,7 @@ use tokio::{
 
 use crate::{
     metrics::{Metrics, MetricsSnapshot},
-    topology::delay::DelayStrategy,
+    topology::delay::{DelayStrategy, TtlBucketPlan},
     transport::{
         PublishConfirmation, PublishReceipt, PublisherChannel, TransportError, TransportResult,
     },
@@ -88,6 +88,12 @@ impl PublisherActor {
             matches!(config.safety, crate::config::SafetyMode::Blind),
             "the publish pump must exist if and only if the safety mode is Blind",
         );
+        let reliable_delay_plan = match &delay_strategy {
+            Some(DelayStrategy::TtlBuckets(plan)) if !plan.expires() => {
+                Some(Arc::new(plan.clone()))
+            }
+            _ => None,
+        };
         tokio::spawn(run_actor(
             channel,
             config,
@@ -101,6 +107,8 @@ impl PublisherActor {
             byte_budget,
             metrics,
             confirm_timeout: config.confirm_timeout,
+            confirms_and_mandatory: config.enables_confirms() && config.mandatory_flag(),
+            reliable_delay_plan,
             pump,
         }
     }
@@ -113,11 +121,21 @@ pub struct PublisherHandle {
     byte_budget: Arc<ByteBudget>,
     metrics: Metrics,
     confirm_timeout: Duration,
+    confirms_and_mandatory: bool,
+    reliable_delay_plan: Option<Arc<TtlBucketPlan>>,
     /// When `Some`, blind-mode publishes go directly to the pump instead of the actor.
     pump: Option<Arc<super::pump::PublishPump>>,
 }
 
 impl PublisherHandle {
+    pub(crate) const fn confirms_and_mandatory(&self) -> bool {
+        self.confirms_and_mandatory
+    }
+
+    pub(crate) fn has_reliable_delay_plan(&self, plan: &TtlBucketPlan) -> bool {
+        self.reliable_delay_plan.as_deref() == Some(plan)
+    }
+
     #[must_use]
     pub const fn confirm_timeout(&self) -> Duration {
         self.confirm_timeout
