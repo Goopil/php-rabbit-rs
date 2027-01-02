@@ -38,3 +38,21 @@ it('parses fragmented pause signals and discards oversized or untrusted lines', 
         ->and($events[4]['cause'])->toBe('SourceUnavailable')
         ->and($events[4]['message_id_sha256'])->toBeNull();
 });
+
+it('rejects records with malformed, duplicated, or missing fields', function (): void {
+    $reader = new PauseSignal;
+    $events = [];
+    $record = static function (array $event) use (&$events): void {
+        $events[] = $event;
+    };
+    $line = '[rabbit-rs.ttl_pause] error: version=1 pid=123 subscription_sha256='.str_repeat('a', 64).' generation=4 delivery_tag=7 kind=Publish';
+
+    $reader->feed(str_replace('kind=Publish', 'notapair kind=Publish', $line)."\n", $record);
+    $reader->feed(str_replace('generation=4', 'generation=4 generation=5', $line)."\n", $record);
+    $reader->feed(str_replace('delivery_tag=7 ', '', $line)."\n", $record);
+    $reader->feed(str_replace('version=1', 'version=3', $line)."\n", $record);
+    $reader->feed("\n", $record);
+    $reader->feed('[rabbit-rs.ttl_pause] error:'."\n", $record);
+
+    expect($events)->toBe([]);
+});
