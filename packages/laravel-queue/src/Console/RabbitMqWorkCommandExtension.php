@@ -23,10 +23,10 @@ use Illuminate\Support\Facades\Log;
  * The extension is registered by {@see RabbitMqServiceProvider::boot()} and is
  * only active when the `RABBIT_RS_WORKER_INDEX` environment variable is set.
  */
-final class RabbitMqWorkCommandExtension
+final readonly class RabbitMqWorkCommandExtension
 {
     public function __construct(
-        private readonly ?int $workerIndex = null,
+        private ?int $workerIndex = null,
     ) {}
 
     /**

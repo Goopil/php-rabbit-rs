@@ -6,7 +6,6 @@ use Rector\Config\RectorConfig;
 use Rector\Php55\Rector\String_\StringClassNameToClassConstantRector;
 use Rector\Php80\Rector\Class_\ClassPropertyAssignToConstructorPromotionRector;
 use Rector\Php81\Rector\Property\ReadOnlyPropertyRector;
-use Rector\Php82\Rector\Class_\ReadOnlyClassRector;
 use Rector\Set\ValueObject\SetList;
 use Rector\ValueObject\PhpVersion;
 
@@ -26,14 +25,15 @@ return static function (RectorConfig $rectorConfig): void {
     // strings (no use-import, no autoload trigger).
     // Constructor promotion skipped: promoted defaults are NOT applied when
     // the constructor is bypassed (Mockery partials) — declared defaults are.
-    // Readonly rules skipped: a readonly class with a promoted/defaulted
-    // property is PHP 8.3+ (defaults on readonly properties), which fatals on
-    // the ^8.2 floor, and DOWN_TO_PHP_82 does not de-class-readonly for
-    // property defaults — verified on MessageMapper.
+    // ReadOnlyPropertyRector skipped: a declared readonly property with a
+    // default value fatals on PHP 8.2 ("Readonly property ... cannot have
+    // default value", verified on 8.2.31) and DOWN_TO_PHP_82 does not undo
+    // it. ReadOnlyClassRector stays on: promoted defaults are constructor
+    // parameter defaults, which PHP 8.2 accepts inside readonly classes
+    // (verified on 8.2.31).
     $rectorConfig->skip([
         StringClassNameToClassConstantRector::class,
         ClassPropertyAssignToConstructorPromotionRector::class,
         ReadOnlyPropertyRector::class,
-        ReadOnlyClassRector::class,
     ]);
 };

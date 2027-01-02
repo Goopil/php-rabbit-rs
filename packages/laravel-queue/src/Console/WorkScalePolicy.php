@@ -16,7 +16,7 @@ namespace Goopil\RabbitRs\Laravel\Console;
  * at zero for the whole idle window (hysteresis, so a queue draining in a
  * burst does not flap the fleet).
  */
-final class WorkScalePolicy
+final readonly class WorkScalePolicy
 {
     /** Scale up when depth exceeds this multiple of the live workers. */
     private const UP_RATIO = 2.0;
@@ -25,10 +25,10 @@ final class WorkScalePolicy
     private const MAX_SHIFT = 2;
 
     public function __construct(
-        private readonly int $minWorkers,
-        private readonly int $maxWorkers,
-        private readonly float $cooldownSeconds,
-        private readonly int $idleSeconds,
+        private int $minWorkers,
+        private int $maxWorkers,
+        private float $cooldownSeconds,
+        private int $idleSeconds,
     ) {}
 
     /**
