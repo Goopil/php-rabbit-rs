@@ -1593,4 +1593,18 @@ mod tests {
         }
         assert!(map_header_value(&AMQPValue::Double(f64::NAN)).is_none());
     }
+
+    #[test]
+    fn canonical_headers_round_trip_without_changing_wire_types() {
+        let mut nested = FieldTable::default();
+        nested.insert("count".into(), AMQPValue::LongLongInt(3));
+        nested.insert(
+            "text".into(),
+            AMQPValue::LongString(b"payload".to_vec().into()),
+        );
+        let original = AMQPValue::FieldTable(nested);
+
+        let normalized = map_header_value(&original).expect("supported canonical headers");
+        assert_eq!(publish_header_value(&normalized), original);
+    }
 }
