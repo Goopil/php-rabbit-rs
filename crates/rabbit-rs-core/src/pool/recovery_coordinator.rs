@@ -4,7 +4,10 @@ use std::{
     error::Error,
     fmt,
     future::pending,
-    sync::{Arc, Mutex as StdMutex, MutexGuard},
+    sync::{
+        Arc, Mutex as StdMutex, MutexGuard,
+        atomic::{AtomicU64, Ordering},
+    },
     time::Duration,
 };
 
@@ -57,9 +60,8 @@ pub struct RecoveryCoordinator;
 pub struct RecoveryCoordinatorHandle {
     actor: ConnectionActorHandle,
     publisher: SharedPublisher,
-    /// Fires whenever the shared publisher slot gains a handle, so waiters
-    /// observe the field being set instead of polling it.
-    publisher_ready: watch::Receiver<()>,
+    /// Reports the generation whose publisher has finished adoption.
+    publisher_ready: watch::Receiver<u64>,
     consumers: SharedConsumers,
     context: Arc<CoordinatorContext>,
     establish_lock: EstablishLock,
@@ -165,7 +167,7 @@ impl RecoveryCoordinator {
         let (close_tx, close_rx) = mpsc::channel(1);
 
         let publisher: SharedPublisher = Arc::new(Mutex::new(None));
-        let (publisher_ready_tx, publisher_ready_rx) = watch::channel(());
+        let (publisher_ready_tx, publisher_ready_rx) = watch::channel(0);
         let consumers: SharedConsumers = Arc::new(Mutex::new(std::collections::HashMap::new()));
         let establish_lock: EstablishLock = Arc::new(Mutex::new(()));
 
@@ -177,6 +179,7 @@ impl RecoveryCoordinator {
             metrics: config.metrics,
             requested_profiles: config.requested_profiles,
             publisher_ready: publisher_ready_tx,
+            publisher_generation: AtomicU64::new(0),
         });
 
         let join = tokio::spawn(run_coordinator(
@@ -213,9 +216,28 @@ struct CoordinatorContext {
     config: Arc<ValidatedConfig>,
     metrics: Metrics,
     requested_profiles: RequestedProfiles,
-    /// Notifies publisher-acquisition waiters whenever the shared publisher
-    /// slot gains a handle (issue #196: bounded acquisition without polling).
-    publisher_ready: watch::Sender<()>,
+    /// Notifies waiters after the publisher adopts each generation.
+    publisher_ready: watch::Sender<u64>,
+    publisher_generation: AtomicU64,
+}
+
+async fn wait_for_publisher_adoption(
+    mut state: watch::Receiver<ConnectionState>,
+    mut publisher: watch::Receiver<u64>,
+) -> Option<()> {
+    loop {
+        let observed = state.borrow_and_update().clone();
+        let adopted = *publisher.borrow_and_update();
+        match observed {
+            ConnectionState::Ready { generation } if generation == adopted => return Some(()),
+            ConnectionState::Closed | ConnectionState::FailedPermanent { .. } => return Some(()),
+            _ => {}
+        }
+        tokio::select! {
+            result = state.changed() => { result.ok()?; }
+            result = publisher.changed() => { result.ok()?; }
+        }
+    }
 }
 
 impl RecoveryCoordinatorHandle {
@@ -314,6 +336,10 @@ impl RecoveryCoordinatorHandle {
         }
     }
 
+    pub(crate) async fn wait_for_publisher_adoption(&self) -> Option<()> {
+        wait_for_publisher_adoption(self.state.clone(), self.publisher_ready.clone()).await
+    }
+
     /// Returns the per-broker consumer set for the given worker profile.
     ///
     /// The set contains only the profile's subscriptions that belong to this
@@ -337,6 +363,11 @@ impl RecoveryCoordinatorHandle {
         let ConnectionState::Ready { generation } = self.state() else {
             return Err(not_ready());
         };
+        if self.context.config.delay().mode == crate::config::DelayMode::TtlReliable
+            && self.context.publisher_generation.load(Ordering::Acquire) != generation
+        {
+            return Err(not_ready());
+        }
         if let Some(handle) = self.consumers.lock().await.get(profile).cloned()
             && handle.generation() == generation
             && !handle.is_closed()
@@ -344,6 +375,11 @@ impl RecoveryCoordinatorHandle {
             return Ok(handle);
         }
         if !is_requested(&self.context, profile) {
+            return Err(not_ready());
+        }
+        if self.context.config.delay().mode == crate::config::DelayMode::TtlReliable
+            && self.publisher.lock().await.is_none()
+        {
             return Err(not_ready());
         }
         match establish_requested_profile(
@@ -629,6 +665,9 @@ impl DelayKeepAlive {
         let DelayStrategy::TtlBuckets(plan) = DelayStrategy::compile(config) else {
             return None;
         };
+        if !plan.expires() {
+            return None;
+        }
         Some(Self {
             period: (plan.expiry_margin() / 2).max(Duration::from_millis(1)),
             plan,
@@ -742,6 +781,20 @@ async fn recover_generation(
     consumers: &SharedConsumers,
     establish_lock: &EstablishLock,
 ) -> Result<(), CoordinatorError> {
+    if generation > 1 && context.config.delay().mode == crate::config::DelayMode::TtlReliable {
+        let _establishing = establish_lock.lock().await;
+        let mut retired = consumers.lock().await;
+        let results = tokio::time::timeout(
+            Duration::from_secs(3),
+            futures_util::future::join_all(retired.values().map(ConsumerSetHandle::close_and_wait)),
+        )
+        .await
+        .map_err(|_| CoordinatorError::internal("retired consumers did not stop"))?;
+        for result in results {
+            result.map_err(CoordinatorError::Consumer)?;
+        }
+        retired.clear();
+    }
     // Step 1: Open publisher channel.
     let publisher_channel: Arc<dyn PublisherChannel> =
         Arc::from(actor.open_publisher().await.map_err(|_| {
@@ -791,10 +844,12 @@ async fn recover_generation(
             Some(delay_strategy),
         );
         *publisher.lock().await = Some(handle);
-        // Wake publisher-acquisition waiters: the slot transition is invisible
-        // to connection-state watchers (the state stays Ready across it).
-        context.publisher_ready.send_replace(());
     }
+
+    context
+        .publisher_generation
+        .store(generation, Ordering::Release);
+    context.publisher_ready.send_replace(generation);
 
     // Step 4: Re-establish consumers (open channels → QoS → basic_consume → update_generation).
     //
@@ -878,6 +933,8 @@ async fn establish_requested_profile(
             None => return Ok(()),
         },
     };
+    crate::client::validate_retry_destinations(&context.config, &worker)
+        .map_err(|error| CoordinatorError::Transport(TransportError::config(error.to_string())))?;
     let connection_key = crate::pool::ConnectionKey::from_config(&context.config);
     let delay_strategy = crate::topology::delay::DelayStrategy::compile(&context.config);
     let pub_handle = publisher.lock().await.clone();
@@ -921,7 +978,11 @@ async fn establish_requested_profile(
             sub = sub.delayed_publisher(
                 publisher.clone(),
                 crate::publisher::Destination::new(
-                    sub_config.queue.clone(),
+                    if context.config.delay().mode == crate::config::DelayMode::TtlReliable {
+                        String::new()
+                    } else {
+                        sub_config.queue.clone()
+                    },
                     sub_config.queue.clone(),
                 ),
             );
@@ -1040,6 +1101,46 @@ pub(crate) fn transport_error_from_kind(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test(start_paused = true)]
+    async fn publisher_adoption_waits_for_matching_ready_generation_and_respects_timeout() {
+        let (state_tx, state_rx) = watch::channel(ConnectionState::Ready { generation: 1 });
+        let (publisher_tx, publisher_rx) = watch::channel(0_u64);
+        let waiting = wait_for_publisher_adoption(state_rx.clone(), publisher_rx.clone());
+        tokio::pin!(waiting);
+        assert!(futures_util::poll!(&mut waiting).is_pending());
+        publisher_tx.send_replace(1);
+        assert!(futures_util::poll!(&mut waiting).is_ready());
+
+        let late = wait_for_publisher_adoption(state_rx.clone(), publisher_rx.clone());
+        tokio::pin!(late);
+        assert!(futures_util::poll!(&mut late).is_ready());
+
+        state_tx.send_replace(ConnectionState::Connecting { attempt: 1 });
+        let transition = wait_for_publisher_adoption(state_rx.clone(), publisher_rx.clone());
+        tokio::pin!(transition);
+        assert!(futures_util::poll!(&mut transition).is_pending());
+        publisher_tx.send_replace(2);
+        assert!(futures_util::poll!(&mut transition).is_pending());
+        state_tx.send_replace(ConnectionState::Ready { generation: 2 });
+        assert!(futures_util::poll!(&mut transition).is_ready());
+
+        state_tx.send_replace(ConnectionState::Ready { generation: 3 });
+        let blocked = tokio::time::timeout(
+            Duration::from_secs(1),
+            wait_for_publisher_adoption(state_rx.clone(), publisher_rx.clone()),
+        );
+        tokio::pin!(blocked);
+        assert!(futures_util::poll!(&mut blocked).is_pending());
+        tokio::time::advance(Duration::from_secs(1)).await;
+        assert!(blocked.await.is_err());
+
+        let closed = wait_for_publisher_adoption(state_rx, publisher_rx);
+        tokio::pin!(closed);
+        assert!(futures_util::poll!(&mut closed).is_pending());
+        state_tx.send_replace(ConnectionState::Closed);
+        assert!(futures_util::poll!(&mut closed).is_ready());
+    }
 
     #[test]
     fn permanent_consumer_cause_stays_permanent() {

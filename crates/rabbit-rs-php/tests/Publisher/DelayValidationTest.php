@@ -28,6 +28,31 @@ function pubMessageWithDelay(string $messageId, int $delayMs): array
 }
 
 describe('delay validation', function () {
+    it('rejects a reliable TTL destination before publication is accepted', function (): void {
+        $config = ttlDelayConfig();
+        $config['delay']['mode'] = 'ttl_reliable';
+        $config['delay']['reliable'] = [
+            'max_messages' => 100,
+            'max_bytes' => 10000,
+            'destinations' => [['exchange' => 'jobs', 'routing_key' => 'default']],
+        ];
+        $pool = testingPool($config, ['confirmed_publications' => 1]);
+
+        try {
+            $rejected = [...pubMessageWithDelay('disallowed', 1000), 'routing_key' => 'other'];
+            try {
+                $pool->publish($rejected);
+                expect(false)->toBeTrue('the destination must be refused');
+            } catch (\Goopil\RabbitRs\Exception $exception) {
+                expect($exception->getMessage())->toContain('message.delay_ms')
+                    ->and($exception->getMessage())->toContain('not allowed');
+            }
+            expect($pool->publish(pubMessageWithDelay('allowed', 1000)))->toBe('allowed');
+        } finally {
+            $pool->close();
+        }
+    });
+
     it('rejects a delay beyond the largest TTL bucket naming the limit', function (): void {
         $pool = testingPool(ttlDelayConfig(), ['confirmed_publications' => 1]);
 

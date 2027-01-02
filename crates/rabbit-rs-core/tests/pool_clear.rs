@@ -36,8 +36,8 @@ use rabbit_rs_core::{
     client::{ClientErrorKind, ClientPool},
     config::{
         BrokerConfig, Config, ConsumerConfigSection, Credentials, DelayConfig, DelayMode, Endpoint,
-        PrefetchConfig, PublisherConfigSection, RouteConfig, SchedulerConfig, SubscriptionConfig,
-        TlsConfig, TopologyMode, WorkerProfile,
+        PrefetchConfig, PublisherConfigSection, ReliableDelayConfig, ReliableDelayDestination,
+        RouteConfig, SchedulerConfig, SubscriptionConfig, TlsConfig, TopologyMode, WorkerProfile,
     },
     publisher::{Destination, MessageProperties, PublishOutcome, PublishRequest},
     topology::delay::DelayStrategy,
@@ -351,6 +351,13 @@ async fn deliveries_after_a_purge_carry_the_pre_existing_generation() {
 /// `default` publishes `jobs` through the `jobs` exchange, and delayed
 /// dispatches land in the destination's synthesized bucket queues.
 fn ttl_delay_config() -> rabbit_rs_core::config::ValidatedConfig {
+    ttl_delay_config_with(DelayConfig {
+        mode: DelayMode::Ttl,
+        ..DelayConfig::default()
+    })
+}
+
+fn ttl_delay_config_with(delay: DelayConfig) -> rabbit_rs_core::config::ValidatedConfig {
     Config {
         brokers: vec![BrokerConfig {
             name: "default".to_owned(),
@@ -383,10 +390,7 @@ fn ttl_delay_config() -> rabbit_rs_core::config::ValidatedConfig {
                 routing_key: "{queue}".to_owned(),
             },
         )]),
-        delay: DelayConfig {
-            mode: DelayMode::Ttl,
-            ..DelayConfig::default()
-        },
+        delay,
         dead_letter: None,
         delivery_limit: None,
         publisher: PublisherConfigSection::default(),
@@ -396,6 +400,40 @@ fn ttl_delay_config() -> rabbit_rs_core::config::ValidatedConfig {
     }
     .validate()
     .expect("valid ttl delay config")
+}
+
+fn reliable_ttl_delay_config() -> rabbit_rs_core::config::ValidatedConfig {
+    ttl_delay_config_with(DelayConfig {
+        mode: DelayMode::TtlReliable,
+        reliable: Some(ReliableDelayConfig {
+            max_messages: 100,
+            max_bytes: 10_000,
+            destinations: vec![ReliableDelayDestination {
+                exchange: String::new(),
+                routing_key: "jobs".to_owned(),
+            }],
+        }),
+        ..DelayConfig::default()
+    })
+}
+
+#[tokio::test(start_paused = true)]
+async fn clear_route_purges_reliable_consumer_retry_buckets() {
+    let config = reliable_ttl_delay_config();
+    let DelayStrategy::TtlBuckets(plan) = DelayStrategy::compile(&config) else {
+        panic!("reliable mode must use TTL buckets");
+    };
+    let expected = plan.expected_queue_names(&Destination::new("", "jobs"));
+    let transport = Arc::new(MockTransport::default());
+    let pool = ClientPool::new(Arc::new(config), transport.clone());
+    pool.clear_route("default", "jobs")
+        .await
+        .expect("clear route");
+    let purged = purged_queues(&transport);
+    for bucket in expected {
+        assert!(purged.contains(&bucket), "retry bucket {bucket} not purged");
+    }
+    pool.close().await.unwrap();
 }
 
 /// The bucket queue names the compiled plan produces for the route
@@ -515,6 +553,63 @@ async fn clear_route_tolerates_buckets_already_swept_by_the_gc() {
         "every planned bucket must be purged despite the missing first bucket"
     );
 
+    pool.close().await.expect("close pool");
+}
+
+#[tokio::test(start_paused = true)]
+async fn reliable_clear_ignores_only_typed_missing_queue_errors() {
+    for (error, expected_success) in [
+        (
+            TransportError::protocol_with_code(404, "missing queue"),
+            true,
+        ),
+        (
+            TransportError::protocol_with_code(406, "precondition failed"),
+            false,
+        ),
+        (
+            TransportError::protocol("unclassified protocol failure"),
+            false,
+        ),
+    ] {
+        let transport = Arc::new(MockTransport::default());
+        let pool = ClientPool::new(Arc::new(reliable_ttl_delay_config()), transport.clone());
+        pool.purge_queue("default", "jobs").await.expect("warm-up");
+        transport.push_operation_result(Ok(()));
+        transport.push_operation_result(Err(error));
+
+        let result = pool.clear_route("default", "jobs").await;
+        assert_eq!(
+            result.is_ok(),
+            expected_success,
+            "unexpected clear result: {result:?}"
+        );
+        let attempted = purged_queues(&transport)
+            .into_iter()
+            .filter(|queue| queue.starts_with("rabbit-rs.delay."))
+            .count();
+        if expected_success {
+            assert!(attempted > 1, "a missing bucket must not stop the sweep");
+        } else {
+            assert_eq!(attempted, 1, "other protocol failures must stop the sweep");
+        }
+        pool.close().await.expect("close pool");
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn legacy_clear_preserves_protocol_error_handling() {
+    let transport = Arc::new(MockTransport::default());
+    let pool = ClientPool::new(Arc::new(ttl_delay_config()), transport.clone());
+    pool.purge_queue("default", "jobs").await.expect("warm-up");
+    transport.push_operation_result(Ok(()));
+    transport.push_operation_result(Err(TransportError::protocol_with_code(
+        406,
+        "precondition failed",
+    )));
+    pool.clear_route("default", "jobs")
+        .await
+        .expect("legacy protocol handling remains unchanged");
     pool.close().await.expect("close pool");
 }
 

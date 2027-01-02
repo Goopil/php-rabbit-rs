@@ -363,6 +363,24 @@ pub enum DelayMode {
     Auto,
     Plugin,
     Ttl,
+    TtlReliable,
+}
+
+/// Bounds and destinations for non-expiring reliable TTL queues.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq)]
+#[serde(deny_unknown_fields)]
+pub struct ReliableDelayConfig {
+    pub max_messages: i64,
+    pub max_bytes: i64,
+    pub destinations: Vec<ReliableDelayDestination>,
+}
+
+/// An exact permitted dead-letter destination.
+#[derive(Clone, Debug, Deserialize, Eq, Ord, PartialEq, PartialOrd)]
+#[serde(deny_unknown_fields)]
+pub struct ReliableDelayDestination {
+    pub exchange: String,
+    pub routing_key: String,
 }
 
 /// Bounded delayed-delivery configuration shared by topology and publishers.
@@ -375,6 +393,7 @@ pub struct DelayConfig {
     pub max_buckets: usize,
     #[serde(deserialize_with = "deserialize_duration_seconds")]
     pub queue_expiry_margin: Duration,
+    pub reliable: Option<ReliableDelayConfig>,
 }
 
 impl Default for DelayConfig {
@@ -389,6 +408,7 @@ impl Default for DelayConfig {
             ],
             max_buckets: 8,
             queue_expiry_margin: Duration::from_mins(1),
+            reliable: None,
         }
     }
 }
@@ -668,7 +688,7 @@ impl Config {
 
         Self::validate_unique_worker_names(&self.workers)?;
         for worker in &mut self.workers {
-            Self::validate_worker(worker, &broker_names)?;
+            Self::validate_worker(worker, &broker_names, self.delay.mode)?;
 
             worker
                 .subscriptions
@@ -683,6 +703,17 @@ impl Config {
         Self::validate_dead_letter(self.dead_letter.as_ref(), self.topology_mode)?;
 
         Self::validate_delay(&self.delay)?;
+        if self.delay.mode == DelayMode::TtlReliable
+            && self.publisher.effective_safety() != SafetyMode::Safe
+        {
+            return Err(ConfigError::new(
+                "publisher.safety",
+                "ttl_reliable requires safe publisher confirms",
+            ));
+        }
+        if let Some(reliable) = &mut self.delay.reliable {
+            reliable.destinations.sort_unstable();
+        }
 
         if self.consumer.wait_timeout < Duration::from_secs(1)
             || self.consumer.wait_timeout > Duration::from_hours(24)
@@ -975,6 +1006,7 @@ impl Config {
     fn validate_worker(
         worker: &WorkerProfile,
         broker_names: &HashSet<&str>,
+        delay_mode: DelayMode,
     ) -> Result<(), ConfigError> {
         let worker_name = worker.name.as_str();
         if worker.subscriptions.is_empty() {
@@ -1018,6 +1050,7 @@ impl Config {
                      delivery as oversized, which the consumer then acknowledges and discards",
                 ));
             }
+            Self::validate_reliable_consumer_ack(subscription, delay_mode, &path)?;
             let prefetch_base = format!(
                 "workers.{worker_name}.subscriptions.{}.prefetch",
                 subscription.name
@@ -1080,7 +1113,95 @@ impl Config {
         Ok(())
     }
 
-    fn validate_delay(delay: &DelayConfig) -> Result<(), ConfigError> {
+    fn validate_reliable_consumer_ack(
+        subscription: &SubscriptionConfig,
+        delay_mode: DelayMode,
+        path: &str,
+    ) -> Result<(), ConfigError> {
+        if delay_mode == DelayMode::TtlReliable {
+            let field = if subscription.no_ack {
+                Some("no_ack")
+            } else if subscription.early_ack {
+                Some("early_ack")
+            } else {
+                None
+            };
+            if let Some(field) = field {
+                return Err(ConfigError::new(
+                    format!("{path}.{field}"),
+                    "ttl_reliable requires manual consumer acknowledgements",
+                ));
+            }
+        }
+        Ok(())
+    }
+
+    pub(crate) fn validate_delay(delay: &DelayConfig) -> Result<(), ConfigError> {
+        match (delay.mode, &delay.reliable) {
+            (DelayMode::TtlReliable, Some(reliable)) => {
+                if delay
+                    .buckets
+                    .iter()
+                    .any(|bucket| bucket.as_millis() > u128::from(u32::MAX))
+                {
+                    return Err(ConfigError::new(
+                        "delay.buckets",
+                        "ttl_reliable buckets must fit the broker millisecond range",
+                    ));
+                }
+                if reliable.max_messages <= 0 {
+                    return Err(ConfigError::new(
+                        "delay.reliable.max_messages",
+                        "must be greater than zero",
+                    ));
+                }
+                if reliable.max_bytes <= 0 {
+                    return Err(ConfigError::new(
+                        "delay.reliable.max_bytes",
+                        "must be greater than zero",
+                    ));
+                }
+                if reliable.destinations.is_empty() || reliable.destinations.len() > 128 {
+                    return Err(ConfigError::new(
+                        "delay.reliable.destinations",
+                        "must contain between 1 and 128 destinations",
+                    ));
+                }
+                let mut seen = HashSet::new();
+                for (index, destination) in reliable.destinations.iter().enumerate() {
+                    for (field, value) in [
+                        ("exchange", &destination.exchange),
+                        ("routing_key", &destination.routing_key),
+                    ] {
+                        if value.len() > 255 || value.contains('\0') {
+                            return Err(ConfigError::new(
+                                format!("delay.reliable.destinations.{index}.{field}"),
+                                "must be at most 255 bytes and contain no NUL",
+                            ));
+                        }
+                    }
+                    if !seen.insert((&destination.exchange, &destination.routing_key)) {
+                        return Err(ConfigError::new(
+                            format!("delay.reliable.destinations.{index}"),
+                            "duplicate destination",
+                        ));
+                    }
+                }
+            }
+            (DelayMode::TtlReliable, None) => {
+                return Err(ConfigError::new(
+                    "delay.reliable",
+                    "required for ttl_reliable mode",
+                ));
+            }
+            (_, Some(_)) => {
+                return Err(ConfigError::new(
+                    "delay.reliable",
+                    "only allowed for ttl_reliable mode",
+                ));
+            }
+            (_, None) => {}
+        }
         if delay.buckets.is_empty() {
             return Err(ConfigError::new(
                 "delay.buckets",
@@ -1197,7 +1318,7 @@ impl ValidatedConfig {
             scheduler: SchedulerConfig::weighted_fair(),
         };
         let broker_names: HashSet<&str> = self.brokers.iter().map(|b| b.name.as_str()).collect();
-        Config::validate_worker(&worker, &broker_names)?;
+        Config::validate_worker(&worker, &broker_names, self.delay.mode)?;
         Config::validate_route_binding(
             self.routes(),
             self.topology_mode(),
@@ -1328,10 +1449,7 @@ impl ConfigFingerprint {
             }
         }
 
-        hash_value(&mut digest, delay_mode_name(config.delay.mode));
-        hash_value(&mut digest, &format!("{:?}", config.delay.buckets));
-        digest.update(config.delay.max_buckets.to_be_bytes());
-        digest.update(config.delay.queue_expiry_margin.as_secs().to_be_bytes());
+        hash_delay(&mut digest, &config.delay);
 
         if let Some(dl) = &config.dead_letter {
             hash_value(&mut digest, "dead_letter");
@@ -1380,6 +1498,21 @@ impl ConfigFingerprint {
         );
 
         Self(digest.finalize().into())
+    }
+}
+
+fn hash_delay(digest: &mut Sha256, delay: &DelayConfig) {
+    hash_value(digest, delay_mode_name(delay.mode));
+    hash_value(digest, &format!("{:?}", delay.buckets));
+    digest.update(delay.max_buckets.to_be_bytes());
+    digest.update(delay.queue_expiry_margin.as_secs().to_be_bytes());
+    if let Some(reliable) = &delay.reliable {
+        digest.update(reliable.max_messages.to_be_bytes());
+        digest.update(reliable.max_bytes.to_be_bytes());
+        for destination in &reliable.destinations {
+            hash_value(digest, &destination.exchange);
+            hash_value(digest, &destination.routing_key);
+        }
     }
 }
 
@@ -1483,6 +1616,7 @@ const fn delay_mode_name(mode: DelayMode) -> &'static str {
         DelayMode::Auto => "auto",
         DelayMode::Plugin => "plugin",
         DelayMode::Ttl => "ttl",
+        DelayMode::TtlReliable => "ttl_reliable",
     }
 }
 

@@ -6,6 +6,14 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 Releases `v0.0.1` and `v0.0.2` predate this changelog; their tags remain available in the repository.
 
+## [Unreleased]
+
+### Added
+
+- Opt-in `ttl_reliable` delayed delivery with bounded quorum buckets and a
+  local subscription pause for failed delayed releases. This mode requires
+  compatible broker policies and an operator-managed recovery procedure.
+
 ## [0.6.0](https://github.com/Goopil/php-rabbit-rs/compare/v0.5.0...v0.6.0) (2027-01-01)
 
 
@@ -20,6 +28,7 @@ Releases `v0.0.1` and `v0.0.2` predate this changelog; their tags remain availab
 * **release:** address automation review findings ([#460](https://github.com/Goopil/php-rabbit-rs/issues/460)) ([32d0c56](https://github.com/Goopil/php-rabbit-rs/commit/32d0c567609f5d7ea620ef9aaa6392635121fdad))
 * **release:** make Known limitations optional ([#463](https://github.com/Goopil/php-rabbit-rs/issues/463)) ([78a23a9](https://github.com/Goopil/php-rabbit-rs/commit/78a23a98b83e2f183fb3b584672c4ae5ebfd9b1d))
 * **release:** Point split-laravel at the canonical mirror name ([#459](https://github.com/Goopil/php-rabbit-rs/issues/459)) ([47fdef8](https://github.com/Goopil/php-rabbit-rs/commit/47fdef891c8a71d7e0f38b93854c070fc0073ed0)), refs [#395](https://github.com/Goopil/php-rabbit-rs/issues/395)
+
 ## [0.5.0] - 2026-12-31
 
 ### Added
@@ -888,6 +897,7 @@ pipeline end to end after fixing the issues below.
 - `delivery_limit` without `dead_letter` is rejected to prevent silent message loss.
 - Linux builds: version-script linker fixes; Pest v4 upgrade for Laravel 13 support.
 
+[Unreleased]: https://github.com/Goopil/php-rabbit-rs/compare/v0.6.0...HEAD
 [0.5.0]: https://github.com/Goopil/php-rabbit-rs/compare/v0.4.0...v0.5.0
 [0.4.0]: https://github.com/Goopil/php-rabbit-rs/compare/v0.3.15...v0.4.0
 [0.3.15]: https://github.com/Goopil/php-rabbit-rs/compare/v0.3.14...v0.3.15

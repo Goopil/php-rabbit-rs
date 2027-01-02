@@ -94,6 +94,7 @@ describe('method signatures', function () {
                 ], 'void'],
                 'drainErrors' => [[], 'array'],
                 'getPrefetchStats' => [[], 'array'],
+                'getPausedSubscriptions' => [[], 'array'],
                 'close' => [[], 'void'],
             ],
             $delivery => [

@@ -392,6 +392,98 @@ describe('credentials and tls', function (): void {
 });
 
 describe('delay', function (): void {
+    it('compiles explicit reliable TTL limits and destinations into the native configuration', function (): void {
+        $reliable = [
+            'max_messages' => '100',
+            'max_bytes' => '1048576',
+            'destinations' => [['exchange' => '', 'routing_key' => 'orders']],
+        ];
+        $compiled = ConnectionCompiler::compile('orders', [
+            'queue' => 'default',
+            'delay' => ['mode' => 'ttl_reliable', 'reliable' => $reliable],
+        ]);
+
+        expect($compiled['native']['delay']['mode'])->toBe('ttl_reliable')
+            ->and($compiled['native']['delay']['reliable'])->toBe([
+                'max_messages' => 100,
+                'max_bytes' => 1048576,
+                'destinations' => [['exchange' => '', 'routing_key' => 'orders']],
+            ]);
+    });
+
+    it('requires safe publishing for reliable TTL even when inherited from defaults', function (string $safety): void {
+        $delay = ['mode' => 'ttl_reliable', 'reliable' => [
+            'max_messages' => 1, 'max_bytes' => 1,
+            'destinations' => [['exchange' => '', 'routing_key' => 'orders']],
+        ]];
+        expectCompileRejected(['delay' => $delay, 'safety' => $safety], 'queue.connections.orders.safety');
+        expect(fn (): array => ConnectionCompiler::compile('orders', ['queue' => 'default', 'delay' => $delay], ['safety' => $safety]))
+            ->toThrow(InvalidArgumentException::class, 'queue.connections.orders.safety');
+    })->with(['unsafe', 'blind']);
+
+    it('rejects auto-acknowledgements for reliable TTL but preserves legacy modes', function (bool $earlyAck, bool $noAck, string $field): void {
+        $reliable = ['max_messages' => 1, 'max_bytes' => 1, 'destinations' => [['exchange' => '', 'routing_key' => 'orders']]];
+        $config = [
+            'queue' => 'orders', 'best_effort' => true,
+            'subscriptions' => ['jobs' => ['queue' => 'orders', 'early_ack' => $earlyAck, 'no_ack' => $noAck]],
+            'delay' => ['mode' => 'ttl_reliable', 'reliable' => $reliable],
+        ];
+        expectCompileRejected($config, 'queue.connections.orders.subscriptions.jobs.'.$field);
+
+        $inherited = $config;
+        unset($inherited['delay']);
+        expect(fn (): array => ConnectionCompiler::compile('orders', $inherited, ['delay' => $config['delay']]))
+            ->toThrow(InvalidArgumentException::class, 'queue.connections.orders.subscriptions.jobs.'.$field);
+
+        foreach (['ttl', 'plugin', 'auto'] as $mode) {
+            $config['delay'] = ['mode' => $mode];
+            $compiled = ConnectionCompiler::compile('orders', $config);
+            expect($compiled['native']['workers'][0]['subscriptions'][0]['early_ack'])->toBe($earlyAck)
+                ->and($compiled['native']['workers'][0]['subscriptions'][0]['no_ack'])->toBe($noAck);
+        }
+    })->with([
+        'early ack' => [true, false, 'early_ack'],
+        'broker auto ack' => [true, true, 'no_ack'],
+    ]);
+
+    it('bounds reliable TTL buckets in seconds at the AMQP millisecond limit', function (): void {
+        $reliable = ['max_messages' => 1, 'max_bytes' => 1, 'destinations' => [['exchange' => '', 'routing_key' => 'orders']]];
+        $delay = ['mode' => 'ttl_reliable', 'reliable' => $reliable, 'buckets' => [1, '4294967']];
+        $compiled = ConnectionCompiler::compile('orders', ['queue' => 'default', 'safety' => 'safe', 'delay' => $delay]);
+        expect($compiled['native']['delay']['buckets'])->toBe([1, 4294967]);
+        $delay['buckets'][1] = '4294968';
+        expectCompileRejected(['delay' => $delay], 'queue.connections.orders.delay.buckets.1');
+        $delay['buckets'][1] = '99999999999999999999999999999';
+        expectCompileRejected(['delay' => $delay], 'queue.connections.orders.delay.buckets.1');
+    });
+
+    it('keeps legacy TTL settings unchanged', function (string $mode, string $safety): void {
+        $compiled = ConnectionCompiler::compile('orders', [
+            'queue' => 'default', 'safety' => $safety,
+            'delay' => ['mode' => $mode, 'buckets' => [4294968]],
+        ]);
+        expect($compiled['publisher']['safety'])->toBe($safety)
+            ->and($compiled['native']['delay']['buckets'])->toBe([4294968]);
+    })->with(['ttl', 'plugin', 'auto'])->with(['unsafe', 'blind']);
+
+    it('rejects invalid reliable TTL configuration at its exact path', function (array $delay, string $suffix): void {
+        expectCompileRejected(['delay' => $delay], 'queue.connections.orders.delay'.$suffix);
+    })->with([
+        'missing reliable block' => [['mode' => 'ttl_reliable'], '.reliable'],
+        'zero max_messages' => [['mode' => 'ttl_reliable', 'reliable' => ['max_messages' => 0, 'max_bytes' => 1, 'destinations' => [['exchange' => '', 'routing_key' => 'x']]]], '.reliable.max_messages'],
+        'overflow max_bytes' => [['mode' => 'ttl_reliable', 'reliable' => ['max_messages' => 1, 'max_bytes' => '9223372036854775808', 'destinations' => [['exchange' => '', 'routing_key' => 'x']]]], '.reliable.max_bytes'],
+        'empty destinations' => [['mode' => 'ttl_reliable', 'reliable' => ['max_messages' => 1, 'max_bytes' => 1, 'destinations' => []]], '.reliable.destinations'],
+        'too many destinations' => [['mode' => 'ttl_reliable', 'reliable' => ['max_messages' => 1, 'max_bytes' => 1, 'destinations' => array_fill(0, 129, ['exchange' => '', 'routing_key' => 'x'])]], '.reliable.destinations'],
+        'duplicate destinations' => [['mode' => 'ttl_reliable', 'reliable' => ['max_messages' => 1, 'max_bytes' => 1, 'destinations' => [['exchange' => '', 'routing_key' => 'x'], ['exchange' => '', 'routing_key' => 'x']]]], '.reliable.destinations.1'],
+        'non-list destinations' => [['mode' => 'ttl_reliable', 'reliable' => ['max_messages' => 1, 'max_bytes' => 1, 'destinations' => ['jobs' => ['exchange' => '', 'routing_key' => 'x']]]], '.reliable.destinations'],
+        'invalid UTF-8 exchange' => [['mode' => 'ttl_reliable', 'reliable' => ['max_messages' => 1, 'max_bytes' => 1, 'destinations' => [['exchange' => "\xFF", 'routing_key' => 'x']]]], '.reliable.destinations.0.exchange'],
+        'reliable settings on legacy mode' => [['mode' => 'ttl', 'reliable' => ['max_messages' => 1, 'max_bytes' => 1, 'destinations' => [['exchange' => '', 'routing_key' => 'x']]]], '.reliable'],
+        'invalid routing key' => [['mode' => 'ttl_reliable', 'reliable' => ['max_messages' => 1, 'max_bytes' => 1, 'destinations' => [['exchange' => '', 'routing_key' => str_repeat('x', 256)]]]], '.reliable.destinations.0.routing_key'],
+        'nul exchange' => [['mode' => 'ttl_reliable', 'reliable' => ['max_messages' => 1, 'max_bytes' => 1, 'destinations' => [['exchange' => "bad\0name", 'routing_key' => 'x']]]], '.reliable.destinations.0.exchange'],
+        'unknown key' => [['mode' => 'ttl_reliable', 'reliable' => ['max_messages' => 1, 'max_bytes' => 1, 'destinations' => [['exchange' => '', 'routing_key' => 'x']], 'extra' => true]], '.reliable.extra'],
+        'unknown destination key' => [['mode' => 'ttl_reliable', 'reliable' => ['max_messages' => 1, 'max_bytes' => 1, 'destinations' => [['exchange' => '', 'routing_key' => 'x', 'extra' => true]]]], '.reliable.destinations.0.extra'],
+    ]);
+
     it('rejects an unknown delay mode with the exact path', function (): void {
         expectCompileRejected(['delay' => ['mode' => 'cron']], 'queue.connections.orders.delay.mode');
     });

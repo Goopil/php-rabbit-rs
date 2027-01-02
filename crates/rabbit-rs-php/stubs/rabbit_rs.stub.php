@@ -111,6 +111,18 @@ namespace Goopil\RabbitRs {
         public function drainErrors(): array {}
 
         /**
+         * Returns the current process-local reliable TTL pause incidents.
+         * Reading this snapshot does not clear it; delivery tags are scoped to
+         * the listed connection generation and are not stable message IDs.
+         *
+         * The message ID hash is provided only when the producer supplied a
+         * nonempty ID; predictable IDs can still be guessed from their hashes.
+         *
+         * @return list<array{subscription: string, error_kind: string, cause: string, message_id_sha256?: string, delivery_tag: int, generation: int}>
+         */
+        public function getPausedSubscriptions(): array {}
+
+        /**
          * Returns per-subscription prefetch state for observability.
          *
          * Returns an array keyed by subscription name; each entry contains

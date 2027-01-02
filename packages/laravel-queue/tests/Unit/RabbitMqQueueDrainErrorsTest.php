@@ -296,6 +296,26 @@ it('drainSettlementErrors logs MaxAttempts errors at error level', function (): 
         && ($context['subscription'] ?? null) === 'auto');
 });
 
+it('does not report a pending poison settlement as settled', function (string $kind): void {
+    [$queue, $pool] = makeDrainQueue();
+    warmConsumerCache($queue);
+    $consumer = $pool->consumerFor('__auto__.orders-eu');
+    $consumer->pushError([
+        'delivery_tag' => 3,
+        'subscription' => 'auto',
+        'error_kind' => $kind,
+        // Proposed structured status: the native bridge does not emit it yet.
+        'settlement_status' => 'pending',
+        'message' => 'poison settlement pending',
+    ]);
+
+    Log::spy();
+    $queue->drainSettlementErrors();
+
+    Log::shouldHaveReceived('error', fn (string $message, array $context): bool => $message === 'rabbit-rs: poison settlement pending'
+        && ($context['settlement_status'] ?? null) === 'pending');
+})->with(['MaxAttempts', 'InvalidDelay']);
+
 it('drainSettlementErrors logs a refused delayed release at error level without throwing', function (): void {
     [$queue, $pool] = makeDrainQueue();
     warmConsumerCache($queue);

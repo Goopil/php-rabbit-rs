@@ -294,6 +294,9 @@ impl DeliveryToken {
     /// [`SettlementErrorKind::Closed`] if the command channel is closed
     /// (state becomes `Lost`).
     pub(crate) fn try_settle(&self, settlement: Settlement) -> Result<(), SettlementErrorKind> {
+        if self.inner.settling.load(Ordering::Acquire) {
+            return Err(SettlementErrorKind::AlreadySettled);
+        }
         let terminal = match &settlement {
             Settlement::Release(delay) if delay.is_zero() => DeliveryState::Rejected as u8,
             Settlement::Ack | Settlement::Release(_) => DeliveryState::Acked as u8,
@@ -341,6 +344,7 @@ pub struct DeliveryTokenInner {
     pub(crate) channel_id: u16,
     pub(crate) delivery_tag: u64,
     pub(crate) message_id: MessageId,
+    pub(crate) message_id_provided: bool,
     pub(crate) correlation_id: Option<String>,
     pub(crate) payload: Bytes,
     pub(crate) headers: Arc<Headers>,
@@ -374,6 +378,7 @@ pub(crate) struct DeliveryIdentity {
     pub generation: u64,
     pub channel_id: u16,
     pub delivery_tag: u64,
+    pub message_id_provided: bool,
 }
 
 impl DeliveryTokenInner {
@@ -400,6 +405,7 @@ impl DeliveryTokenInner {
             channel_id: identity.channel_id,
             delivery_tag: identity.delivery_tag,
             message_id,
+            message_id_provided: identity.message_id_provided,
             correlation_id,
             payload,
             headers,
@@ -510,6 +516,43 @@ pub enum ConsumerErrorKind {
     InvalidDelay,
 }
 
+/// Sanitized, fixed classification of a reliable TTL pause.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum PauseCause {
+    /// The source stream ended or reported an error.
+    SourceUnavailable,
+    /// The source lookahead reached a configured limit.
+    SourceCapacity,
+    /// A delayed-release publisher is unavailable.
+    MissingPublisher,
+    /// A delayed-release destination is unavailable.
+    MissingDestination,
+    /// No delay strategy was resolved.
+    MissingDelayStrategy,
+    /// The delay cannot be represented or no configured bucket can hold it.
+    DelayNotSupported,
+    /// The destination is not on the configured allowlist.
+    DestinationNotAllowed,
+    /// The publisher buffer has insufficient capacity.
+    PublisherBackpressure,
+    /// `RabbitMQ` negatively acknowledged the publication.
+    PublisherNack,
+    /// The publication confirmation timed out.
+    PublisherTimeout,
+    /// The publication could not be confirmed.
+    PublisherUnconfirmed,
+    /// Publisher transport failed.
+    PublisherTransport,
+    /// The publisher is closed.
+    PublisherClosed,
+    /// The publisher rejected an invalid request.
+    PublisherInvalidRequest,
+    /// `RabbitMQ` returned an unroutable publication.
+    PublisherReturned,
+    /// No more specific cause was available.
+    Unknown,
+}
+
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct ConsumerError {
     kind: ConsumerErrorKind,
@@ -519,6 +562,8 @@ pub struct ConsumerError {
     /// available to callers that route the error through recovery, instead of
     /// flattening a permanent cause into a retryable message string.
     transport_source: Option<TransportError>,
+    retryable_publish: bool,
+    pause_cause: Option<PauseCause>,
 }
 
 impl ConsumerError {
@@ -527,6 +572,8 @@ impl ConsumerError {
             kind,
             message: message.into(),
             transport_source: None,
+            retryable_publish: false,
+            pause_cause: None,
         }
     }
 
@@ -538,6 +585,30 @@ impl ConsumerError {
             kind: ConsumerErrorKind::Transport,
             message,
             transport_source: Some(error),
+            retryable_publish: false,
+            pause_cause: None,
+        }
+    }
+
+    pub(crate) fn retryable_publish(message: impl Into<String>) -> Self {
+        let mut error = Self::new(ConsumerErrorKind::Publish, message);
+        error.retryable_publish = true;
+        error
+    }
+
+    pub(crate) const fn is_retryable_publish(&self) -> bool {
+        self.retryable_publish
+    }
+
+    pub(crate) const fn with_pause_cause(mut self, cause: PauseCause) -> Self {
+        self.pause_cause = Some(cause);
+        self
+    }
+
+    pub(crate) const fn pause_cause(&self) -> PauseCause {
+        match self.pause_cause {
+            Some(cause) => cause,
+            None => PauseCause::Unknown,
         }
     }
 

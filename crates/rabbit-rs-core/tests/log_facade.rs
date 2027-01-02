@@ -478,6 +478,111 @@ async fn delivery_debug_output_redacts_header_values() {
 }
 
 #[tokio::test(start_paused = true)]
+async fn cancel_failure_emits_a_second_alert_without_replacing_the_release_pause() {
+    use bytes::Bytes;
+    use rabbit_rs_core::{
+        config::{DelayConfig, DelayMode, ReliableDelayConfig, ReliableDelayDestination},
+        consumer::{ConsumerSet, DeliveryState, PauseReason, Subscription},
+        metrics::Metrics,
+        pool::ConnectionKey,
+        topology::delay::{DelayStrategy, TtlBucketPlan},
+        transport::{Delivery as TransportDelivery, mock::TransportOperation},
+    };
+    use sha2::{Digest, Sha256};
+
+    recorder();
+    let subscription_id = "pause-cancel-log-regression";
+    let digest =
+        Sha256::digest(subscription_id.as_bytes())
+            .iter()
+            .fold(String::new(), |mut hex, byte| {
+                use std::fmt::Write as _;
+                write!(hex, "{byte:02x}").unwrap();
+                hex
+            });
+    let broker = broker("primary", "/", "guest");
+    let cfg = config(vec![broker.clone()], Vec::new());
+    let transport = MockTransport::default();
+    transport.keep_delivery_stream_open();
+    let channel = transport
+        .connect(&broker)
+        .await
+        .unwrap()
+        .open_consumer()
+        .await
+        .unwrap();
+    let delay = DelayConfig {
+        mode: DelayMode::TtlReliable,
+        reliable: Some(ReliableDelayConfig {
+            max_messages: 10,
+            max_bytes: 1024,
+            destinations: vec![ReliableDelayDestination {
+                exchange: String::new(),
+                routing_key: "jobs".to_owned(),
+            }],
+        }),
+        ..DelayConfig::default()
+    };
+    let strategy = DelayStrategy::TtlBuckets(TtlBucketPlan::compile(&delay).unwrap());
+    let subscription = Subscription::new(
+        subscription_id,
+        ConnectionKey::from_config(&cfg),
+        "jobs",
+        Arc::from(channel),
+    )
+    .prefetch(1)
+    .delay_strategy(strategy);
+    let consumer = ConsumerSet::spawn_with_metrics(vec![subscription], Metrics::default())
+        .await
+        .unwrap();
+    transport.push_delivery(Ok(TransportDelivery {
+        delivery_tag: 1,
+        exchange: String::new(),
+        routing_key: "jobs".to_owned(),
+        redelivered: false,
+        message_id: Some("cancel-test-id".to_owned()),
+        correlation_id: None,
+        headers: Arc::default(),
+        payload: Bytes::from_static(b"job"),
+    }));
+    let delivery = consumer.next().await.unwrap();
+    transport.push_consumer_result(Err(TransportError::connection("cancel failed")));
+    delivery.release(Duration::from_secs(1)).await.unwrap();
+    let mut cancelled = false;
+    let mut second_alert = false;
+    for _ in 0..500 {
+        cancelled = transport
+            .operations()
+            .iter()
+            .any(|op| matches!(op, TransportOperation::Cancel { .. }));
+        second_alert = recorder()
+            .records
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .iter()
+            .any(|record| {
+                record.target == "ttl_pause"
+                    && record.message.contains(&digest)
+                    && record.message.contains("kind=SourceUnavailable")
+            });
+        if cancelled && second_alert {
+            break;
+        }
+        tokio::task::yield_now().await;
+    }
+    let incidents = consumer.paused_subscriptions().await.unwrap();
+    assert_eq!(incidents.len(), 1);
+    assert_eq!(incidents[0].kind, PauseReason::MissingPublisher);
+    assert_eq!(delivery.state(), DeliveryState::Pending);
+    consumer.close().await.unwrap();
+    assert!(cancelled, "basic.cancel was not attempted");
+    assert!(
+        second_alert,
+        "cancel failure did not emit SourceUnavailable"
+    );
+}
+
+#[tokio::test(start_paused = true)]
 async fn log_records_never_leak_endpoints_or_credentials() {
     // Install the recorder before spawning: records emitted during startup
     // must be captured.

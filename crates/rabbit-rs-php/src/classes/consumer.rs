@@ -250,6 +250,42 @@ impl Consumer {
         Ok(table)
     }
 
+    /// Returns the current process-local reliable TTL pause incidents.
+    /// Reading this snapshot does not clear it; delivery tags are scoped to
+    /// the listed connection generation and are not stable message IDs.
+    ///
+    /// The message ID hash is provided only when the producer supplied a
+    /// nonempty ID; predictable IDs can still be guessed from their hashes.
+    ///
+    /// @return list<array{subscription: string, error_kind: string, cause: string, message_id_sha256?: string, delivery_tag: int, generation: int}>
+    pub fn getPausedSubscriptions(&self) -> PhpResult<ZBox<ZendHashTable>> {
+        self.ensure_open("Goopil\\RabbitRs\\Consumer::getPausedSubscriptions")?;
+        let incidents = self
+            .runtime
+            .block_on(self.handle.paused_subscriptions())
+            .map_err(|error| consumer_exception_message(&error))?;
+        let mut table = ZendHashTable::new();
+        for (index, incident) in incidents.iter().enumerate() {
+            let mut entry = ZendHashTable::new();
+            entry.insert("subscription", incident.subscription.as_str())?;
+            entry.insert("error_kind", format!("{:?}", incident.kind))?;
+            entry.insert("cause", format!("{:?}", incident.cause))?;
+            if let Some(id) = &incident.message_id_sha256 {
+                entry.insert("message_id_sha256", id.as_str())?;
+            }
+            entry.insert(
+                "delivery_tag",
+                i64::try_from(incident.delivery_tag).unwrap_or(i64::MAX),
+            )?;
+            entry.insert(
+                "generation",
+                i64::try_from(incident.generation).unwrap_or(i64::MAX),
+            )?;
+            table.insert(index, entry)?;
+        }
+        Ok(table)
+    }
+
     /// Closes this consumer handle.
     pub fn close(&self) -> PhpResult<()> {
         if self.pid != std::process::id() {

@@ -84,12 +84,16 @@ struct MockState {
     /// command arm, so parking here parks every queued command (including
     /// `Close`) behind it.
     open_publisher_gates: VecDeque<MockOperationGateWait>,
+    open_consumer_gates: VecDeque<MockOperationGateWait>,
     /// Gates the next `declare_queue` so a test can park the caller mid
     /// declaration — the channel operation runs on the caller's task, not
     /// inside the connection actor loop, so everything else stays live.
     declare_queue_gates: VecDeque<MockOperationGateWait>,
     close_connection_gates: VecDeque<MockOperationGateWait>,
     close_channel_gates: VecDeque<MockOperationGateWait>,
+    cancel_gates: VecDeque<MockOperationGateWait>,
+    qos_gates: VecDeque<MockOperationGateWait>,
+    consume_gates: VecDeque<MockOperationGateWait>,
     ack_gates: VecDeque<MockOperationGateWait>,
     delivery_gates: VecDeque<MockOperationGateWait>,
     publish_gates: VecDeque<MockOperationGateWait>,
@@ -207,6 +211,14 @@ impl MockTransport {
         gate
     }
 
+    /// Gates the next consumer channel open for deterministic recovery tests.
+    #[must_use]
+    pub fn push_open_consumer_gate(&self) -> MockOperationGate {
+        let (wait, gate) = operation_gate();
+        self.state().open_consumer_gates.push_back(wait);
+        gate
+    }
+
     /// Pushes a gate that makes the next `declare_queue` call pending until
     /// the returned gate is released, parking the declaring task mid
     /// declaration.
@@ -241,6 +253,30 @@ impl MockTransport {
     pub fn push_ack_gate(&self) -> MockOperationGate {
         let (wait, gate) = operation_gate();
         self.state().ack_gates.push_back(wait);
+        gate
+    }
+
+    /// Gates the next consumer cancellation for close-race tests.
+    #[must_use]
+    pub fn push_cancel_gate(&self) -> MockOperationGate {
+        let (wait, gate) = operation_gate();
+        self.state().cancel_gates.push_back(wait);
+        gate
+    }
+
+    /// Gates the next `QoS` operation for lifecycle tests.
+    #[must_use]
+    pub fn push_qos_gate(&self) -> MockOperationGate {
+        let (wait, gate) = operation_gate();
+        self.state().qos_gates.push_back(wait);
+        gate
+    }
+
+    /// Gates the next consumer registration for lifecycle tests.
+    #[must_use]
+    pub fn push_consume_gate(&self) -> MockOperationGate {
+        let (wait, gate) = operation_gate();
+        self.state().consume_gates.push_back(wait);
         gate
     }
 
@@ -443,10 +479,12 @@ impl TransportConnection for MockConnection {
     }
 
     async fn open_consumer(&self) -> TransportResult<Box<dyn ConsumerChannel>> {
-        {
+        let gate = {
             let mut state = self.state();
             state.operations.push(TransportOperation::OpenConsumer);
-        }
+            state.open_consumer_gates.pop_front()
+        };
+        wait_for_gate(gate).await;
         Ok(Box::new(MockConsumerChannel {
             state: self.state.clone(),
         }))
@@ -711,11 +749,26 @@ impl MockConsumerChannel {
 #[async_trait]
 impl ConsumerChannel for MockConsumerChannel {
     async fn set_qos(&self, prefetch: u16) -> TransportResult<()> {
-        self.record_consumer(TransportOperation::Qos { prefetch })
+        self.record_consumer(TransportOperation::Qos { prefetch })?;
+        let gate = self
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .qos_gates
+            .pop_front();
+        wait_for_gate(gate).await;
+        Ok(())
     }
 
     async fn consume(&self, request: ConsumerRequest) -> TransportResult<Box<dyn DeliveryStream>> {
         self.record_consumer(TransportOperation::Consume(request))?;
+        let gate = self
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .consume_gates
+            .pop_front();
+        wait_for_gate(gate).await;
         let epoch = self
             .state
             .lock()
@@ -731,6 +784,13 @@ impl ConsumerChannel for MockConsumerChannel {
         self.record_consumer(TransportOperation::Cancel {
             consumer_tag: consumer_tag.to_owned(),
         })?;
+        let gate = self
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .cancel_gates
+            .pop_front();
+        wait_for_gate(gate).await;
         {
             let mut state = self
                 .state

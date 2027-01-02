@@ -5,6 +5,7 @@ declare(strict_types=1);
 namespace Goopil\RabbitRs\Laravel\Console;
 
 use Goopil\RabbitRs\Laravel\Exceptions\SupervisorException;
+use Goopil\RabbitRs\Laravel\Support\PauseSignal;
 use Goopil\RabbitRs\Laravel\Support\ProbeStatefile;
 use Illuminate\Support\Facades\Log;
 use Symfony\Component\Process\Process;
@@ -1140,7 +1141,24 @@ class WorkerSupervisor
                 $this->workerEnvironment($workerIndex),
             );
         }
-        $process->start();
+        $pauseSignal = new PauseSignal;
+        $process->start(static function (string $type, string $chunk) use ($pauseSignal, $workerIndex): void {
+            if ($type !== Process::ERR) {
+                return;
+            }
+            $pauseSignal->feed($chunk, static function (array $event) use ($workerIndex): void {
+                $context = ['worker_index' => $workerIndex, ...$event];
+                try {
+                    Log::error('rabbit-rs: reliable TTL subscription paused', $context);
+                } catch (\Throwable) {
+                    try {
+                        error_log('rabbit-rs: reliable TTL subscription paused '.json_encode($context));
+                    } catch (\Throwable) {
+                        // The worker's native snapshot remains available if both log sinks fail.
+                    }
+                }
+            });
+        });
 
         return $process;
     }

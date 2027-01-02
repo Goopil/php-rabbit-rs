@@ -1419,6 +1419,7 @@ fn ttl_plan_with_margin(margin: Duration) -> rabbit_rs_core::topology::delay::Tt
         ],
         max_buckets: 8,
         queue_expiry_margin: margin,
+        reliable: None,
     })
     .expect("valid TTL plan")
 }
@@ -1492,6 +1493,7 @@ async fn delay_queue_sweep_never_deletes_when_ready_count_is_zero() {
         buckets: vec![Duration::from_secs(1)],
         max_buckets: 8,
         queue_expiry_margin: Duration::from_mins(1),
+        reliable: None,
     })
     .expect("valid TTL plan");
     let destination = Destination::new("jobs", "high");
@@ -1679,6 +1681,7 @@ async fn delay_queue_sweep_reports_absent_queues_without_deleting() {
         buckets: vec![Duration::from_secs(1)],
         max_buckets: 8,
         queue_expiry_margin: Duration::from_mins(1),
+        reliable: None,
     })
     .expect("valid TTL plan");
     let destination = Destination::new("jobs", "high");
@@ -1858,6 +1861,7 @@ mod delay_gc_lab {
             buckets: vec![Duration::from_secs(1), Duration::from_secs(30)],
             max_buckets: 8,
             queue_expiry_margin: Duration::from_mins(1),
+            reliable: None,
         })
         .expect("valid TTL plan");
 

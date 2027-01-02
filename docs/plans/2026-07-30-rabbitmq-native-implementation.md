@@ -33,6 +33,8 @@
 
 **Next step:** none pending on this plan. The remaining v1-readiness decisions shipped through the v0.3.x release train (latest v0.3.9, 2026-09-25); active work is tracked in `docs/plans/ROADMAP.md`. Open Rust items: the `connection.blocked/unblocked` signal (#251), the TLS SNI override (#166). The consume wake-chain throughput issue (#282) was closed as not planned on 2026-09-28 — the big wins shipped (settlement batching #289, stock-aware flush #296, default prefetch 1000) and the remaining leads have no user-visible ROI; reopen conditions are recorded in the issue.
 
+**Reliability follow-up, 2026-12-30:** An opt-in reliable TTL candidate is in progress; its acceptance evidence, operational prerequisites and outstanding review are tracked in `docs/superpowers/plans/2026-12-17-reliable-ttl.md`. The existing Task 9 completion does not imply the new mode is released.
+
 - [x] Task 1 — Reproducible Rust/PHP workspace (`4f2a997`).
 - [x] Task 2 — Normalized and validated configuration (`c324929`).
 - [x] Task 3 — Weighted starvation-free scheduler (`17804d0`).

@@ -7,9 +7,11 @@ use std::{
 use sha2::{Digest, Sha256};
 
 use crate::{
-    config::{DelayConfig, DelayMode, ValidatedConfig},
+    config::{Config, DelayConfig, DelayMode, ReliableDelayConfig, ValidatedConfig},
     publisher::Destination,
-    transport::{ExchangeKind, ExchangeSpec, Headers, QueueKind, QueueSpec, TopologyChannel},
+    transport::{
+        ExchangeKind, ExchangeSpec, HeaderValue, Headers, QueueKind, QueueSpec, TopologyChannel,
+    },
 };
 
 /// Prefix reserved by Rabbit RS for the synthesized TTL delay queues.
@@ -55,15 +57,15 @@ pub enum DelayStrategy {
 impl DelayStrategy {
     /// Compiles the delay strategy a pool resolves from its configuration.
     ///
-    /// Plugin and auto modes always resolve to [`DelayStrategy::Plugin`]; a TTL
-    /// configuration whose bucket compilation fails falls back to the plugin
-    /// strategy, matching the recovery coordinator's publisher fallback.
+    /// Plugin and auto modes always resolve to [`DelayStrategy::Plugin`].
     #[must_use]
     pub fn compile(config: &ValidatedConfig) -> Self {
         let delay = config.delay();
         match delay.mode {
             DelayMode::Plugin | DelayMode::Auto => Self::Plugin,
-            DelayMode::Ttl => TtlBucketPlan::compile(delay).map_or(Self::Plugin, Self::TtlBuckets),
+            DelayMode::Ttl | DelayMode::TtlReliable => {
+                Self::TtlBuckets(TtlBucketPlan::from_valid_delay(delay))
+            }
         }
     }
 }
@@ -72,6 +74,7 @@ impl DelayStrategy {
 pub struct TtlBucketPlan {
     buckets: Vec<Duration>,
     expiry_margin: Duration,
+    reliable: Option<ReliableDelayConfig>,
 }
 
 impl TtlBucketPlan {
@@ -81,27 +84,20 @@ impl TtlBucketPlan {
     ///
     /// Returns a permanent error for an empty, zero or oversized bucket set.
     pub fn compile(config: &DelayConfig) -> Result<Self, DelayError> {
-        if config.buckets.is_empty() {
-            return Err(DelayError::new("at least one TTL bucket is required"));
-        }
-        if config.buckets.len() > config.max_buckets {
-            return Err(DelayError::new(format!(
-                "TTL bucket count {} exceeds configured maximum {}",
-                config.buckets.len(),
-                config.max_buckets
-            )));
-        }
-        if config.buckets.contains(&Duration::ZERO) {
-            return Err(DelayError::new("TTL buckets must be greater than zero"));
-        }
+        Config::validate_delay(config).map_err(|error| DelayError::new(error.to_string()))?;
+        Ok(Self::from_valid_delay(config))
+    }
 
+    // Called only after Config::validate_delay, including through ValidatedConfig.
+    fn from_valid_delay(config: &DelayConfig) -> Self {
         let mut buckets = config.buckets.clone();
         buckets.sort_unstable();
         buckets.dedup();
-        Ok(Self {
+        Self {
             buckets,
             expiry_margin: config.queue_expiry_margin.max(Duration::from_millis(1)),
-        })
+            reliable: config.reliable.clone(),
+        }
     }
 
     /// Selects the first bucket that cannot deliver before the requested delay.
@@ -141,6 +137,22 @@ impl TtlBucketPlan {
         self.expiry_margin
     }
 
+    #[must_use]
+    pub const fn expires(&self) -> bool {
+        self.reliable.is_none()
+    }
+
+    /// Whether a delayed publication may target this destination.
+    #[must_use]
+    pub fn allows_destination(&self, destination: &Destination) -> bool {
+        self.reliable.as_ref().is_none_or(|reliable| {
+            reliable.destinations.iter().any(|allowed| {
+                allowed.exchange == destination.exchange.as_ref()
+                    && allowed.routing_key == destination.routing_key.as_ref()
+            })
+        })
+    }
+
     /// Builds the durable delay queue for a destination and rounded bucket.
     ///
     /// The queue name binds the destination **and** a fingerprint of every
@@ -158,6 +170,11 @@ impl TtlBucketPlan {
         destination: &Destination,
         delay: Duration,
     ) -> Result<QueueSpec, DelayError> {
+        if !self.allows_destination(destination) {
+            return Err(DelayError::new(
+                "destination is not allowed for reliable TTL delay",
+            ));
+        }
         let bucket = self.bucket_for(delay)?;
         let mut spec = QueueSpec {
             name: String::new(),
@@ -168,10 +185,30 @@ impl TtlBucketPlan {
             dead_letter_exchange: Some(destination.exchange.to_string()),
             dead_letter_routing_key: Some(destination.routing_key.to_string()),
             message_ttl: Some(bucket),
-            expires: Some(bucket.saturating_add(self.expiry_margin)),
+            expires: self
+                .expires()
+                .then(|| bucket.saturating_add(self.expiry_margin)),
             delivery_limit: None,
             arguments: crate::transport::Headers::new(),
         };
+        if let Some(reliable) = &self.reliable {
+            spec.arguments.insert(
+                "x-dead-letter-strategy".into(),
+                HeaderValue::Binary("at-least-once".into()),
+            );
+            spec.arguments.insert(
+                "x-overflow".into(),
+                HeaderValue::Binary("reject-publish".into()),
+            );
+            spec.arguments.insert(
+                "x-max-length".into(),
+                HeaderValue::Integer(reliable.max_messages),
+            );
+            spec.arguments.insert(
+                "x-max-length-bytes".into(),
+                HeaderValue::Integer(reliable.max_bytes),
+            );
+        }
         spec.name = self.stable_queue_name(destination, bucket);
         Ok(spec)
     }
@@ -209,10 +246,19 @@ impl TtlBucketPlan {
     fn args_fingerprint(&self, destination: &Destination, bucket: Duration) -> String {
         let mut digest = Sha256::new();
         digest.update(bucket.as_millis().to_be_bytes());
-        digest.update(self.expiry_margin.as_millis().to_be_bytes());
+        if let Some(reliable) = &self.reliable {
+            digest.update(b"ttl-reliable-v1");
+            digest.update(reliable.max_messages.to_be_bytes());
+            digest.update(reliable.max_bytes.to_be_bytes());
+        } else {
+            digest.update(self.expiry_margin.as_millis().to_be_bytes());
+        }
         hash_field(&mut digest, &destination.exchange);
         hash_field(&mut digest, &destination.routing_key);
-        hex_prefix(&digest.finalize(), 8)
+        hex_prefix(
+            &digest.finalize(),
+            if self.reliable.is_some() { 32 } else { 8 },
+        )
     }
 }
 

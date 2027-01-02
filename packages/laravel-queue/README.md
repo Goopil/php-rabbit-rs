@@ -124,7 +124,7 @@ The published `config/rabbit-rs.php` wires cross-cutting defaults; connection-on
 | `RABBIT_RS_PREFETCH` | `1000` | QoS prefetch per consumer channel |
 | `RABBIT_RS_CONSUMER_WAIT_TIMEOUT` | `30000` | Consumer acquisition deadline in ms |
 | `RABBIT_RS_TOPOLOGY_MODE` | `declare` | `declare`, `verify`, or `external` |
-| `RABBIT_RS_DELAY_MODE` | `auto` | `auto`, `plugin`, or `ttl` |
+| `RABBIT_RS_DELAY_MODE` | `auto` | `auto`, `plugin`, `ttl`, or `ttl_reliable` (requires [explicit reliable settings](docs/reference.md#reliable-ttl-prerequisites-and-recovery)) |
 | `RABBIT_RS_DELAY_BUCKETS` | `1,5,30,120` | Comma-separated delay buckets in seconds |
 | `RABBIT_RS_DELAY_MAX_BUCKETS` | `8` | Max TTL bucket queues allowed |
 | `RABBIT_RS_DELAY_QUEUE_EXPIRY_MARGIN` | `60` | Extra `x-expires` margin for bucket queues, in seconds |
