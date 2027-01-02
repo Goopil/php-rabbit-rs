@@ -395,7 +395,7 @@ async fn reliable_source_delivers_lookahead_in_order_after_permit_is_released() 
     for _ in 0..20 {
         tokio::task::yield_now().await;
     }
-    assert!(consumer.paused_subscriptions().await.unwrap().is_empty());
+    assert_eq!(consumer.paused_subscriptions().await.unwrap(), []);
     first.ack().await.unwrap();
     let second = tokio::time::timeout(Duration::from_millis(100), consumer.next())
         .await

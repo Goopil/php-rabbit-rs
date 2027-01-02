@@ -3901,7 +3901,7 @@ async fn reliable_adaptive_resize_drains_old_stream_and_reconsumes() {
         .unwrap()
         .unwrap();
     assert_eq!(item.delivery_tag(), 4);
-    assert!(consumer.paused_subscriptions().await.unwrap().is_empty());
+    assert_eq!(consumer.paused_subscriptions().await.unwrap(), []);
 }
 
 // ---------------------------------------------------------------------------
