@@ -34,7 +34,7 @@ final class RabbitMqStatusCommand extends Command
             // One writeln per line: PendingCommand::expectsOutputToContain
             // matches per write call, so a single multi-line write would
             // satisfy only the first expected substring.
-            foreach (explode("\n", json_encode($stats, JSON_PRETTY_PRINT)) as $line) {
+            foreach (explode("\n", json_encode($stats, JSON_PRETTY_PRINT | JSON_THROW_ON_ERROR)) as $line) {
                 $this->line($line);
             }
 

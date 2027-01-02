@@ -36,7 +36,7 @@ final class RabbitMqTopologyCommand extends Command
     public function handle(DoctorProbe $probe): int
     {
         try {
-            $connections = RabbitRsConnections::targeted((array) $this->option('connection'));
+            $connections = RabbitRsConnections::targeted(array_values(array_map(strval(...), (array) $this->option('connection'))));
         } catch (InvalidArgumentException $e) {
             $this->error($e->getMessage());
 
@@ -473,7 +473,7 @@ final class RabbitMqTopologyCommand extends Command
 
         $entries = $response->json();
 
-        return is_array($entries) ? array_values(array_filter($entries, 'is_array')) : [];
+        return is_array($entries) ? array_values(array_filter($entries, is_array(...))) : [];
     }
 
     /**

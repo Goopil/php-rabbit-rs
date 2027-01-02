@@ -563,7 +563,7 @@ class DoctorProbe
 
         $messages = $response->json();
 
-        return is_array($messages) ? $messages : [];
+        return is_array($messages) ? array_values(array_filter($messages, is_array(...))) : [];
     }
 
     /**
