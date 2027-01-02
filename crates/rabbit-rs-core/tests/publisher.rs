@@ -701,7 +701,7 @@ async fn publication_accepted_during_recovery_is_sent_after_ready() {
         ))
         .expect("accepted while suspended");
     tokio::task::yield_now().await;
-    assert!(publish_operations(&transport).is_empty());
+    assert_eq!(publish_operations(&transport).len(), 0);
 
     transport.push_confirmation(Ok(PublishConfirmation::Ack(None)));
     actor
@@ -973,7 +973,7 @@ async fn topology_and_confirms_must_be_ready_before_replay() {
             .await
             .is_err()
     );
-    assert!(publish_operations(&transport).is_empty());
+    assert_eq!(publish_operations(&transport).len(), 0);
 
     transport.push_confirmation(Ok(PublishConfirmation::Ack(None)));
     actor
@@ -1174,7 +1174,7 @@ async fn ready_with_same_generation_as_recovering_resumes() {
         ))
         .expect("accepted while suspended");
     tokio::task::yield_now().await;
-    assert!(publish_operations(&transport).is_empty());
+    assert_eq!(publish_operations(&transport).len(), 0);
 
     transport.push_confirmation(Ok(PublishConfirmation::Ack(None)));
     actor
@@ -2080,7 +2080,7 @@ async fn wait_all_preserves_order_regardless_of_completion_order() {
 #[tokio::test(start_paused = true)]
 async fn wait_all_handles_empty_input() {
     let results = PublishWaiter::wait_all(Vec::new()).await;
-    assert!(results.is_empty());
+    assert_eq!(results.len(), 0);
 }
 
 // ---------------------------------------------------------------------------

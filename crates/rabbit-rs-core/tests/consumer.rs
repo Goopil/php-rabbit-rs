@@ -3124,7 +3124,7 @@ async fn fire_and_forget_ack_returns_immediately() {
     tokio::task::yield_now().await;
 
     let errors = handle.drain_errors();
-    assert!(errors.is_empty());
+    assert_eq!(errors.len(), 0);
 
     let _ = handle.close().await;
 }
@@ -3187,7 +3187,7 @@ async fn no_ack_propagates_to_transport_and_skips_ack_frames() {
         .iter()
         .filter(|op| matches!(op, TransportOperation::Ack { .. }))
         .collect();
-    assert!(acks.is_empty(), "no_ack must not send ack frames");
+    assert_eq!(acks.len(), 0, "no_ack must not send ack frames");
 
     let _ = handle.close().await;
 }

@@ -1,0 +1,125 @@
+name: Release PR
+
+# Release Please owns the release PR and version updates. The tag and
+# distribution remain under release-tag.yml and release.yml.
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-pr-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  release-pr:
+    # The release merge is tagged by release-tag.yml. Do not let Release
+    # Please inspect the same commit before that workflow records its tag.
+    if: "${{ github.event_name == 'workflow_dispatch' || (github.event_name == 'push' && github.event.deleted == false && !startsWith(github.event.head_commit.message, 'chore(release): Prepare ')) }}"
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      pull-requests: read
+    steps:
+      - name: Check out main
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          fetch-depth: 0
+          token: ${{ secrets.RELEASE_PR_TOKEN }}
+
+      - name: Require the Release PR token
+        env:
+          RELEASE_PR_TOKEN: ${{ secrets.RELEASE_PR_TOKEN }}
+        run: |
+          if [[ -z "${RELEASE_PR_TOKEN}" ]]; then
+            echo "::error::Configure RELEASE_PR_TOKEN with repository Contents, Pull requests, and Issues read/write permissions."
+            exit 1
+          fi
+
+      - name: Wait for any merged release commit to be tagged
+        id: release-gate
+        run: python3 scripts/check-release-tag-state.py --output "$GITHUB_OUTPUT"
+
+      - name: Save editorial notes from the current Release Please PR
+        if: steps.release-gate.outputs.ready == 'true'
+        env:
+          GH_TOKEN: ${{ secrets.RELEASE_PR_TOKEN }}
+          PREVIOUS_CHANGELOG: ${{ runner.temp }}/previous-release-changelog.md
+        run: |
+          open_prs=$(gh pr list --base main --state open --limit 100 --json number,title,headRefName,labels)
+          release_prs=$(jq -c '[.[] | select((.title | startswith("chore(release): Prepare ")) or ([.labels[].name] | index("autorelease: pending") != null))]' <<<"${open_prs}")
+          count=$(jq 'length' <<<"${release_prs}")
+          if ((count > 1)); then
+            echo "::error::Multiple release PRs are open; resolve the duplicates before continuing."
+            exit 1
+          fi
+          : > "${PREVIOUS_CHANGELOG}"
+          if ((count == 1)); then
+            is_pending=$(jq -r '.[0].labels | map(.name) | index("autorelease: pending") != null' <<<"${release_prs}")
+            if [[ "${is_pending}" != true ]]; then
+              echo "::error::An open release PR is missing the autorelease: pending label. Close or migrate it before Release Please can continue."
+              exit 1
+            fi
+            branch=$(jq -r '.[0].headRefName' <<<"${release_prs}")
+            git fetch origin "refs/heads/${branch}:refs/remotes/origin/release-please-previous"
+            git show refs/remotes/origin/release-please-previous:CHANGELOG.md > "${PREVIOUS_CHANGELOG}"
+          fi
+
+      - name: Create or update the Release Please PR
+        if: steps.release-gate.outputs.ready == 'true'
+        uses: googleapis/release-please-action@551209b7dd10cb61b2fbcdce28aa097d1e689759 # v5.0.3
+        with:
+          token: ${{ secrets.RELEASE_PR_TOKEN }}
+          config-file: .release-please-config.json
+          manifest-file: .release-please-manifest.json
+          skip-github-release: true
+
+      - name: Preserve editorial notes and private workspace versions
+        if: steps.release-gate.outputs.ready == 'true'
+        env:
+          GH_TOKEN: ${{ secrets.RELEASE_PR_TOKEN }}
+          PREVIOUS_CHANGELOG: ${{ runner.temp }}/previous-release-changelog.md
+        run: |
+          open_prs=$(gh pr list --base main --state open --limit 100 --json number,title,headRefName,labels)
+          release_prs=$(jq -c '[.[] | select((.title | startswith("chore(release): Prepare ")) or ([.labels[].name] | index("autorelease: pending") != null))]' <<<"${open_prs}")
+          count=$(jq 'length' <<<"${release_prs}")
+          if ((count == 0)); then
+            echo "No pending Release Please PR; no branch reconciliation is needed."
+            exit 0
+          fi
+          if ((count != 1)); then
+            echo "::error::Expected one pending Release Please PR, found ${count}."
+            exit 1
+          fi
+
+          is_pending=$(jq -r '.[0].labels | map(.name) | index("autorelease: pending") != null' <<<"${release_prs}")
+          if [[ "${is_pending}" != true ]]; then
+            echo "::error::Release Please created a PR without autorelease: pending; verify label permissions and retry."
+            exit 1
+          fi
+
+          branch=$(jq -r '.[0].headRefName' <<<"${release_prs}")
+          git fetch origin "refs/heads/${branch}:refs/remotes/origin/release-please-current"
+          git checkout --force -B "${branch}" refs/remotes/origin/release-please-current
+          python3 scripts/sync-release-please-references.py
+          python3 scripts/release-please-notes.py \
+            --previous "${PREVIOUS_CHANGELOG}" \
+            --changelog CHANGELOG.md
+          python3 scripts/check-release-references.py
+
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add -- CHANGELOG.md version.txt .release-please-manifest.json Cargo.toml Cargo.lock \
+            crates/rabbit-rs-php/zend-link-stubs/Cargo.toml \
+            packages/laravel-queue/src/RabbitMqServiceProvider.php \
+            packages/laravel-queue/src/Support/ExtensionConstraint.php \
+            packages/laravel-queue/composer.json docs/reference.md README.md
+          if git diff --cached --quiet; then
+            echo "Release Please branch is already reconciled."
+            exit 0
+          fi
+          git commit -m "docs(release): preserve editorial limitations"
+          git push origin "${branch}"

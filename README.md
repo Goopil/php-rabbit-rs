@@ -200,7 +200,7 @@ Anything else — wrong credentials surface as `ACCESS-REFUSED`, an unreachable 
 | Native extension | `ext-rabbit_rs` as a Composer suggestion (version range declared in the driver's `composer.json`): `composer install` succeeds without it, and connections fail at resolution with a typed error until you `pie install goopil/rabbit-rs-native` |
 | Delivery | At-least-once in the confirmed delivery path; duplicates are possible and redelivery counters provide partial signals |
 
-- **Rust** 1.98.1 (contributors only — see [Contributing](#contributing))
+- **Rust** 1.99.1 (contributors only — see [Contributing](#contributing))
 
 ### Compatibility tiers
 
@@ -234,7 +234,7 @@ Docker (Linux) — copy the pre-compiled extension into your PHP image, no build
 COPY --from=ghcr.io/goopil/php-rabbit-rs:latest-php8.6 /usr/local/ /usr/local/
 ```
 
-Tags: `latest-php8.2` through `latest-php8.6`, `-alpine` variants (`libgcc` bundled), and version-pinned tags (`v0.5.0-php8.6-alpine`), published on each release by [install-images.yml](.github/workflows/install-images.yml). The images carry the NTS binary only: they COPY over NTS bases — `php:N-cli` for 8.2–8.5, the dedicated `php:N-nts` tags for 8.6 (whose default `cli`/`fpm` tags alias the ZTS build). For ZTS (e.g. the official FrankenPHP images), install via PIE or download the Linux ZTS release assets directly (see [Octane notes](packages/laravel-queue/docs/octane.md)).
+Tags: `latest-php8.2` through `latest-php8.6`, `-alpine` variants (`libgcc` bundled), and version-pinned tags (`v0.6.0-php8.6-alpine`), published on each release by [install-images.yml](.github/workflows/install-images.yml). The images carry the NTS binary only: they COPY over NTS bases — `php:N-cli` for 8.2–8.5, the dedicated `php:N-nts` tags for 8.6 (whose default `cli`/`fpm` tags alias the ZTS build). For ZTS (e.g. the official FrankenPHP images), install via PIE or download the Linux ZTS release assets directly (see [Octane notes](packages/laravel-queue/docs/octane.md)).
 
 PECL, Debian/RPM/APK packages, Composer binary plugins, and full PHP images bundling the extension are explicitly out of scope for V1 — see [Installation](docs/reference.md#installation).
 

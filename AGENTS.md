@@ -10,6 +10,8 @@ The delivery contract is at-least-once: silent loss is unacceptable, while dupli
 
 - `docs/plans/2026-07-30-rabbitmq-native-design.md` defines the approved product architecture, supported platforms, delivery semantics, and operational constraints.
 - `docs/plans/2026-07-30-rabbitmq-native-implementation.md` defines the task sequence, current milestone status, and expected file layout.
+- `docs/plans/2027-01-01-release-please-design.md` defines the approved release-automation architecture.
+- `docs/plans/2027-01-01-release-please-implementation.md` tracks implementation progress and the remaining external release-cycle validation.
 - Read the relevant plan sections before changing behavior. Keep milestone details in those documents instead of duplicating them here.
 
 ## Language Policy
@@ -27,6 +29,12 @@ The delivery contract is at-least-once: silent loss is unacceptable, while dupli
 - `benchmarks/`: PHP benchmark suite with AbstractBenchmark pattern, 4 drivers, 3 scenarios.
 - `composer.json`: PIE package metadata for `rabbit-rs/native`.
 - `scripts/check.sh`: Rust quality gate (fmt + clippy + nextest + composer validate).
+- `.release-please-config.json` + `.release-please-manifest.json`: automatic release PR configuration and current Rust workspace version.
+- `scripts/release-please-notes.py`: preserve optional human-edited Known limitations across generated release PR updates and remove empty Unreleased sections.
+- `scripts/sync-release-please-references.py`: prevalidate and synchronize `version.txt` to Cargo, Laravel, Composer, docs, and README while retaining the Zend linker stub's `0.0.0` version.
+- `scripts/check-release-tag-state.py`: defer Release Please until merged release commits are tagged; validate same-commit tag retries.
+- `scripts/check-release-references.py`: verify Cargo, Laravel, Composer, docs, and README release versions agree.
+- `scripts/watch-release.sh`: watch `release.yml` and `install-images.yml` by tag SHA; supports explicit run IDs for version-checked manual recovery.
 - `scripts/coverage.sh`: local coverage orchestrator (Rust + PHP ext + Laravel).
 - `scripts/lib-extension.sh`: shared helpers for building and loading ext-rabbit_rs in test scripts.
 - `scripts/test-laravel.sh`: run Laravel Pest tests (Unit + Feature without extension, Integration with extension).
@@ -37,7 +45,7 @@ The delivery contract is at-least-once: silent loss is unacceptable, while dupli
 
 ## Toolchain and Commands
 
-- Rust is pinned to 1.98.1 and uses edition 2024.
+- Rust is pinned to 1.99.1 and uses edition 2024.
 - Run focused checks while iterating:
   - `rtk cargo test -p rabbit-rs-core config::tests`
   - `rtk cargo test -p rabbit-rs-core --test publisher_safety`
@@ -108,22 +116,23 @@ The delivery contract is at-least-once: silent loss is unacceptable, while dupli
 
 - `cargo-nextest` replaces `cargo test` in CI and `scripts/check.sh` (with fallback to `cargo test` if not installed). Config in `.config/nextest.toml` (profile `ci` emits JUnit XML to `target/nextest/junit.xml`).
 - `cargo-llvm-cov` collects Rust coverage as LCOV. Local: `./scripts/coverage-rust.sh`.
-- PHP extension coverage uses `-Cinstrument-coverage` on the cdylib + PHP tests, then `llvm-profdata`/`llvm-cov` from the rustup toolchain (not system LLVM — version must match Rust 1.98). Local: `./scripts/coverage-php-ext.sh`.
+- PHP extension coverage uses `-Cinstrument-coverage` on the cdylib + PHP tests, then `llvm-profdata`/`llvm-cov` from the rustup toolchain (not system LLVM — version must match Rust 1.99). Local: `./scripts/coverage-php-ext.sh`.
 - Laravel coverage uses PCOV + Pest `--coverage-clover`. Local: `./scripts/coverage-laravel.sh`.
 - `./scripts/coverage.sh` runs all three locally and prints a summary.
 - CI workflow `.github/workflows/coverage.yml` has 3 jobs: `coverage-rust`, `coverage-php-ext`, `coverage-laravel`.
 - Codecov receives LCOV + JUnit from the rust job, LCOV from the php-ext job, and Clover + JUnit from the laravel job. SonarCloud analysis comes from the SonarCloud GitHub App (automatic analysis on project `Goopil_php-rabbit-rs`, key aligned with the repo `Goopil/php-rabbit-rs`) — CI-based Sonar analysis was removed because automatic analysis and CI-based analysis are mutually exclusive; SonarCloud therefore does not receive coverage reports (Codecov still does).
 - `cargo-deny` runs in CI (`deny` job) with config in `deny.toml`. Checks advisories (RUSTSEC), licenses, bans, and sources.
 - Clippy SARIF is generated in CI (`clippy-sarif` job) via the `clippy-sarif` crate and uploaded to GitHub Code Scanning.
-- Required GitHub secrets: `CODECOV_TOKEN`. (`SONAR_TOKEN` is no longer used by CI.)
+- Required GitHub secrets: `CODECOV_TOKEN`, `RELEASE_PR_TOKEN` (repository-scoped Contents, Pull requests, and Issues read/write for Release Please), and `MIRROR_TOKEN` with tag-push permission so tag pushes start the release pipeline. (`SONAR_TOKEN` is no longer used by CI.)
 
 ## Release Process
 
 Full walkthrough: `docs/release-process.md` (walked and validated on v0.4.0, 2026-12-20). The rules below are hard gates enforced by `.github/workflows/release.yml`'s `create-release` job — a tag that fails one is dead: delete the tag, fix, re-tag.
 
-- Bump the version atomically in all six places or the tag is rejected: `Cargo.toml` `[workspace.package] version`, `Cargo.lock` (via `cargo update -w`), `EXTENSION_CONSTRAINT` in `packages/laravel-queue/src/RabbitMqServiceProvider.php` (`^X.Y.Z`, gate: constraint↔Cargo), its docblock in `Support/ExtensionConstraint.php`, `packages/laravel-queue/composer.json` suggest text, and the `^X.Y.Z`-style constraint mentions in `docs/reference.md`.
+- **Default path:** every push to `main` runs Release Please (`release-pr.yml`) and opens or updates a release PR when Conventional Commits require a version bump. The PR updates Cargo, Laravel, Composer, docs, and README references; CI checks their coherence and the Known limitations notes. Squash-merge it and `release-tag.yml` tags `main` idempotently and records the tagged PR state. `RELEASE_PR_TOKEN` is required for Release Please; `MIRROR_TOKEN` pushes the tag so `release.yml` starts. `scripts/watch-release.sh X.Y.Z [--release-run ID] [--images-run ID]` tracks the tag SHA and validates manual image runs by version.
+- The Release Please PR updates the six release references atomically: `Cargo.toml` `[workspace.package] version`, `Cargo.lock`, `EXTENSION_CONSTRAINT` in `packages/laravel-queue/src/RabbitMqServiceProvider.php` (`^X.Y.Z`, gate: constraint↔Cargo), its docblock in `Support/ExtensionConstraint.php`, `packages/laravel-queue/composer.json` suggest text, and the `^X.Y.Z`-style constraint mentions in `docs/reference.md`; the CI and tag gates reject drift.
 - `Cargo.toml` version MUST equal the git tag (gate "Verify Cargo.toml version matches tag"). There is no partial release: extension and Laravel bridge ship in lockstep.
-- The release notes come from the CHANGELOG: add `## [X.Y.Z] - YYYY-MM-DD` (exact format — `scripts/release-notes.sh` fails on missing/empty) with `### Added/Fixed/Changed` and a `### Known limitations` subsection. Never write notes in the GitHub UI and never pre-create the release: the workflow creates the draft itself (`gh release create --draft`) and publishes it.
+- The release notes come from the Release Please-generated top section of `CHANGELOG.md` (linked heading — `scripts/release-notes.sh` extracts it). Release Please owns the generated commit-type sections; human edits belong in an optional `### Known limitations` section. Omit it when there are no known limitations; if present, it must be nonempty and contain no unresolved placeholder. Never write notes in the GitHub UI or pre-create the release: `release.yml` creates the draft and publishes only after builds pass.
 - Tag `vX.Y.Z` on the prep commit (`chore(release): Prepare X.Y.Z distribution`, squash-merged to main). Prerelease tags (`v*-rc*`) are rejected by `create-release` — RC validation runs through `release-candidate.yml` instead.
 - Asset-count invariants live in four files that change together: `release/pie-matrix.json`, `scripts/validate-distribution.sh` (`EXPECTED_MATRIX_ARCHIVE_COUNT`), `scripts/tests/test_validate_distribution.py`, and the hardcoded counts in `release.yml` `verify-release`. Digest pins for new PHP versions: re-resolve with `docker buildx imagetools inspect php:<tag>` and add the case arm — the `*` arm fails loudly on a new matrix cell by design.
 - After tagging, the pipeline is fully automatic: gates → build (36 cells, 8.2–8.5; 8.6 distribution deferred — see below; digest-pinned bases, attestations) → publish (108 assets) → `verify-release` → real `pie install` + upgrade/rollback cells (asserts `php --ri rabbit_rs` version) → Homebrew tap bump (`scripts/update-homebrew-formula.sh`) → Laravel mirror split + Packagist trigger (secret-gated) → `install-images.yml` publishes the ghcr install images. Watch it green, then close tracking issues.

@@ -1,4 +1,5 @@
 name: Install images
+run-name: Install images ${{ github.event.release.tag_name || inputs.version }}
 
 # Publishes COPY --from-usable install images to ghcr.io/<owner>/<repo> after a
 # release is published. Each image carries the released NTS extension binary

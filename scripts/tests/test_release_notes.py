@@ -9,10 +9,13 @@ SCRIPT = ROOT / "scripts/release-notes.sh"
 
 
 class ReleaseNotesTest(unittest.TestCase):
-    def run_notes(self, version, changelog):
+    def run_notes(self, version, changelog, check_complete=False):
         self.assertTrue(SCRIPT.is_file(), "release notes extractor is missing")
+        arguments = ["bash", str(SCRIPT)]
+        if check_complete:
+            arguments.append("--check-complete")
         return subprocess.run(
-            ["bash", str(SCRIPT), version, str(changelog)],
+            [*arguments, version, str(changelog)],
             text=True, capture_output=True, check=False,
         )
 
@@ -28,6 +31,55 @@ class ReleaseNotesTest(unittest.TestCase):
             self.assertEqual(result.returncode, 0, result.stderr)
             self.assertIn("Failure records can be lost.", result.stdout)
             self.assertNotIn("Old release.", result.stdout)
+
+    def test_extracts_release_please_linked_heading(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            changelog = Path(tmp) / "CHANGELOG.md"
+            changelog.write_text(
+                "## [0.6.0](https://github.com/Goopil/php-rabbit-rs/compare/v0.5.0...v0.6.0) (2027-01-01)\n\n"
+                "### Added\n\n- New feature.\n\n"
+                "### Known limitations\n\n- None.\n\n"
+                "## [0.5.0] - 2026-12-31\n\nOld release.\n"
+            )
+            result = self.run_notes("0.6.0", changelog)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertIn("New feature.", result.stdout)
+            self.assertIn("Known limitations", result.stdout)
+            self.assertNotIn("Old release.", result.stdout)
+
+    def test_strict_check_accepts_missing_limitations_section(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            changelog = Path(tmp) / "CHANGELOG.md"
+            changelog.write_text(
+                "## [0.6.0](https://example.test/compare/v0.5.0...v0.6.0) (2027-01-01)\n\n"
+                "### Added\n\n- A feature.\n"
+            )
+            result = self.run_notes("0.6.0", changelog, check_complete=True)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertIn("A feature.", result.stdout)
+
+    def test_strict_check_accepts_explicit_none(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            changelog = Path(tmp) / "CHANGELOG.md"
+            changelog.write_text(
+                "## [0.6.0](https://example.test/compare/v0.5.0...v0.6.0) (2027-01-01)\n\n"
+                "### Added\n\n- A feature.\n\n"
+                "### Known limitations\n\n- None.\n"
+            )
+            result = self.run_notes("0.6.0", changelog, check_complete=True)
+            self.assertEqual(result.returncode, 0, result.stderr)
+
+    def test_strict_check_rejects_empty_and_placeholder_limitations(self):
+        cases = {
+            "empty": "### Known limitations\n\n### Fixed\n\n- A fix.\n",
+            "placeholder": "### Known limitations\n\n- TODO: fill before merge\n",
+        }
+        for label, section in cases.items():
+            with self.subTest(label=label), tempfile.TemporaryDirectory() as tmp:
+                changelog = Path(tmp) / "CHANGELOG.md"
+                changelog.write_text(f"## [0.6.0] - 2027-01-01\n\n{section}")
+                result = self.run_notes("0.6.0", changelog, check_complete=True)
+                self.assertNotEqual(result.returncode, 0)
 
     def test_rejects_missing_or_empty_release(self):
         with tempfile.TemporaryDirectory() as tmp:

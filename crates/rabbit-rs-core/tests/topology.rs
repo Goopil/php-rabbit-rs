@@ -1558,7 +1558,7 @@ async fn delay_queue_sweep_keeps_orphans_and_live_queues() {
     )
     .await;
 
-    assert!(sweep.deleted.is_empty());
+    assert_eq!(sweep.deleted.len(), 0);
     assert_eq!(sweep.absent, Vec::<String>::new());
     assert!(
         sweep
@@ -1638,7 +1638,7 @@ async fn delay_queue_sweep_never_touches_unknown_or_foreign_queues() {
     )
     .await;
 
-    assert!(sweep.deleted.is_empty());
+    assert_eq!(sweep.deleted.len(), 0);
     assert_eq!(sweep.absent.len(), 3);
     assert!(
         sweep
@@ -1693,7 +1693,7 @@ async fn delay_queue_sweep_reports_absent_queues_without_deleting() {
 
     let sweep = sweep_delay_queues(channel.as_ref(), &plan, &[destination], &[]).await;
 
-    assert!(sweep.deleted.is_empty());
+    assert_eq!(sweep.deleted.len(), 0);
     assert_eq!(sweep.absent, vec![orphan]);
 }
 
@@ -1876,7 +1876,7 @@ mod delay_gc_lab {
         )
         .await;
 
-        assert!(sweep.deleted.is_empty());
+        assert_eq!(sweep.deleted.len(), 0);
         assert!(
             sweep.kept.iter().any(
                 |kept| kept.name == empty_orphan && kept.reason == SweepKeptReason::HasMessages

@@ -129,7 +129,7 @@ async fn blind_rejects_invalid_wire_values_before_admission() {
         assert!(error.to_string().contains(path));
     }
     pool.flush_blind().await.expect("flush");
-    assert!(publish_requests(&transport).is_empty());
+    assert_eq!(publish_requests(&transport).len(), 0);
     pool.publish_batch(batch(&["valid"]))
         .await
         .expect("byte budget was released");
@@ -293,7 +293,7 @@ async fn flush_blind_resolves_only_after_pending_publishes_reach_the_transport()
     tokio::time::timeout(Duration::from_secs(1), flush)
         .await
         .expect_err("flush must not resolve while the gated publish has not reached the transport");
-    assert!(publish_requests(&transport).is_empty());
+    assert_eq!(publish_requests(&transport).len(), 0);
 
     // Releasing the gate hands the publish to the transport: a fresh flush
     // must then resolve promptly.

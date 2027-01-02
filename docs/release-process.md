@@ -19,71 +19,96 @@ gate is dead: delete the tag, fix, re-tag.
   rejects unknown keys at pool creation).
 - Pre-1.0 follows SemVer with minor releases allowed to break. Feature
   releases bump the minor (`0.4.0`); fixes bump the patch.
+- After 1.0, a breaking release bumps the major version; `feat` remains a
+  minor bump and `fix` remains a patch bump.
 - Prereleases use the RC pipeline (see below), not a `v*` tag.
 
 ## Phase 1 — Prepare the distribution
 
-Do this on main (direct commit or PR; convention:
-`chore(release): Prepare X.Y.Z distribution`). Bump the version atomically
-in all six places — the pipeline rejects the tag on any mismatch:
+**Automated path (default):** every push to `main` runs Release Please.
+When conventional commits since the last release require a version bump,
+it creates or updates one release PR; otherwise it makes no PR. `feat`
+bumps the minor version before 1.0, `fix` bumps the patch, and breaking
+changes bump the minor before 1.0 and the major after 1.0. The PR title is
+`chore(release): Prepare X.Y.Z distribution`.
 
-| # | File | Change | Enforced by |
-|---|------|--------|-------------|
-| 1 | `Cargo.toml` | `[workspace.package] version = "X.Y.Z"` | gate "Verify Cargo.toml version matches tag" |
-| 2 | `Cargo.lock` | member versions (run `cargo update -w`) | consistency |
-| 3 | `packages/laravel-queue/src/RabbitMqServiceProvider.php` | `EXTENSION_CONSTRAINT = '^X.Y.Z'` | gate "Verify Laravel package ext-rabbit_rs constraint matches version policy" |
-| 4 | `packages/laravel-queue/src/Support/ExtensionConstraint.php` | docblock version mention | consistency |
-| 5 | `packages/laravel-queue/composer.json` | `ext-rabbit_rs` suggest text | consistency |
-| 6 | `docs/reference.md` | `^X.Y.Z` constraint mentions (5 spots) | doc lint / review |
+The repository root is a virtual Cargo workspace, so Release Please uses
+the `simple` strategy and `version.txt` as its version source. After it
+creates or updates the PR, `scripts/sync-release-please-references.py`
+prevalidates and synchronizes the workspace version, `Cargo.lock`, Laravel
+constraint and docblock, Composer suggestion, the five version mentions in
+`docs/reference.md`, and the version-pinned Docker example in `README.md`.
+The private `zend-link-stubs` workspace crate intentionally remains at
+`0.0.0`. `scripts/check-release-references.py` verifies the version file,
+manifest, workspace, lockfile, and distribution references in CI and again
+before a tag.
 
-Then:
+The generated top section of `CHANGELOG.md` is the release note. Review the
+automatically grouped commit sections in the PR; Release Please owns those
+sections and their links. Add human-authored notes to the optional
+`### Known limitations` section when needed; omit the section when there are
+no known limitations. The workflow preserves human-written notes when Release
+Please regenerates the PR after another push to `main`, and removes the old
+placeholder if one remains. CI and the tag gate reject an empty limitations
+section or an unresolved placeholder, but do not require the section to exist.
+Empty `## [Unreleased]` headings are removed; nonempty sections are preserved.
+`scripts/release-notes.sh` accepts Release Please's linked version heading
+and extracts that section for the existing draft-release pipeline.
 
-- **CHANGELOG**: add `## [X.Y.Z] - YYYY-MM-DD` at the top of the version
-  sections. This section IS the release notes — `scripts/release-notes.sh`
-  extracts it verbatim and `create-release` fails on a missing or empty
-  entry. Use `### Added / Fixed / Changed` and a `### Known limitations`
-  subsection (house style since 0.3.15).
-- **README**: refresh the version-pinned Docker tag example
-  (`vX.Y.Z-phpA.B-alpine`) in the install-images paragraph.
-- If the asset matrix shape changed (new PHP version, new platform):
-  `release/pie-matrix.json`, `scripts/validate-distribution.sh`
-  (`EXPECTED_MATRIX_ARCHIVE_COUNT`), `scripts/tests/test_validate_distribution.py`
-  and the hardcoded counts in `release.yml` `verify-release` change
-  together — four files, one shape. Digest pins for new PHP versions come
-  from `docker buildx imagetools inspect php:<tag>` (glibc → `php:X-cli`,
-  musl → `php:X-alpine`; 8.6+ → the dedicated `php:X-nts[-alpine]` tags —
-  for 8.6 the default `cli`/`fpm`/`apache` tags alias the ZTS build,
-  docker-library/php #1722); the `*` case arm fails loudly on a new cell by
-  design. Verify a candidate base image is truly NTS before pinning:
-  `docker run --rm <pin> php -r 'echo PHP_ZTS ? "ZTS" : "NTS";'` — the
-  2026-12-20 "every upstream 8.6 tag is ZTS" finding deferred the 8.6
-  distribution until the dedicated `-nts` tags shipped (refs #395).
-- Replicate the three gates locally before tagging:
+The workflow requires the repository secret `RELEASE_PR_TOKEN`, scoped to
+this repository with Contents read/write, Pull requests read/write, and
+Issues read/write permissions (the latter is used for the PR state labels).
+The token is required for the release branch and PR updates and ensures
+normal pull-request CI runs; the workflow fails clearly when it is absent.
+Release Please is configured with `skip-github-release: true`: it does not
+create a GitHub release or publish assets.
 
-  ```bash
-  CARGO_VERSION=$(grep '^version' Cargo.toml | head -1 | cut -d'"' -f2)
-  # gate 1: Cargo version = tag version
-  # gate 2: EXTENSION_CONSTRAINT = "^$CARGO_VERSION"
-  bash ./scripts/release-notes.sh X.Y.Z CHANGELOG.md > /dev/null  # gate 3
-  ```
+The following references must stay atomic; the automated updaters handle
+them and the checker rejects drift:
 
-- Run the quality gate: `rtk ./scripts/check.sh`, plus the constraint tests
-  (`packages/laravel-queue` Unit suite runs without the extension).
+| # | File | Version reference |
+|---|------|-------------------|
+| 1 | `version.txt` + `.release-please-manifest.json` | canonical Release Please version |
+| 2 | `Cargo.toml` | `[workspace.package] version = "X.Y.Z"` |
+| 3 | `Cargo.lock` | local workspace package versions; `zend-link-stubs` stays `0.0.0` |
+| 4 | `packages/laravel-queue/src/RabbitMqServiceProvider.php` | `EXTENSION_CONSTRAINT = '^X.Y.Z'` |
+| 5 | `packages/laravel-queue/src/Support/ExtensionConstraint.php` | docblock constraint |
+| 6 | `packages/laravel-queue/composer.json` | `ext-rabbit_rs` suggestion |
+| 7 | `docs/reference.md` | five `^X.Y.Z` constraints |
+| — | `README.md` | version-pinned Docker tag `vX.Y.Z-phpA.B-alpine` |
+
+After the release PR is green and editorially complete, squash-merge it.
+For new PHP versions or platforms, keep the asset-matrix updates together:
+`release/pie-matrix.json`, `scripts/validate-distribution.sh`
+(`EXPECTED_MATRIX_ARCHIVE_COUNT`), `scripts/tests/test_validate_distribution.py`,
+and the hardcoded counts in `release.yml` `verify-release`. Resolve new
+digest pins with `docker buildx imagetools inspect php:<tag>` and verify
+the image is NTS before pinning. Run `rtk ./scripts/check.sh` and
+`rtk ./scripts/test-laravel.sh` when preparing a release.
 
 ## Phase 2 — Tag
 
-```bash
-git tag vX.Y.Z && git push origin vX.Y.Z
-```
+Merging the release PR triggers `release-tag.yml`. It verifies version
+reference coherence, Cargo/tag parity, strict version ordering, and note
+completeness, then pushes `vX.Y.Z` to the merge commit. The workflow finds
+the merged PR associated with the commit SHA (not only a `(#PR)` squash
+suffix), records the Release Please PR as tagged after the tag exists, and
+dispatches `release-pr.yml` to process any later `main` commits that were
+deferred while the tag was pending. It is safe to rerun if that tag already
+points to the same merge commit; a tag pointing elsewhere is a hard failure.
 
-- Tag the prep commit on main. **Never create the GitHub release manually**
-  — the workflow creates the draft itself (`gh release create --draft …
-  --generate-notes`) and a pre-existing release collides with it.
-- Prerelease tags (`v*-rc*`) are rejected by `create-release` ("Use the
-  manually dispatched release-candidate workflow"). Note:
-  `docs/release-checklist.md`'s workflow-map paragraph predates that
-  rejection gate — RC tags do not build release assets through
-  `release.yml`.
+The tag must be pushed with `MIRROR_TOKEN`, not `GITHUB_TOKEN`, so the tag
+event starts the existing `release.yml` pipeline. Configure the repository
+secret with permission to push tags. Do not create the GitHub release
+manually: `release.yml` creates the draft after its gates and publishes it
+only after the assets are built and verified. If the tagging workflow
+fails, rerun it after addressing the reported condition; do not move or
+replace a release tag.
+
+Prerelease tags (`v*-rc*`) are rejected by `create-release` ("Use the
+manually dispatched release-candidate workflow"). RC validation remains
+on `release-candidate.yml`; RC tags do not build distribution assets through
+`release.yml`.
 
 ## Phase 3 — The pipeline (automatic)
 
@@ -114,14 +139,26 @@ git tag vX.Y.Z && git push origin vX.Y.Z
 In parallel, `install-images.yml` (trigger: release published) builds and
 publishes the ghcr install images: `latest-phpA.B` (glibc),
 `latest-phpA.B-alpine` (musl) and version-pinned `vX.Y.Z-phpA.B[-alpine]`
-tags, multi-arch — one libc per unsuffixed tag.
+tags, multi-arch — one libc per unsuffixed tag. The workflow run name includes
+the version input so a manually dispatched recovery can be checked safely.
 
 Typical end-to-end duration: 40–60 minutes.
 
 ## Phase 4 — Human closeout
 
-- Watch `release.yml` and `install-images.yml` green
-  (`gh run watch <id> --exit-status`).
+- Watch `release.yml` and `install-images.yml` with
+  `scripts/watch-release.sh X.Y.Z [--release-run ID] [--images-run ID]`.
+  Automatic runs are matched to the fetched tag commit; image runs must
+  also have the version-specific run name. Run discovery and completion
+  polling each default to 1,080 attempts with five seconds between attempts
+  (up to 89 minutes 55 seconds of sleeps each). Each workflow can therefore
+  take almost three hours of polling plus GitHub call time; the calls have
+  no deadline imposed by the watcher. `WATCH_MAX_POLLS` and
+  `WATCH_POLL_SECONDS` adjust both limits. For a manually dispatched
+  install-images recovery, use
+  input `vX.Y.Z` and pass its run ID with `--images-run`; the watcher checks
+  the workflow name and version-specific run name even if the run used a
+  different `main` SHA.
 - Spot-check: release page shows the full asset set; `php --ri rabbit_rs`
   on an install cell reports X.Y.Z; ghcr has the new tags.
 - Close or annotate tracking issues (#395 closes with the dedicated 8.6

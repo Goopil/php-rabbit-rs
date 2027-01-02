@@ -3,7 +3,7 @@
   "description": "PIE release matrix: PHP 8.2-8.6 on Linux NTS/ZTS and macOS arm64 NTS.",
   "minimum_glibc": "2.31",
   "libre_ssl_required": false,
-  "rust_toolchain": "1.98.1",
+  "rust_toolchain": "1.99.1",
   "php_extension_name": "rabbit_rs",
   "artifact_name_template": "php_rabbit_rs-v{version}_php{php}-{arch}-{os}-{libc}{ts_suffix}.zip",
   "matrix": [

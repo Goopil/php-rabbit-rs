@@ -32,7 +32,7 @@ jobs:
       - name: Provision libclang 21 (self-sufficient LIBCLANG_PATH pin)
         run: sudo apt-get update -qq && sudo apt-get install -y -qq libclang-21-dev
 
-      - name: Install Rust 1.98
+      - name: Install Rust 1.99
         uses: ./.github/actions/rust-setup
         with:
           components: llvm-tools-preview
@@ -83,7 +83,7 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
 
-      - name: Install Rust 1.98
+      - name: Install Rust 1.99
         uses: ./.github/actions/rust-setup
         with:
           components: llvm-tools-preview
@@ -124,7 +124,7 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
 
-      - name: Install Rust 1.98
+      - name: Install Rust 1.99
         uses: ./.github/actions/rust-setup
 
       - name: Setup PHP 8.4
