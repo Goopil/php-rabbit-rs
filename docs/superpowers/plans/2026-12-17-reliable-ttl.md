@@ -16,6 +16,8 @@
 
 **Shutdown follow-up, 2027-01-01:** Reliable delayed releases are tracked while queued, in flight or waiting to retry. Unfinished releases become `Lost` after the bounded close drain; releases completed within the budget retain their terminal outcome. Pending reliable poison ACKs and rejects also use that same drain before any remaining work is abandoned for broker redelivery.
 
+**Direct publisher validation, 2027-01-02:** Direct reliable TTL subscriptions reject an assigned publisher without confirms and mandatory routing or with a different delay plan. Callers still have to ensure the publisher targets the subscription's broker and vhost; the direct API does not verify this identity.
+
 ## Global constraints
 
 - Preserve existing `auto`, `plugin` and `ttl` behavior and every existing delay queue; never sweep, delete or purge old buckets during migration.

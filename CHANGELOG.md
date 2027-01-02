@@ -14,6 +14,11 @@ Releases `v0.0.1` and `v0.0.2` predate this changelog; their tags remain availab
   local subscription pause for failed delayed releases. This mode requires
   compatible broker policies and an operator-managed recovery procedure.
 
+### Fixed
+
+- Reject direct reliable TTL subscriptions whose publisher lacks confirms or
+  mandatory routing, or uses a different delay plan.
+
 ## [0.6.0](https://github.com/Goopil/php-rabbit-rs/compare/v0.5.0...v0.6.0) (2027-01-01)
 
 

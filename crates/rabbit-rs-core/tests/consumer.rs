@@ -1622,6 +1622,115 @@ async fn reliable_delay_disallowed_release_keeps_original_pending() {
 }
 
 #[tokio::test(start_paused = true)]
+async fn reliable_subscription_rejects_nonconfirming_publishers_before_consume() {
+    for safety in [SafetyMode::Unsafe, SafetyMode::Blind] {
+        let transport = MockTransport::default();
+        let channel = transport
+            .connect(&broker("publisher", "/"))
+            .await
+            .unwrap()
+            .open_publisher()
+            .await
+            .unwrap();
+        let strategy = reliable_jobs_strategy();
+        let publisher = PublisherActor::spawn_with_delay_strategy_and_metrics(
+            Arc::from(channel),
+            PublisherConfig::with_safety(32, Duration::from_secs(5), safety),
+            Metrics::default(),
+            Some(strategy.clone()),
+        );
+        let subscription = subscription(&transport, "jobs", connection_key("jobs", "/"), 4)
+            .await
+            .delayed_publisher(publisher, Destination::new("", "jobs"))
+            .delay_strategy(strategy);
+        let result = ConsumerSet::spawn_with_metrics(vec![subscription], Metrics::default()).await;
+        let Err(error) = result else {
+            panic!("reliable TTL must reject a {safety:?} publisher");
+        };
+        assert_eq!(error.kind(), ConsumerErrorKind::InvalidSubscription);
+        assert!(
+            !transport
+                .operations()
+                .iter()
+                .any(|operation| matches!(operation, TransportOperation::Consume { .. }))
+        );
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn reliable_subscription_rejects_publishers_with_a_different_delay_strategy() {
+    let different_plan = DelayConfig {
+        mode: DelayMode::TtlReliable,
+        reliable: Some(ReliableDelayConfig {
+            max_messages: 101,
+            max_bytes: 10000,
+            destinations: vec![ReliableDelayDestination {
+                exchange: String::new(),
+                routing_key: "jobs".to_owned(),
+            }],
+        }),
+        ..DelayConfig::default()
+    };
+    for publisher_strategy in [
+        None,
+        Some(DelayStrategy::Plugin),
+        Some(DelayStrategy::TtlBuckets(
+            TtlBucketPlan::compile(&different_plan).unwrap(),
+        )),
+    ] {
+        let transport = MockTransport::default();
+        let publisher = publisher_with_strategy(&transport, publisher_strategy).await;
+        let subscription = subscription(&transport, "jobs", connection_key("jobs", "/"), 4)
+            .await
+            .delayed_publisher(publisher, Destination::new("", "jobs"))
+            .delay_strategy(reliable_jobs_strategy());
+        let result = ConsumerSet::spawn_with_metrics(vec![subscription], Metrics::default()).await;
+        let Err(error) = result else {
+            panic!("reliable TTL must reject a mismatched publisher strategy");
+        };
+        assert_eq!(error.kind(), ConsumerErrorKind::InvalidSubscription);
+        assert!(
+            !transport
+                .operations()
+                .iter()
+                .any(|operation| matches!(operation, TransportOperation::Consume { .. }))
+        );
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn legacy_subscription_still_accepts_nonconfirming_publisher() {
+    let transport = MockTransport::default();
+    let channel = transport
+        .connect(&broker("publisher", "/"))
+        .await
+        .unwrap()
+        .open_publisher()
+        .await
+        .unwrap();
+    let publisher = PublisherActor::spawn_with_delay_strategy_and_metrics(
+        Arc::from(channel),
+        PublisherConfig::with_safety(32, Duration::from_secs(5), SafetyMode::Unsafe),
+        Metrics::default(),
+        Some(DelayStrategy::Plugin),
+    );
+    let subscription = subscription(&transport, "jobs", connection_key("jobs", "/"), 4)
+        .await
+        .delayed_publisher(publisher, Destination::new("", "jobs"))
+        .delay_strategy(DelayStrategy::Plugin);
+    let consumer = ConsumerSet::spawn_with_metrics(vec![subscription], Metrics::default())
+        .await
+        .unwrap();
+    assert!(
+        transport
+            .operations()
+            .iter()
+            .any(|operation| matches!(operation, TransportOperation::Consume { .. }))
+    );
+    consumer.close().await.unwrap();
+}
+
+#[tokio::test(start_paused = true)]
 async fn reliable_release_after_source_pause_reports_its_sanitized_cause() {
     let transport = MockTransport::default();
     transport.push_delivery(Ok(delivery_with_properties(
