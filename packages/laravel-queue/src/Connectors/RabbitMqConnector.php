@@ -94,6 +94,7 @@ final class RabbitMqConnector implements ConnectorInterface
      *
      * @param  array<string, mixed>  $config  raw connection config
      * @param  array<string, mixed>  $defaults  package defaults (config('rabbit-rs'))
+     * @return class-string<RabbitMqQueue>
      */
     public static function workerClass(array $config, array $defaults): string
     {

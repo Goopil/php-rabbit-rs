@@ -9,10 +9,10 @@ use Goopil\RabbitRs\Laravel\Support\NativePoolFactory;
 use Goopil\RabbitRs\Laravel\Support\RabbitRsConnections;
 use Illuminate\Contracts\Container\Container;
 
-final class OctaneLifecycle
+final readonly class OctaneLifecycle
 {
     public function __construct(
-        private readonly Container $container,
+        private Container $container,
     ) {}
 
     /**

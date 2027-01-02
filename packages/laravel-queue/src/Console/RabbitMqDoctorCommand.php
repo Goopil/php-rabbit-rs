@@ -71,7 +71,7 @@ final class RabbitMqDoctorCommand extends Command
     private function resolveConnections(): ?array
     {
         try {
-            $connections = RabbitRsConnections::targeted((array) $this->option('connection'));
+            $connections = RabbitRsConnections::targeted(array_values(array_map(strval(...), (array) $this->option('connection'))));
         } catch (InvalidArgumentException $e) {
             $this->error($e->getMessage());
 
@@ -536,8 +536,8 @@ final class RabbitMqDoctorCommand extends Command
             }
             $supervisorQueues = $supervisor['queue'] ?? [];
             $supervisorQueues = is_string($supervisorQueues)
-                ? array_map('trim', explode(',', $supervisorQueues))
-                : (array) $supervisorQueues;
+                ? array_map(trim(...), explode(',', $supervisorQueues))
+                : array_values(array_map(strval(...), (array) $supervisorQueues));
             if (array_intersect($supervisorQueues, $queues) === []) {
                 continue;
             }

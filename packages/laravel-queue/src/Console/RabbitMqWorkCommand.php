@@ -38,7 +38,7 @@ class RabbitMqWorkCommand extends Command
 
         $this->registerWorkCommandExtension();
 
-        $plan = WorkPlanResolver::resolve($this->option('connection'), $this->option('queue'));
+        $plan = WorkPlanResolver::resolve($this->stringOption('connection'), $this->stringOption('queue'));
 
         $supervisor = $this->createSupervisor($plan);
 
@@ -146,7 +146,7 @@ class RabbitMqWorkCommand extends Command
     {
         $sampler = new QueueDepthSampler($plan);
 
-        return static fn (bool $fresh = false, bool $readyOnly = false): array => $sampler->depths($fresh, $readyOnly);
+        return $sampler->depths(...);
     }
 
     /**
@@ -173,9 +173,19 @@ class RabbitMqWorkCommand extends Command
      * extension via {@see RabbitMqWorkCommandExtension::fromOption()} and
      * registers its event listeners on the application's event dispatcher.
      */
+    /**
+     * Narrow a single-value command option to its runtime shape (string|null).
+     */
+    private function stringOption(string $name): ?string
+    {
+        $value = $this->option($name);
+
+        return is_string($value) ? $value : null;
+    }
+
     private function registerWorkCommandExtension(): void
     {
-        $extension = RabbitMqWorkCommandExtension::fromOption($this->option('rabbit-rs-worker'));
+        $extension = RabbitMqWorkCommandExtension::fromOption($this->stringOption('rabbit-rs-worker'));
 
         /** @var EventDispatcher $events */
         $events = $this->laravel->make('events');

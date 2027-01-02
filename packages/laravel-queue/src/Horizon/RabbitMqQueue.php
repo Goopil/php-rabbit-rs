@@ -143,7 +143,7 @@ class RabbitMqQueue extends BaseRabbitMqQueue
         return $result;
     }
 
-    protected function event(string $queue, object $event): void
+    protected function event(string $queue, JobPending|JobPushed|JobReserved|JobDeleted $event): void
     {
         if ($this->container->bound(Dispatcher::class)) {
             $this->container->make(Dispatcher::class)->dispatch(

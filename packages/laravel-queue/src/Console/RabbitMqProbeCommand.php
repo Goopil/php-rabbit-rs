@@ -30,7 +30,8 @@ final class RabbitMqProbeCommand extends Command
 
     public function handle(): int
     {
-        $probe = (string) $this->argument('probe');
+        $probe = $this->argument('probe');
+        $probe = is_string($probe) ? $probe : '';
         if (! in_array($probe, self::PROBES, true)) {
             $this->error("Unknown probe '{$probe}'. Expected one of: ".implode(', ', self::PROBES));
 

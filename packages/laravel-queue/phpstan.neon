@@ -1,7 +1,18 @@
 parameters:
-    level: 6
+    level: 8
     paths:
         - src
         - config
     bootstrapFiles:
         - phpstan-bootstrap.php
+    ignoreErrors:
+        # The driver's architecture is built on catch-and-continue: teardown
+        # paths (pool close, statefile writes, canary DLQ teardown) and the
+        # probe/telemetry contract must never let a secondary failure break
+        # the queue flow — close/logging errors are swallowed by design so the
+        # original failure or the job itself is preserved. Same rationale as
+        # the reference setup in goopil/laravel-redis-sentinel.
+        -
+            identifier: thecodingmachine.exceptionMustBeRethrown
+        -
+            identifier: thecodingmachine.emptyCatch

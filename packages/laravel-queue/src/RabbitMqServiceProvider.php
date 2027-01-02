@@ -113,7 +113,7 @@ class RabbitMqServiceProvider extends ServiceProvider
                 return new RabbitMqConnector(
                     $pools,
                     $defaults,
-                    inProductionEnvironment: static fn (): bool => $app->environment('production'),
+                    inProductionEnvironment: static fn (): bool => (bool) $app->environment('production'),
                     productionWarningEnabled: (bool) (is_array($config) ? ($config['production_warning'] ?? true) : true),
                 );
             },

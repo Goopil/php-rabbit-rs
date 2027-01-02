@@ -683,7 +683,7 @@ class WorkerSupervisor
                 // A clean exit means this entry's child consumed a job —
                 // observed progress that renews THIS entry's re-arm budget
                 // (issue #317: never another connection's).
-                if ($exit === self::EXIT_CLEAN) {
+                if ($exit === self::EXIT_CLEAN && isset($entryStates[$slot['entry']])) {
                     $entryStates[$slot['entry']]['cleanExits']++;
                 }
             }

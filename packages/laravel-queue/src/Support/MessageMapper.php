@@ -7,12 +7,12 @@ namespace Goopil\RabbitRs\Laravel\Support;
 use Illuminate\Support\Str;
 use InvalidArgumentException;
 
-final class MessageMapper
+final readonly class MessageMapper
 {
     /**
      * @param  array{confirm_timeout?: int}  $publisherConfig
      */
-    public function __construct(private readonly array $publisherConfig = []) {}
+    public function __construct(private array $publisherConfig = []) {}
 
     /**
      * @param  array{broker: string, exchange: string, routing_key: string}  $route

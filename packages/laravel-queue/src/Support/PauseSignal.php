@@ -41,7 +41,7 @@ final class PauseSignal
                     'delivery_tag' => $fields[5],
                     'kind' => $fields[6],
                 ];
-                if ($fields[1] === '2') {
+                if ($fields[1] === '2' && isset($fields[7], $fields[8])) {
                     $event['cause'] = $fields[7];
                     $event['message_id_sha256'] = $fields[8] === 'none' ? null : $fields[8];
                 }
