@@ -76,6 +76,10 @@ effective broker policies, a bounded queue lifecycle and operator intervention;
 it does not prove delivery to a particular destination queue. See
 [Reliable TTL prerequisites and recovery](../packages/laravel-queue/docs/reference.md#reliable-ttl-prerequisites-and-recovery)
 and the limited [broker follow-up](audit/2026-12-20-reliable-ttl-acceptance.md).
+Direct Rust subscriptions with an assigned publisher require safe confirms,
+mandatory routing and the same reliable TTL plan on both sides; invalid
+combinations are rejected before consumption. Direct callers must also ensure
+the publisher uses the subscription's broker and vhost: this is not verified.
 
 ### Connection recovery
 
