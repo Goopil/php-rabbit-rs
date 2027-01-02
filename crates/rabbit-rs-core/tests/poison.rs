@@ -1027,6 +1027,76 @@ async fn configured_max_attempts_dispatches_deliveries_beyond_the_default_cap() 
 // ---------------------------------------------------------------------------
 
 #[tokio::test(start_paused = true)]
+async fn reliable_close_settles_a_capped_delayed_release() {
+    for has_dead_letter in [false, true] {
+        let transport = MockTransport::default();
+        transport.push_delivery(Ok(delivery_with_attempts(7, "20")));
+        let strategy = reliable_strategy();
+        let publisher = publisher_with_strategy(&transport, Some(strategy.clone())).await;
+        let consumer = ConsumerSet::spawn_with_metrics(
+            vec![
+                subscription(&transport, "jobs", connection_key("jobs", "/"))
+                    .await
+                    .dead_letter(has_dead_letter)
+                    .delayed_publisher(publisher, Destination::new("", "queue.jobs"))
+                    .delay_strategy(strategy),
+            ],
+            Metrics::default(),
+        )
+        .await
+        .unwrap();
+        let item = consumer.next().await.unwrap();
+        item.release(Duration::from_secs(1)).await.unwrap();
+        consumer.close().await.unwrap();
+
+        assert_eq!(ack_operations(&transport, 7), usize::from(!has_dead_letter));
+        assert_eq!(
+            reject_operations(&transport, 7, false),
+            usize::from(has_dead_letter)
+        );
+        assert_eq!(publish_operations(&transport), 0);
+        assert_eq!(
+            item.state(),
+            if has_dead_letter {
+                DeliveryState::Rejected
+            } else {
+                DeliveryState::Acked
+            }
+        );
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn reliable_close_abandons_a_stalled_capped_poison_ack() {
+    let transport = MockTransport::default();
+    let gate = transport.push_ack_gate();
+    transport.push_delivery(Ok(delivery_with_attempts(7, "20")));
+    let strategy = reliable_strategy();
+    let publisher = publisher_with_strategy(&transport, Some(strategy.clone())).await;
+    let consumer = ConsumerSet::spawn_with_metrics(
+        vec![
+            subscription(&transport, "jobs", connection_key("jobs", "/"))
+                .await
+                .delayed_publisher(publisher, Destination::new("", "queue.jobs"))
+                .delay_strategy(strategy),
+        ],
+        Metrics::default(),
+    )
+    .await
+    .unwrap();
+    let item = consumer.next().await.unwrap();
+    item.release(Duration::from_secs(1)).await.unwrap();
+    consumer.close().await.unwrap();
+
+    assert_eq!(ack_operations(&transport, 7), 1);
+    assert!(
+        !gate.release(),
+        "the bounded close must cancel the stalled ACK"
+    );
+    assert_eq!(item.state(), DeliveryState::Lost);
+}
+
+#[tokio::test(start_paused = true)]
 async fn delayed_release_at_the_cap_settles_the_original_instead_of_requeueing_it() {
     let transport = MockTransport::default();
     transport.push_delivery(Ok(delivery_with_attempts(7, "20")));

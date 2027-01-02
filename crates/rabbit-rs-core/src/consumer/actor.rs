@@ -1108,19 +1108,8 @@ pub(crate) async fn run_actor(
                 }
 
                 if let Err(error) = &settlement_result.result
-                    && error.kind() == ConsumerErrorKind::MaxAttempts
-                    && let Some(runtime) = state.subscriptions.get(&settlement_result.token.subscription)
-                    && matches!(&runtime.delay_strategy, Some(DelayStrategy::TtlBuckets(plan)) if !plan.expires())
-                    && runtime.connection_key == settlement_result.token.connection_key
-                    && runtime.generation == settlement_result.token.generation
-                    && runtime.channel_id == settlement_result.token.channel_id
+                    && launch_capped_reliable_poison(&mut state, &channel_key, &settlement_result.token, error)
                 {
-                    let channel = Arc::clone(&runtime.channel);
-                    let has_dead_letter = runtime.has_dead_letter;
-                    let token = settlement_result.token;
-                    let elapsed = token.reserved_at.elapsed();
-                    let message_id = token.message_id.clone();
-                    state.launch_poison(channel, channel_key.clone(), token.delivery_tag, Some(token), has_dead_letter, elapsed, error.to_string(), message_id);
                     drain_settlement_queue(&mut state, channel_key);
                     continue;
                 }
@@ -1946,6 +1935,36 @@ const CLOSE_SETTLEMENT_DRAIN_BUDGET: std::time::Duration = std::time::Duration::
 /// paid N times.
 const CLOSE_CHANNEL_FANOUT_BUDGET: std::time::Duration = std::time::Duration::from_secs(2);
 
+fn launch_capped_reliable_poison(
+    state: &mut ActorState,
+    channel_key: &ChannelKey,
+    token: &Arc<DeliveryTokenInner>,
+    error: &ConsumerError,
+) -> bool {
+    let Some(runtime) = state.subscriptions.get(&token.subscription) else {
+        return false;
+    };
+    if error.kind() != ConsumerErrorKind::MaxAttempts
+        || !matches!(&runtime.delay_strategy, Some(DelayStrategy::TtlBuckets(plan)) if !plan.expires())
+        || runtime.connection_key != token.connection_key
+        || runtime.generation != token.generation
+        || runtime.channel_id != token.channel_id
+    {
+        return false;
+    }
+    state.launch_poison(
+        Arc::clone(&runtime.channel),
+        channel_key.clone(),
+        token.delivery_tag,
+        Some(Arc::clone(token)),
+        runtime.has_dead_letter,
+        token.reserved_at.elapsed(),
+        error.to_string(),
+        token.message_id.clone(),
+    );
+    true
+}
+
 /// Shuts the consumer set down: flushes pending and queued settlements to
 /// the transport within a bounded budget (a consumer that pops, acks, and
 /// exits must not silently drop its acknowledgements), closes every
@@ -2014,6 +2033,12 @@ async fn drain_close_settlements(state: &mut ActorState) {
                     state.settlement_in_flight.remove(&result.channel_key);
                     if result.retry.is_some() {
                         state.pending_reliable_releases.remove(&(result.channel_key.clone(), result.token.delivery_tag));
+                    }
+                    if let Err(error) = &result.result
+                        && launch_capped_reliable_poison(state, &result.channel_key, &result.token, error)
+                    {
+                        drain_settlement_queue(state, result.channel_key);
+                        continue;
                     }
                     match &result.result {
                         Ok(terminal) => result.token.state.store(
