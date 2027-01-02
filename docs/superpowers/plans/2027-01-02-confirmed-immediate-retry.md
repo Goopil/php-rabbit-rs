@@ -40,6 +40,31 @@ the replacement and original must retain the same producer-supplied message ID.
   misrepresent broker history or alter expiration. Establish their behavior and
   the attempt-count provenance before claiming fidelity or combining counts.
 
+## Compatibility investigation
+
+`transport::Delivery`, `PublishRequest` and `PublishProperties` have public
+fields and are constructed with struct literals by existing callers. Adding a
+required field to them would break Rust source compatibility. The consumer
+also has separate ordinary and reliable source pumps; the latter budgets
+lookahead metadata independently of payload bytes. Any opt-in metadata path
+must cover both pumps and every resubscription after an adaptive resize.
+
+One candidate is an additional delivery-stream operation returning the existing
+delivery together with optional replay metadata, with a default implementation
+that reports metadata unavailable. Existing transport implementations retain
+their current interface and an opt-in release without metadata must retain the
+original and expose an actionable incident. A separate publish operation could
+carry replay metadata without extending existing public request literals. This
+is a design candidate, not yet a proven implementation: it still needs a
+bounded representation, cancellation/recovery behavior, transport parity and
+tests demonstrating no overhead or behavior change for the default mode.
+
+For a smaller first version, a transport may accept only metadata that it can
+round-trip faithfully. Rejection must happen visibly without ACK, including
+unknown basic properties, lossy header types and expiration semantics. Typical
+Laravel messages include `content_type`, so an implementation that rejects
+every message carrying that property would not satisfy the intended use case.
+
 ## Implementation and verification
 
 1. Add focused tests for wire metadata fidelity and unsupported values before
