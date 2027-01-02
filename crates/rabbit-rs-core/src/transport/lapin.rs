@@ -1578,4 +1578,19 @@ mod tests {
         let republished = publish_header_value(&mapped);
         assert_eq!(republished, AMQPValue::DecimalValue(value));
     }
+
+    #[test]
+    fn normalized_headers_cannot_reproduce_all_incoming_wire_types() {
+        for original in [
+            AMQPValue::ShortInt(7),
+            AMQPValue::LongUInt(7),
+            AMQPValue::Timestamp(7),
+            AMQPValue::ShortString("test".into()),
+            AMQPValue::Float(1.5),
+        ] {
+            let normalized = map_header_value(&original).expect("supported normalized value");
+            assert_ne!(publish_header_value(&normalized), original);
+        }
+        assert!(map_header_value(&AMQPValue::Double(f64::NAN)).is_none());
+    }
 }
