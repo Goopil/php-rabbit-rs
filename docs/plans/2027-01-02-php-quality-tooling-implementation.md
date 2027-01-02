@@ -257,7 +257,7 @@ Expected: both clean (pint may need a follow-up `vendor/bin/pint` on rector-touc
 Run: `./scripts/test-laravel.sh`
 Expected: Unit + Feature suites pass.
 
-If Pest fails after the readonly rules: add `Rector\Php81\Rector\Class_\ReadOnlyPropertyRector::class` and `Rector\Php82\Rector\Class_\ReadOnlyClassRector::class` to the `skip` list in `rector.php` with a one-line comment, run `composer rector`, re-run the suite, and continue. (Decision rule from the design doc.)
+If Pest fails after the readonly rules: add `Rector\Php81\Rector\Property\ReadOnlyPropertyRector::class` and `Rector\Php82\Rector\Class_\ReadOnlyClassRector::class` to the `skip` list in `rector.php` with a one-line comment, run `composer rector`, re-run the suite, and continue. (Decision rule from the design doc.) Note: re-running Rector with a rule skipped does NOT undo its already-applied conversions — first restore the converted files (`git checkout -- <converted files>`, then re-apply this plan's Task 3 fixes), or revert the readonly hunks by hand, before re-running.
 
 - [ ] **Step 3: Write `rector-downgrade.php`**
 
@@ -291,7 +291,11 @@ Run: `cd packages/laravel-queue && composer rector:check`
 Expected: `[OK] 0 files would have been changed`.
 
 Run: `cd packages/laravel-queue && composer rector:downgrade && git diff --exit-code -- src`
-Expected: exit code 0 (no diff).
+Expected: exit code 0 (no diff). Caveat: with this task's edits still
+uncommitted, the diff shows them too — while the tree is dirty, verify the
+downgrade is a no-op by comparing `git diff -- src | shasum` before and
+after instead. `git diff --exit-code` is exact once the tree is committed
+(Task 6) and is what CI enforces on a clean checkout.
 
 ### Task 5: CI wiring
 
@@ -338,6 +342,8 @@ Run, all from the repo root:
 3. `cd packages/laravel-queue && composer analyse`
 4. `cd packages/laravel-queue && composer rector:check`
 5. `cd packages/laravel-queue && composer rector:downgrade && git diff --exit-code -- src`
+   (exact once the tree is committed in the next step; while dirty, compare
+   `git diff -- src | shasum` before/after instead)
 6. `./scripts/test-laravel.sh`
 
 Expected: all green.

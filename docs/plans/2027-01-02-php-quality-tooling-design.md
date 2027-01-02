@@ -15,8 +15,10 @@ exactly where silent misbehavior hides.
 
 ## Goals
 
-- PHPStan level 8 + strict rules, zero baseline, zero `@phpstan-ignore` inline
-  suppressions in `src/`.
+- PHPStan level 8 + strict rules, zero baseline. No new inline
+  `@phpstan-ignore` suppressions in `src/` — the 12 pre-existing directives
+  (10 in `RabbitMqQueue.php`, 2 in `NativePoolFactory.php`) are left
+  untouched; removing them is out of scope.
 - The two architecture-level strict-rules identifiers
   (`exceptionMustBeRethrown`, `emptyCatch`) are ignored at config level with a
   documented comment: retry loops, supervisor catch-and-continue, and the
@@ -59,8 +61,11 @@ exactly where silent misbehavior hides.
 
 1. **Option A (chosen) — full mirror of the reference repo.** Level 8 +
    strict rules with the two documented ignores + Rector upgrade and downgrade
-   guards. Trades: 3 dev dependencies and a 4-line ignore block for future
-   protection of the swallow contract and the only 8.2-floor check in CI.
+   guards. Trades: 3 dev dependencies and a 4-line ignore block for parity
+   with the reference setup and the only 8.2-floor check in CI. The two
+   package-wide ignores mean a NEW empty catch or swallowed exception would
+   not fail CI; tightening them with `paths` scoping is a documented option
+   if the catch-and-continue contract erodes.
    Measured on this code: 63 findings, 47 covered by the two documented
    ignores, 16 real ones fixed in this change.
 2. **Option B — level 8 only, no strict rules.** Same 16 fixes, fewer
